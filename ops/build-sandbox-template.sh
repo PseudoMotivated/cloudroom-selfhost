@@ -139,6 +139,28 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
     tar -xzf "$stage/node.tar.gz" -C /usr/local --strip-components=1 --no-same-owner --wildcards "*/bin/*" "*/include/*" "*/lib/*" "*/share/*"
   fi
   node --version
+
+  if ! [ -x /usr/local/bin/gh ] && ! [ -x /usr/bin/gh ]; then
+    case $(uname -m) in
+      x86_64) gh_arch=amd64 ;;
+      aarch64) gh_arch=arm64 ;;
+      *) echo "Unsupported arch for gh: $(uname -m)" >&2; exit 1 ;;
+    esac
+    gh_stage=$(mktemp -d)
+    gh_ver=$(curl --fail --silent --show-error --proto "=https" --tlsv1.2 --retry 3 \
+      https://api.github.com/repos/cli/cli/releases/latest \
+      | python3 -c "import json,sys; print(json.load(sys.stdin)[\"tag_name\"].lstrip(\"v\"))")
+    gh_tar="gh_${gh_ver}_linux_${gh_arch}.tar.gz"
+    curl --fail --silent --show-error --location --proto "=https" --tlsv1.2 --retry 3 \
+      -o "$gh_stage/$gh_tar" "https://github.com/cli/cli/releases/download/v${gh_ver}/${gh_tar}"
+    curl --fail --silent --show-error --location --proto "=https" --tlsv1.2 --retry 3 \
+      -o "$gh_stage/checksums.txt" "https://github.com/cli/cli/releases/download/v${gh_ver}/gh_${gh_ver}_checksums.txt"
+    (cd "$gh_stage" && grep "  ${gh_tar}$" checksums.txt | sha256sum --check --status)
+    tar -xzf "$gh_stage/$gh_tar" -C "$gh_stage"
+    install -m 755 "$gh_stage/gh_${gh_ver}_linux_${gh_arch}/bin/gh" /usr/local/bin/gh
+    rm -rf "$gh_stage"
+  fi
+  gh --version | head -n 1
 '
 
 # Push local Core binary + helper scripts if provided (or found at core/target/release/cloudroom).
