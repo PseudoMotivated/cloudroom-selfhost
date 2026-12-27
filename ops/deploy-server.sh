@@ -44,7 +44,11 @@ done
 command -v lxc >/dev/null || fail "lxc (LXD) CLI is required"
 
 TMP_STAGE=""
-cleanup() { [ -n "$TMP_STAGE" ] && rm -rf "$TMP_STAGE"; }
+cleanup() {
+  local rc=$?
+  [ -n "$TMP_STAGE" ] && rm -rf "$TMP_STAGE" || true
+  exit "$rc"
+}
 trap cleanup EXIT
 
 if [ -n "$FROM_RELEASE" ]; then
