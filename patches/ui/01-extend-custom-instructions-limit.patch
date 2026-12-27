@@ -1,0 +1,98 @@
+diff --git a/gui/apps/server/src/services/threads/custom-instructions.ts b/gui/apps/server/src/services/threads/custom-instructions.ts
+index 72da9e0..e4397f2 100644
+--- a/gui/apps/server/src/services/threads/custom-instructions.ts
++++ b/gui/apps/server/src/services/threads/custom-instructions.ts
+@@ -21,6 +21,7 @@ export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
+ const ORGANIZATION_PLUGIN_ID = "organization";
+ export const ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER = `The following instructions come from the Cloudroom plugin "${ORGANIZATION_PLUGIN_ID}":\n`;
+ export const PLUGIN_INSTRUCTION_MAX_CHARS = 4096;
++export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 20_000;
+ /** The Organization plugin carries the team rules and one repo's rules, up to 4,000 characters each (ADR 0277). */
+ const ORG_INSTRUCTION_MAX_CHARS = 8_600;
+ export const pluginInstructionMaxChars = (pluginId: string) => (pluginId === ORGANIZATION_PLUGIN_ID ? ORG_INSTRUCTION_MAX_CHARS : PLUGIN_INSTRUCTION_MAX_CHARS);
+@@ -103,11 +104,11 @@ export function resolveCustomInstructions(context: Context): string {
+     ({ pluginId }) => pluginId === CUSTOM_INSTRUCTIONS_PLUGIN_ID,
+   );
+   const text = contribution?.provider(context) ?? "";
+-  if (text.length > PLUGIN_INSTRUCTION_MAX_CHARS) {
++  if (text.length > CUSTOM_INSTRUCTIONS_MAX_CHARS) {
+     throw new ApiError(
+       400,
+       "invalid_request",
+-      "Custom instructions exceed 4096 characters. Shorten them in Settings.",
++      `Custom instructions exceed ${CUSTOM_INSTRUCTIONS_MAX_CHARS.toLocaleString("en-US")} characters. Shorten them in Settings.`,
+     );
+   }
+   return text.trim();
+diff --git a/gui/plugins/custom-instructions/PLUGIN_OVERVIEW.md b/gui/plugins/custom-instructions/PLUGIN_OVERVIEW.md
+index dc042cd..d55c6a6 100644
+--- a/gui/plugins/custom-instructions/PLUGIN_OVERVIEW.md
++++ b/gui/plugins/custom-instructions/PLUGIN_OVERVIEW.md
+@@ -1,6 +1,6 @@
+ Set a global default in Settings → Prompts → Custom instructions. Use **Add instructions** to select a harness and either **All models** or one model. Each target has one editable rule. Turning the plugin off keeps the saved text.
+ 
+-Local and Cloud threads receive the global text, then the matching harness rule, then the matching model rule. Each part is optional. The combined text can contain up to 4,096 characters. Changes reach the next eligible message.
++Local and Cloud threads receive the global text, then the matching harness rule, then the matching model rule. Each part is optional. The combined text can contain up to 20,000 characters (about 3,000 words). Changes reach the next eligible message.
+ 
+ ## CLI
+ 
+diff --git a/gui/plugins/custom-instructions/rules.ts b/gui/plugins/custom-instructions/rules.ts
+index 2ca665c..bb12b4f 100644
+--- a/gui/plugins/custom-instructions/rules.ts
++++ b/gui/plugins/custom-instructions/rules.ts
+@@ -1,6 +1,6 @@
+ import { z } from "zod";
+ 
+-export const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4096;
++export const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 20_000;
+ const id = z.string().trim().min(1);
+ export const targetSchema = z.object({ providerId: id, model: id.nullable() });
+ export const ruleSchema = targetSchema.extend({
+@@ -49,7 +49,7 @@ export function lengthError(
+       combinedInstructions(global, rules, target).length -
+       MAX_CUSTOM_INSTRUCTIONS_LENGTH;
+     if (excess > 0) {
+-      return `Instructions for ${target.providerId}${target.model ? " / " + target.model : ""} exceed 4,096 characters. Shorten them by ${excess}.`;
++      return `Instructions for ${target.providerId}${target.model ? " / " + target.model : ""} exceed ${MAX_CUSTOM_INSTRUCTIONS_LENGTH.toLocaleString("en-US")} characters. Shorten them by ${excess}.`;
+     }
+   }
+   return null;
+diff --git a/gui/plugins/custom-instructions/server.test.ts b/gui/plugins/custom-instructions/server.test.ts
+index 4115fe8..beaa0cc 100644
+--- a/gui/plugins/custom-instructions/server.test.ts
++++ b/gui/plugins/custom-instructions/server.test.ts
+@@ -66,8 +66,10 @@ describe("custom instructions plugin", () => {
+       stdout: "Prefer small commits.",
+     });
+     await expect(
+-      harness.setSettings({ instructions: "x".repeat(4097) }),
+-    ).rejects.toThrow("at most 4096 characters");
++      harness.setSettings({
++        instructions: "x".repeat(MAX_CUSTOM_INSTRUCTIONS_LENGTH + 1),
++      }),
++    ).rejects.toThrow("at most 20,000 characters");
+   });
+ 
+   it("contributes nothing for blank text and rejects oversized CLI updates", async () => {
+@@ -86,7 +88,7 @@ describe("custom instructions plugin", () => {
+       harness.runCli(["set", "x".repeat(MAX_CUSTOM_INSTRUCTIONS_LENGTH + 1)]),
+     ).resolves.toMatchObject({
+       exitCode: 1,
+-      stderr: expect.stringContaining("at most 4096 characters"),
++      stderr: expect.stringContaining("at most 20,000 characters"),
+     });
+   });
+ });
+diff --git a/gui/plugins/custom-instructions/server.ts b/gui/plugins/custom-instructions/server.ts
+index cdb9501..8f2a205 100644
+--- a/gui/plugins/custom-instructions/server.ts
++++ b/gui/plugins/custom-instructions/server.ts
+@@ -27,7 +27,7 @@ export default async function plugin(room: RoomPluginApi) {
+     .string()
+     .max(
+       MAX_CUSTOM_INSTRUCTIONS_LENGTH,
+-      "Custom instructions must be at most 4096 characters",
++      `Custom instructions must be at most ${MAX_CUSTOM_INSTRUCTIONS_LENGTH.toLocaleString("en-US")} characters`,
+     )
+     .superRefine((global, ctx) => {
+       const error = lengthError(global, rules);
