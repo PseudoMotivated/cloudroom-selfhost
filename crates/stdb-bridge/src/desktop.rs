@@ -420,11 +420,10 @@ fn parse_github_login(val: &Value) -> Option<ParsedGithubLogin> {
     let owned: Value;
     let obj = if let Some(m) = val.as_object() {
         m
-    } else if let Some(s) = val.as_str() {
+    } else {
+        let s = val.as_str()?;
         owned = serde_json::from_str::<Value>(s).ok()?;
         owned.as_object()?
-    } else {
-        return None;
     };
     let token = obj
         .get("token")
@@ -488,6 +487,51 @@ async fn fetch_github_profile(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     Some((login, name, avatar_url, missing_workflow))
+}
+
+fn parse_iso8601_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(secs * 1_000)
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn format_gh_hosts_yaml(login: &str, token: &str) -> String {
@@ -2178,9 +2222,10 @@ async fn build_environment_response(store: &dyn StateStore) -> Result<Map<String
 }
 
 async fn handle_environment(
-    store: &dyn StateStore,
+    state: &AppState,
     body: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<(StatusCode, Value), String> {
+    let store = state.store.as_ref();
     let action = body.get("action").and_then(Value::as_str).unwrap_or("get");
     match action {
         "set" => {
@@ -2352,25 +2397,120 @@ async fn handle_environment(
             }
         }
         "githubBranches" => {
+            let repo = non_empty_str(body.get("repo")).unwrap_or_default();
+            if !is_valid_github_repo(&repo) {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid GitHub repository: {repo}") }),
+                ));
+            }
+            let gh_token = store
+                .get_login("github")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| parse_github_login(&v))
+                .map(|g| g.token);
+            let mut req = state
+                .http
+                .get(format!(
+                    "https://api.github.com/repos/{repo}/branches?per_page=100"
+                ))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "cloudroom-selfhost")
+                .timeout(Duration::from_secs(10));
+            if let Some(tok) = gh_token.as_deref() {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+            let response = req.send().await.map_err(|e| e.to_string())?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND
+                || response.status() == reqwest::StatusCode::UNAUTHORIZED
+                || response.status() == reqwest::StatusCode::FORBIDDEN
+            {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Couldn't find {repo} on GitHub.") }),
+                ));
+            }
+            let mut branches = Vec::new();
+            if response.status().is_success()
+                && let Ok(Value::Array(items)) = response.json::<Value>().await
+            {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        branches.push(Value::String(name.to_owned()));
+                    }
+                }
+            }
             let mut resp = build_environment_response(store)
                 .await
                 .map_err(|e| e.to_string())?;
-            resp.insert("branches".to_owned(), json!([]));
-            return Ok(Value::Object(resp));
+            resp.insert("branches".to_owned(), Value::Array(branches));
+            return Ok((StatusCode::OK, Value::Object(resp)));
         }
         "githubRepos" => {
             let mut resp = build_environment_response(store)
                 .await
                 .map_err(|e| e.to_string())?;
-            resp.insert("available".to_owned(), json!([]));
-            return Ok(Value::Object(resp));
+            let mut available = Vec::new();
+            let mut ids = Map::new();
+            let mut pushed = Map::new();
+            if let Some(parsed) = store
+                .get_login("github")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| parse_github_login(&v))
+            {
+                if let Some(login) = parsed.login.as_deref() {
+                    resp.insert("login".to_owned(), json!(login));
+                }
+                if let Ok(response) = state
+                    .http
+                    .get("https://api.github.com/user/repos?sort=pushed&per_page=100")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "cloudroom-selfhost")
+                    .header("Authorization", format!("Bearer {}", parsed.token))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    && response.status().is_success()
+                    && let Ok(Value::Array(items)) = response.json::<Value>().await
+                {
+                    for item in items {
+                        let Some(full_name) = item.get("full_name").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        available.push(Value::String(full_name.to_owned()));
+                        if let Some(id) = item.get("id").and_then(Value::as_i64) {
+                            ids.insert(full_name.to_owned(), json!(id));
+                        }
+                        if let Some(ts) = item
+                            .get("pushed_at")
+                            .and_then(Value::as_str)
+                            .and_then(parse_iso8601_ms)
+                        {
+                            pushed.insert(full_name.to_owned(), json!(ts));
+                        }
+                    }
+                }
+            }
+            resp.insert("available".to_owned(), Value::Array(available));
+            if !ids.is_empty() {
+                resp.insert("ids".to_owned(), Value::Object(ids));
+            }
+            if !pushed.is_empty() {
+                resp.insert("pushed".to_owned(), Value::Object(pushed));
+            }
+            return Ok((StatusCode::OK, Value::Object(resp)));
         }
         _ => {}
     }
 
     build_environment_response(store)
         .await
-        .map(Value::Object)
+        .map(|obj| (StatusCode::OK, Value::Object(obj)))
         .map_err(|e| e.to_string())
 }
 
@@ -2859,9 +2999,7 @@ pub async fn handle_desktop_route(
         "codex-accounts" => handle_codex_accounts(state.store.as_ref(), &payload).await,
         "antigravity" => handle_antigravity(&state, &payload).await,
         "logins" => handle_logins(&state, &payload).await,
-        "environment" => handle_environment(state.store.as_ref(), &payload)
-            .await
-            .map(|v| (StatusCode::OK, v)),
+        "environment" => handle_environment(&state, &payload).await,
         "automations" => handle_automations(state.store.as_ref(), &payload).await,
         "thread-access" => handle_thread_access(state.store.as_ref(), &payload).await,
         "auto-delete" => handle_auto_delete(state.store.as_ref(), &payload).await,
