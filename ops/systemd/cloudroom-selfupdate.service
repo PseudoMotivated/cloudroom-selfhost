@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply atomic Cloudroom self-update (bridge + SpacetimeDB WASM)
+After=network-online.target spacetimedb.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cloudroom-selfhost/apply-update.sh
+TimeoutStartSec=180
