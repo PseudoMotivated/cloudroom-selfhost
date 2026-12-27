@@ -44,8 +44,10 @@ done
 TMP_DIR=""
 WORK_TMP=""
 cleanup() {
-  [ -n "$WORK_TMP" ] && rm -rf "$WORK_TMP"
-  [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+  local rc=$?
+  [ -n "$WORK_TMP" ] && rm -rf "$WORK_TMP" || true
+  [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR" || true
+  exit "$rc"
 }
 trap cleanup EXIT
 
