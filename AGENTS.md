@@ -24,6 +24,15 @@ Internal engineering rules for working on `cloudroom-selfhost`. Keep these const
 - **Optional UI edits live on `ui-custom`.** Keep `main` free of personal UI tweaks; manage optional interface patches on the `ui-custom` branch under `patches/ui/` via `ops/ui-patches.sh`.
 - Run `bash ops/upstream-check.sh` after changing any patch file.
 
+## Deploying Updates From Inside `cloudroom-server`
+
+- Develop on a branch or `main`, push to GitHub so `ci.yml` compiles `cloudroom-stdb-bridge` and `cloudroom_stdb_module.wasm` on GitHub Actions (keeps builds off the host during quiet hours).
+- Deploy the latest passing CI build or GitHub Release without `sudo`:
+  - `cloudroom-self-update --ci main` (or `--ci ui-custom`)
+  - `cloudroom-self-update --release latest` (or a specific tag `v*`)
+  - `cloudroom-self-update --status`
+- The updater verifies artifacts against `ALLOWED_REPOS` in `/etc/cloudroom-selfhost/self-update.conf`, republishes the SpacetimeDB WASM module, restarts `cloudroom-bridge.service`, checks `/health`, and rolls back automatically on failure.
+
 ## Domain Modeling & State Machines
 
 - Model all control-plane lifecycles, policies, and delivery states as explicit sum types with checked transitions in `crates/protocol` so invalid states cannot be constructed at compile or reducer time.
