@@ -1,6 +1,6 @@
-# Self-Hosted Cloudroom Runbook (Zero Docker, SpacetimeDB + Rust Bridge + LXD)
+# Self-Hosted Cloudroom Runbook
 
-Runbook for provisioning an Ubuntu 24.04 host (or dedicated unprivileged LXD server container) with **SpacetimeDB**, the pure-Rust **`cloudroom-stdb-bridge`** control plane, **LXD** (Unix socket only), and private **Tailscale Serve** HTTPS access.
+Runbook for provisioning an Ubuntu 24.04 host (or dedicated unprivileged LXD server container) with SpacetimeDB, `cloudroom-stdb-bridge`, LXD (Unix socket only), and private Tailscale Serve HTTPS access.
 
 ## Architecture Overview
 
@@ -15,16 +15,12 @@ Tailnet (HTTPS via tailscale serve)
                           └── Core callbacks -> http://127.0.0.1:9860/api/core (via LXD bind=instance proxy)
 ```
 
-**Zero Docker. Zero Node.js required for the control plane.**
+## Security Boundaries
 
-## Security Invariants
-
-- **Zero Docker** anywhere in the stack.
-- **SpacetimeDB loopback-only**: `spacetimedb.service` binds strictly to `127.0.0.1:3000` with `IPAddressDeny=any` / `IPAddressAllow=localhost`. Never expose `:3000` on LAN, WAN, tailnet, or `cloudroom-br0`.
-- **Unix-socket-only LXD**: `core.https_address` must remain unset so port `:8443` is never exposed.
-- **No `tailscale funnel`**: use `tailscale serve --bg` so access stays private to your tailnet.
-- **Sandbox isolation**: `cloudroom-br0` (`10.244.0.1/24`) + `cloudroom-sandbox-acl` block container-to-container traffic, RFC1918 LAN ranges, link-local, Tailscale CGNAT (`100.64.0.0/10`), and every host gateway port except DNS (`53`) and control-plane callback (`9860`).
-- **Official harness logins only**: Antigravity uses upstream `agy acp --login --disable-telemetry`; Codex uses OpenAI's official Device Code flow (`https://auth.openai.com/codex/device`); Claude uses standard OAuth/API key injection.
+- **SpacetimeDB loopback-only**: `spacetimedb.service` binds to `127.0.0.1:3000` with `IPAddressDeny=any` / `IPAddressAllow=localhost`. Do not expose `:3000` on LAN, WAN, tailnet, or `cloudroom-br0`.
+- **Unix-socket-only LXD**: keep `core.https_address` unset so port `:8443` stays closed.
+- **Private tailnet access**: use `tailscale serve --bg` (not `tailscale funnel`).
+- **Sandbox isolation**: `cloudroom-br0` (`10.244.0.1/24`) + `cloudroom-sandbox-acl` block container-to-container traffic, RFC1918 LAN ranges, link-local, Tailscale CGNAT (`100.64.0.0/10`), and every host gateway port except DNS (`53`) and control-plane callbacks (`9860`).
 - **Telemetry off**: `CLOUDROOM_TELEMETRY=false`, `ROOM_TELEMETRY=false`, `DO_NOT_TRACK=1`.
 
 ---
@@ -106,9 +102,9 @@ bash ops/consolidate-to-stdb.sh --db /var/lib/cloudroom-gui/cloudroom.db --batch
 
 ---
 
-## Blackbox E2E Verification (LXD Only)
+## End-to-End Verification
 
-Pure blackbox E2E across two real LXD containers (`cr-e2e-server` and `cr-e2e-client`):
+Run the LXD end-to-end test suite across two LXD containers (`cr-e2e-server` and `cr-e2e-client`):
 
 ```bash
 bash e2e/run-lxd-blackbox-e2e.sh
