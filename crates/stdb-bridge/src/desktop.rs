@@ -2019,7 +2019,7 @@ async fn handle_logins(
             };
             if parsed.login.is_none()
                 && let Some((login, gh_name, avatar_url, missing_wf)) =
-                    fetch_github_profile(&state.http_client, &parsed.token).await
+                    fetch_github_profile(&state.http, &parsed.token).await
             {
                 parsed.login = Some(login.clone());
                 if parsed.name.is_none() {
@@ -2071,7 +2071,7 @@ async fn handle_logins(
                 && let Some(mut parsed) = parse_github_login(val)
             {
                 if let Some((login, gh_name, avatar_url, missing_wf)) =
-                    fetch_github_profile(&state.http_client, &parsed.token).await
+                    fetch_github_profile(&state.http, &parsed.token).await
                 {
                     parsed.login = Some(login);
                     if parsed.name.is_none() {
