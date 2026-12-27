@@ -2405,11 +2405,10 @@ async fn handle_environment(
                 ));
             }
             let gh_token = store
-                .get_login("github")
+                .list_logins()
                 .await
                 .ok()
-                .flatten()
-                .and_then(|v| parse_github_login(&v))
+                .and_then(|m| m.get("github").and_then(parse_github_login))
                 .map(|g| g.token);
             let mut req = state
                 .http
@@ -2456,11 +2455,10 @@ async fn handle_environment(
             let mut ids = Map::new();
             let mut pushed = Map::new();
             if let Some(parsed) = store
-                .get_login("github")
+                .list_logins()
                 .await
                 .ok()
-                .flatten()
-                .and_then(|v| parse_github_login(&v))
+                .and_then(|m| m.get("github").and_then(parse_github_login))
             {
                 if let Some(login) = parsed.login.as_deref() {
                     resp.insert("login".to_owned(), json!(login));
