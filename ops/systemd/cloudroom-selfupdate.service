@@ -4,5 +4,7 @@ After=network-online.target spacetimedb.service
 
 [Service]
 Type=oneshot
+Environment=HOME=/root
+Environment=GH_CONFIG_DIR=/root/.config/gh
 ExecStart=/usr/local/lib/cloudroom-selfhost/apply-update.sh
 TimeoutStartSec=180
