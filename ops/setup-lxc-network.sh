@@ -259,6 +259,9 @@ else
   printf '%s\n' "$ACL_YAML" | $CLI network acl edit "$ACL"
 fi
 
+# Attach ACL at the managed bridge level (required on Linux bridges in LXD 5.21+).
+run "$CLI" network set "$BRIDGE" security.acls="$ACL"
+
 # 3. Sandbox profile.
 if [ "$DRY_RUN" = 0 ] && ! $CLI profile show "$PROFILE" >/dev/null 2>&1; then
   run "$CLI" profile create "$PROFILE"
@@ -280,9 +283,9 @@ else
 fi
 
 if [ "$DRY_RUN" = 0 ] && $CLI profile device show "$PROFILE" | grep -q '^eth0:'; then
-  run "$CLI" profile device set "$PROFILE" eth0 network="$BRIDGE" security.acls="$ACL"
+  run "$CLI" profile device set "$PROFILE" eth0 network="$BRIDGE"
 else
-  run "$CLI" profile device add "$PROFILE" eth0 nic network="$BRIDGE" security.acls="$ACL"
+  run "$CLI" profile device add "$PROFILE" eth0 nic network="$BRIDGE"
 fi
 
 echo "Done. Network=$BRIDGE ($SUBNET), ACL=$ACL, Profile=$PROFILE (callback=${GW_IP}:${CALLBACK_PORT})."
