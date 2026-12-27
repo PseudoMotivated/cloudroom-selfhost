@@ -208,7 +208,7 @@ fn hint_for_value(value: &str) -> String {
 pub fn unlimited_usage_response() -> Value {
     json!({
         "plan": "self-hosted",
-        "credits": 999_999,
+        "credits": 0,
         "credits_limit": 999_999,
         "resets_at": null,
         "extra_credits": 0,
@@ -399,6 +399,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
     };
     let mut pushed_any = false;
     for (name, val) in logins {
+        let mut extra_file: Option<(&str, String)> = None;
         let (path, content): (&str, Option<String>) = match name.as_str() {
             "codex" => (
                 "/home/cloudroom-agent/.codex/auth.json",
@@ -440,6 +441,16 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             ),
             "antigravity" => {
                 if let Some(obj) = val.as_object() {
+                    if let Some(cat) = obj
+                        .get("catalog")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        extra_file = Some((
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models",
+                            format!("{}\n", cat.trim_end()),
+                        ));
+                    }
                     if let Some(api_key) = obj.get("apiKey").and_then(Value::as_str) {
                         (
                             "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-api-key",
@@ -469,6 +480,22 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             && state
                 .driver
                 .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
+                .await
+                .is_ok()
+        {
+            pushed_any = true;
+        }
+        if let Some((extra_path, extra_text)) = extra_file
+            && state
+                .driver
+                .push_file(
+                    sandbox_name,
+                    extra_path,
+                    extra_text.into_bytes(),
+                    Some("0640"),
+                    None,
+                    None,
+                )
                 .await
                 .is_ok()
         {
@@ -741,7 +768,7 @@ async fn handle_sandboxes(
             StatusCode::OK,
             json!({
                 "plan": "self-hosted",
-                "credits": 999_999,
+                "credits": 0,
                 "credits_limit": 999_999,
                 "threads_left": 999_999,
                 "threads_hour_left": 999_999,
@@ -1314,6 +1341,136 @@ async fn cleanup_agy_run(mut run: AgyLoginRun) {
     let _ = tokio::fs::remove_dir_all(&run.home_dir).await;
 }
 
+const AGY_LEVEL_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+fn strip_effort_suffix_from_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind(" (")
+        && trimmed.ends_with(')')
+    {
+        let inner = trimmed[open + 2..trimmed.len() - 1].to_ascii_lowercase();
+        if matches!(
+            inner.as_str(),
+            "none" | "low" | "medium" | "high" | "xhigh" | "extra" | "extra high" | "max"
+        ) {
+            return trimmed[..open].trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn parse_agy_models_to_catalog(output: &str) -> Option<String> {
+    let mut raw_rows: Vec<(String, String)> = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        let Some((id_raw, label_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id_raw.trim();
+        let label = label_raw.trim();
+        if id.is_empty() || label.is_empty() || id.contains(char::is_whitespace) {
+            continue;
+        }
+        raw_rows.push((id.to_owned(), label.to_owned()));
+    }
+    if raw_rows.is_empty() {
+        return None;
+    }
+
+    let mut families: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (id, label) in &raw_rows {
+        let (family, level) = id
+            .rsplit_once('-')
+            .filter(|(_, lvl)| AGY_LEVEL_ORDER.contains(lvl))
+            .map_or((id.as_str(), "none"), |(base, lvl)| {
+                let grouped = raw_rows.iter().any(|(other, _)| {
+                    other != id
+                        && other
+                            .rsplit_once('-')
+                            .is_some_and(|(name, l)| name == base && AGY_LEVEL_ORDER.contains(&l))
+                });
+                (if grouped { base } else { id.as_str() }, lvl)
+            });
+
+        if let Some((_, _, levels)) = families.iter_mut().find(|(f, _, _)| f == family) {
+            if !levels.iter().any(|l| l == level) {
+                levels.push(level.to_owned());
+            }
+        } else {
+            let clean_label = if level == "none" {
+                label.clone()
+            } else {
+                strip_effort_suffix_from_label(label)
+            };
+            families.push((family.to_owned(), clean_label, vec![level.to_owned()]));
+        }
+    }
+
+    let mut lines = Vec::with_capacity(families.len());
+    for (family, display_name, mut levels) in families {
+        levels.sort_by_key(|l| {
+            AGY_LEVEL_ORDER
+                .iter()
+                .position(|k| *k == l.as_str())
+                .unwrap_or(usize::MAX)
+        });
+        let selected = if levels.iter().any(|l| l == "high") {
+            "high".to_owned()
+        } else {
+            levels.first().cloned().unwrap_or_else(|| "none".to_owned())
+        };
+        lines.push(format!(
+            "{family}\t{display_name}\t{}\t{selected}",
+            levels.join(",")
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+async fn probe_antigravity_catalog(oauth: &Value) -> Option<String> {
+    let agy_bin = ["/usr/local/bin/agy", "/home/cloudroom/.local/bin/agy"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())?;
+    let token_json = serde_json::to_string(oauth).ok()?;
+    let tmp_home = PathBuf::from(format!("/tmp/cloudroom-agy-catalog-{}", Uuid::new_v4()));
+    let agy_dir = tmp_home.join(".gemini").join("antigravity-cli");
+    if tokio::fs::create_dir_all(&agy_dir).await.is_err() {
+        return None;
+    }
+    let token_path = agy_dir.join("antigravity-oauth-token");
+    if tokio::fs::write(&token_path, token_json.as_bytes())
+        .await
+        .is_err()
+    {
+        let _ = tokio::fs::remove_dir_all(&tmp_home).await;
+        return None;
+    }
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        Command::new(agy_bin)
+            .arg("models")
+            .env("HOME", &tmp_home)
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&tmp_home).await;
+
+    let Ok(Ok(output)) = out else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_agy_models_to_catalog(&text)
+}
+
 async fn handle_antigravity(
     state: &AppState,
     body: &Map<String, Value>,
@@ -1331,8 +1488,24 @@ async fn handle_antigravity(
                     .get("email")
                     .or_else(|| saved.get("oauth").and_then(|o| o.get("id_token_email")))
                     .or_else(|| saved.get("oauth").and_then(|o| o.get("email")))
-                    .and_then(Value::as_str);
-                let catalog = saved.get("catalog").and_then(Value::as_str);
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let mut catalog = saved
+                    .get("catalog")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned);
+                if (action == "refresh" || catalog.is_none())
+                    && let Some(oauth) = saved.get("oauth")
+                    && let Some(probed) = probe_antigravity_catalog(oauth).await
+                {
+                    let mut updated = saved.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("catalog".to_owned(), Value::String(probed.clone()));
+                        let _ = store.set_login("antigravity", &updated.to_string()).await;
+                    }
+                    catalog = Some(probed);
+                }
                 Ok((
                     StatusCode::OK,
                     json!({
@@ -1547,17 +1720,18 @@ async fn handle_antigravity(
                 .or_else(|| oauth.get("email"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let catalog = probe_antigravity_catalog(&oauth).await;
             let payload = json!({
                 "oauth": oauth,
                 "email": email,
-                "catalog": Value::Null,
+                "catalog": catalog,
             });
             store
                 .set_login("antigravity", &payload.to_string())
                 .await
                 .map_err(|e| e.to_string())?;
 
-            // Also push the fresh token into any already-running Cloud LXD sandboxes
+            // Also push the fresh token + catalog into any already-running Cloud LXD sandboxes
             if let Ok(sandboxes) = store.list_sandboxes().await {
                 for sbx in sandboxes {
                     if sbx.desired_state == DesiredSandboxState::Running
@@ -1573,7 +1747,7 @@ async fn handle_antigravity(
                 json!({
                     "connected": true,
                     "email": email,
-                    "catalog": Value::Null,
+                    "catalog": catalog,
                     "restart": false,
                 }),
             ))

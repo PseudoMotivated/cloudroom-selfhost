@@ -588,7 +588,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(usage["plan"], "self-hosted");
-        assert_eq!(usage["credits"], 999_999);
+        assert_eq!(usage["credits"], 0);
+        assert_eq!(usage["credits_limit"], 999_999);
     }
 
     #[tokio::test]
