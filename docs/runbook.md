@@ -10,7 +10,7 @@ Tailnet (HTTPS via tailscale serve)
         └── cloudroom-gui.service (127.0.0.1:39886, upstream Cloudroom GUI)
               └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge)
                     ├── SpacetimeDB (127.0.0.1:3000, db=cloudroom, loopback only)
-                    ├── LXD Unix socket (core.https_address unset, :8443 closed)
+                    ├── LXD Unix socket (core.https_address unset)
                     └── CoW Sandboxes on cloudroom-br0 (10.244.0.1/24, ACL-isolated)
                           └── Core callbacks -> http://127.0.0.1:9860/api/core (via LXD bind=instance proxy)
 ```
@@ -18,7 +18,7 @@ Tailnet (HTTPS via tailscale serve)
 ## Security Boundaries
 
 - **SpacetimeDB loopback-only**: `spacetimedb.service` binds to `127.0.0.1:3000` with `IPAddressDeny=any` / `IPAddressAllow=localhost`. Do not expose `:3000` on LAN, WAN, tailnet, or `cloudroom-br0`.
-- **Unix-socket-only LXD**: keep `core.https_address` unset so port `:8443` stays closed.
+- **Unix-socket-only LXD**: keep `core.https_address` unset so LXD is not exposed over TCP.
 - **Private tailnet access**: use `tailscale serve --bg` (not `tailscale funnel`).
 - **Sandbox isolation**: `cloudroom-br0` (`10.244.0.1/24`) + `cloudroom-sandbox-acl` block container-to-container traffic, RFC1918 LAN ranges, link-local, Tailscale CGNAT (`100.64.0.0/10`), and every host gateway port except DNS (`53`) and control-plane callbacks (`9860`).
 - **Telemetry off**: `CLOUDROOM_TELEMETRY=false`, `ROOM_TELEMETRY=false`, `DO_NOT_TRACK=1`.
