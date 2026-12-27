@@ -9,18 +9,19 @@ Internal engineering rules for working on `cloudroom-selfhost`. Keep these const
 
 ## Runtime & Security Boundaries
 
+- **Public FOSS hygiene.** Never commit personal IPs, tailnet hostnames, emails, tokens, thread/account IDs, or host-specific environment notes to tracked files or commit messages.
 - **LXD only.** Use LXD (`lxc` CLI and the local LXD Unix socket). Do not add Docker or Incus dependencies or docs.
 - Keep SpacetimeDB bound to loopback (`127.0.0.1:3000`).
 - Keep LXD on its local Unix socket (`core.https_address` unset).
 - Expose the web UI privately over Tailscale via `tailnet-gui-proxy` (`127.0.0.1:39887` -> `127.0.0.1:39886`) and `tailscale serve --bg`, never `tailscale funnel`.
-- Run sandboxes unprivileged (`security.privileged=false`, `cloudroom-agent` without `sudo`) behind `cloudroom-sandbox-acl` (`cloudroom-br0`, `10.244.0.1/24`).
+- Run sandboxes unprivileged (`security.privileged=false`, `cloudroom-agent` without `sudo`) behind `cloudroom-sandbox-acl` (`cloudroom-br0`, `10.244.0.1/24`), with `security.acls` attached on the managed bridge.
 
 ## Upstream Fidelity & Auth
 
-- **No custom OAuth flows** for third-party agent harnesses (Antigravity, Codex, Claude). Always invoke upstream Cloudroom's official CLI login flows (`agy acp --login --disable-telemetry`, OpenAI Device Code flow for Codex, standard OAuth/API key files for Claude).
+- **No custom OAuth flows** for GitHub or third-party agent harnesses (Antigravity, Codex, Claude). Mirror upstream Cloudroom's native login flows (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry` + `agy models`, OpenAI Device Code flow for Codex, standard OAuth/API key files for Claude).
 - Keep upstream `core/` unmodified.
 - Keep upstream `gui/` changes on `main` limited to `patches/gui-selfhost-bootstrap.patch`.
-- Put optional UI tweaks on the `ui-custom` branch under `patches/ui/` using `ops/ui-patches.sh`.
+- Put optional UI tweaks on the `ui-custom` branch under `patches/ui/` using `ops/ui-patches.sh`, and keep `ui-custom` merged with `main`.
 - Run `bash ops/upstream-check.sh` after changing any patch file.
 
 ## Domain Modeling
@@ -28,12 +29,15 @@ Internal engineering rules for working on `cloudroom-selfhost`. Keep these const
 - Model control-plane lifecycles, policies, and delivery states as explicit Rust sum types with checked transitions in `crates/protocol`.
 - Keep `cloudroom-stdb-bridge` stateless; store durable state in SpacetimeDB (`crates/stdb-module`).
 
-## Self-Update Helper (Optional)
+## CI Builds & Self-Update Deployment
 
-On servers configured with `ops/systemd/cloudroom-selfupdate.path`, push changes to GitHub so `ci.yml` builds artifacts, then deploy with:
+- Prefer GitHub Actions (`gh workflow run ci.yml --ref <branch> && gh run watch <run-id>`) over compiling heavy Rust/WASM release targets inside resource-capped sandbox containers.
+- On servers configured with `ops/systemd/cloudroom-selfupdate.path`, `/usr/local/bin/cloudroom-self-update` runs on the control-plane host (e.g., from a Local thread or host shell — not from inside nested Cloud sandboxes). After a green CI run or release tag, deploy atomically with automatic `/health` rollback:
 
 ```bash
-cloudroom-self-update --ci main       # or --release latest / --status
+cloudroom-self-update --ci main       # latest passing ci.yml artifact on branch
+cloudroom-self-update --release       # latest GitHub Release (verifies SHA256SUMS.txt)
+cloudroom-self-update --status        # inspect last update result and log
 ```
 
 ## UI, Copy, & Documentation Rules
