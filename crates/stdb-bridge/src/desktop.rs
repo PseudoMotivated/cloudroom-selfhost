@@ -562,6 +562,21 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
     let Ok(logins) = state.store.list_logins().await else {
         return;
     };
+    if logins.is_empty() {
+        return;
+    }
+    let _ = state
+        .driver
+        .exec(
+            sandbox_name,
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "mkdir -p /home/cloudroom-agent/.config/gh /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini/antigravity-cli /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi/agent /var/lib/cloudroom/history".to_owned(),
+            ],
+            ExecOptions::default(),
+        )
+        .await;
     let mut pushed_any = false;
     for (name, val) in logins {
         let mut extra_file: Option<(&str, String, &str)> = None;
@@ -662,17 +677,23 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             }
             _ => continue,
         };
-        if let Some(text) = content.filter(|s| !s.is_empty())
-            && state
+        if let Some(text) = content.filter(|s| !s.is_empty()) {
+            match state
                 .driver
                 .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
                 .await
-                .is_ok()
-        {
-            pushed_any = true;
+            {
+                Ok(()) => pushed_any = true,
+                Err(err) => tracing::warn!(
+                    sandbox = sandbox_name,
+                    path,
+                    error = %err,
+                    "failed to inject saved login file"
+                ),
+            }
         }
-        if let Some((extra_path, extra_text, extra_mode)) = extra_file
-            && state
+        if let Some((extra_path, extra_text, extra_mode)) = extra_file {
+            match state
                 .driver
                 .push_file(
                     sandbox_name,
@@ -683,9 +704,15 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     None,
                 )
                 .await
-                .is_ok()
-        {
-            pushed_any = true;
+            {
+                Ok(()) => pushed_any = true,
+                Err(err) => tracing::warn!(
+                    sandbox = sandbox_name,
+                    path = extra_path,
+                    error = %err,
+                    "failed to inject extra login file"
+                ),
+            }
         }
     }
     if pushed_any {
