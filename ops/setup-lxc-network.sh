@@ -141,7 +141,7 @@ def port_complement(allowed):
     return ",".join(ranges)
 
 tcp_block = port_complement([53, port])
-udp_block = port_complement([53])
+udp_block = port_complement([53, 67])
 print(f"{gw}|{net}|{','.join(str(c) for c in blocked)}|{tcp_block}|{udp_block}")
 PY
 )
@@ -150,7 +150,7 @@ if [ -z "$POOL" ]; then
   if [ "$DRY_RUN" = 1 ]; then
     POOL="default"
   else
-    POOL=$($CLI storage list --format=csv -c n | head -n1 || true)
+    POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
     [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
   fi
 fi
@@ -206,7 +206,7 @@ egress:
     protocol: udp
     destination_port: "${BLOCKED_UDP_PORTS}"
     state: enabled
-    description: Block host gateway UDP ports except DNS (53)
+    description: Block host gateway UDP ports except DNS (53) and DHCP (67)
   - action: reject
     destination: ${GW_IP}/32
     protocol: icmp4
@@ -224,6 +224,12 @@ egress:
     destination_port: "53"
     state: enabled
     description: Allow DNS queries to bridge dnsmasq
+  - action: allow
+    destination: ${GW_IP}/32
+    protocol: udp
+    destination_port: "67"
+    state: enabled
+    description: Allow DHCP lease renewal to bridge dnsmasq
   - action: allow
     destination: ${GW_IP}/32
     protocol: tcp
