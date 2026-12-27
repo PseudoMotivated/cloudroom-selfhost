@@ -8,7 +8,7 @@ set -euo pipefail
 export HOME="${HOME:-/root}"
 export GH_CONFIG_DIR="${GH_CONFIG_DIR:-/root/.config/gh}"
 
-REQ_DIR="/var/lib/cloudroom-selfhost/update-request"
+REQ_DIR="/var/lib/cloudroom-selfupdate"
 SPEC_FILE="${REQ_DIR}/spec.json"
 RESULT_FILE="${REQ_DIR}/result.json"
 LOG_FILE="${REQ_DIR}/status.log"

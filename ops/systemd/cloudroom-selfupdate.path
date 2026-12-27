@@ -2,7 +2,7 @@
 Description=Watch for Cloudroom self-update requests
 
 [Path]
-PathChanged=/var/lib/cloudroom-selfhost/update-request/spec.json
+PathChanged=/var/lib/cloudroom-selfupdate/spec.json
 Unit=cloudroom-selfupdate.service
 
 [Install]
