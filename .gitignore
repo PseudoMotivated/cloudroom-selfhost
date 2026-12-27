@@ -1,0 +1,14 @@
+/target/
+**/target/
+node_modules/
+**/node_modules/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.bak
+.DS_Store

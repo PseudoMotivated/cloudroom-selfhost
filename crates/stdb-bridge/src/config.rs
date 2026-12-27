@@ -1,0 +1,344 @@
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
+pub const DEFAULT_LISTEN_PORT: u16 = 9860;
+pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
+pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
+pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
+pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
+pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
+pub const DEFAULT_SANDBOX_PIDS_LIMIT: &str = "8192";
+pub const DEFAULT_SPACETIMEDB_URL: &str = "http://127.0.0.1:3000";
+pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("invalid port value: {0}")]
+    InvalidPort(String),
+    #[error("invalid persisted control plane config in {path}: {reason}")]
+    InvalidPersisted { path: PathBuf, reason: String },
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("random generation failed")]
+    Random,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedIdentity {
+    account_id: String,
+    account_email: String,
+    desktop_token: String,
+}
+
+/// Explicit bootstrap authentication policy for `/api/desktop/handoff`.
+///
+/// Unrepresentable invalid state: `RequireToken` can never hold an empty/blank token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapAuthPolicy {
+    OpenLocalOnly,
+    RequireToken(String),
+}
+
+impl BootstrapAuthPolicy {
+    pub fn from_env(raw: Option<String>) -> Self {
+        match raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(token) => Self::RequireToken(token),
+            None => Self::OpenLocalOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub core_callback_url: String,
+    pub website_url: String,
+    pub data_dir: PathBuf,
+    pub account_id: String,
+    pub account_email: String,
+    pub desktop_token: String,
+    pub bootstrap_auth: BootstrapAuthPolicy,
+    pub sandbox_template: String,
+    pub sandbox_profiles: Vec<String>,
+    pub sandbox_memory_limit: String,
+    pub sandbox_cpu_limit: String,
+    pub sandbox_pids_limit: String,
+    pub attach_gpu_by_default: bool,
+    pub storage_pool: Option<String>,
+    pub spacetimedb_url: String,
+    pub spacetimedb_db: String,
+    pub spacetimedb_token: Option<String>,
+}
+
+impl BridgeConfig {
+    pub fn load_from_env() -> Result<Self, ConfigError> {
+        Self::load_with(|key| std::env::var(key).ok())
+    }
+
+    pub fn load_with<F>(get_env: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| {
+            get_env(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+
+        let data_dir = match non_empty("CLOUDROOM_CONTROL_PLANE_DATA_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => default_data_dir(&get_env),
+        };
+
+        let listen_host = non_empty("CLOUDROOM_CONTROL_PLANE_HOST")
+            .unwrap_or_else(|| DEFAULT_LISTEN_HOST.to_owned());
+        let listen_port = parse_port(
+            non_empty("CLOUDROOM_CONTROL_PLANE_PORT").as_deref(),
+            DEFAULT_LISTEN_PORT,
+        )?;
+        let core_callback_url = trim_trailing_slashes(
+            &non_empty("CLOUDROOM_CONTROL_PLANE_CORE_URL")
+                .unwrap_or_else(|| DEFAULT_CORE_CALLBACK_URL.to_owned()),
+        );
+        let website_url = trim_trailing_slashes(
+            &non_empty("CLOUDROOM_WEBSITE_URL")
+                .unwrap_or_else(|| format!("http://{listen_host}:{listen_port}")),
+        );
+
+        let identity = load_or_create_identity(
+            &data_dir,
+            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID").as_deref(),
+            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_EMAIL").as_deref(),
+        )?;
+
+        let desktop_token =
+            non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN").unwrap_or(identity.desktop_token);
+        let bootstrap_auth =
+            BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN"));
+        let sandbox_template = non_empty("CLOUDROOM_SANDBOX_TEMPLATE")
+            .unwrap_or_else(|| DEFAULT_SANDBOX_TEMPLATE.to_owned());
+        let sandbox_profiles = parse_list(
+            non_empty("CLOUDROOM_SANDBOX_PROFILES").as_deref(),
+            &[DEFAULT_SANDBOX_TEMPLATE],
+        );
+        let sandbox_memory_limit = non_empty("CLOUDROOM_SANDBOX_MEMORY_LIMIT")
+            .unwrap_or_else(|| DEFAULT_SANDBOX_MEMORY_LIMIT.to_owned());
+        let sandbox_cpu_limit = non_empty("CLOUDROOM_SANDBOX_CPU_LIMIT")
+            .unwrap_or_else(|| DEFAULT_SANDBOX_CPU_LIMIT.to_owned());
+        let sandbox_pids_limit = non_empty("CLOUDROOM_SANDBOX_PIDS_LIMIT")
+            .unwrap_or_else(|| DEFAULT_SANDBOX_PIDS_LIMIT.to_owned());
+        let attach_gpu_by_default =
+            parse_bool(non_empty("CLOUDROOM_SANDBOX_ATTACH_GPU").as_deref(), false);
+        let storage_pool = non_empty("CLOUDROOM_SANDBOX_STORAGE_POOL");
+        let spacetimedb_url = trim_trailing_slashes(
+            &non_empty("SPACETIMEDB_URL").unwrap_or_else(|| DEFAULT_SPACETIMEDB_URL.to_owned()),
+        );
+        let spacetimedb_db =
+            non_empty("SPACETIMEDB_DB").unwrap_or_else(|| DEFAULT_SPACETIMEDB_DB.to_owned());
+        let spacetimedb_token = non_empty("SPACETIMEDB_TOKEN");
+
+        Ok(Self {
+            listen_host,
+            listen_port,
+            core_callback_url,
+            website_url,
+            data_dir,
+            account_id: identity.account_id,
+            account_email: identity.account_email,
+            desktop_token,
+            bootstrap_auth,
+            sandbox_template,
+            sandbox_profiles,
+            sandbox_memory_limit,
+            sandbox_cpu_limit,
+            sandbox_pids_limit,
+            attach_gpu_by_default,
+            storage_pool,
+            spacetimedb_url,
+            spacetimedb_db,
+            spacetimedb_token,
+        })
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.data_dir.join("control-plane.json")
+    }
+}
+
+pub fn random_hex_32() -> Result<String, ConfigError> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes).map_err(|_| ConfigError::Random)?;
+    Ok(hex::encode(bytes))
+}
+
+fn default_data_dir<F>(get_env: &F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = get_env("XDG_DATA_HOME")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(xdg).join("cloudroom-selfhost");
+    }
+    let home = get_env("HOME")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp".to_owned());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("cloudroom-selfhost")
+}
+
+fn trim_trailing_slashes(s: &str) -> String {
+    s.trim_end_matches('/').to_owned()
+}
+
+fn parse_port(raw: Option<&str>, fallback: u16) -> Result<u16, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(fallback);
+    };
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| ConfigError::InvalidPort(raw.to_owned()))?;
+    if port == 0 {
+        return Err(ConfigError::InvalidPort(raw.to_owned()));
+    }
+    Ok(port)
+}
+
+fn parse_bool(raw: Option<&str>, fallback: bool) -> bool {
+    let Some(raw) = raw else {
+        return fallback;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => true,
+        "0" | "false" | "no" => false,
+        _ => fallback,
+    }
+}
+
+fn parse_list(raw: Option<&str>, fallback: &[&str]) -> Vec<String> {
+    if let Some(raw) = raw {
+        let items: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    fallback.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn load_or_create_identity(
+    data_dir: &Path,
+    env_account_id: Option<&str>,
+    env_email: Option<&str>,
+) -> Result<PersistedIdentity, ConfigError> {
+    fs::create_dir_all(data_dir).map_err(|source| ConfigError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+
+    let config_path = data_dir.join("control-plane.json");
+    if config_path.exists() {
+        let raw = fs::read_to_string(&config_path).map_err(|source| ConfigError::Io {
+            path: config_path.clone(),
+            source,
+        })?;
+        let parsed: PersistedIdentity = serde_json::from_str(&raw)?;
+        if parsed.account_id.is_empty()
+            || parsed.account_email.is_empty()
+            || parsed.desktop_token.len() < 32
+        {
+            return Err(ConfigError::InvalidPersisted {
+                path: config_path,
+                reason: "accountId/accountEmail must be non-empty and desktopToken >= 32 chars"
+                    .to_owned(),
+            });
+        }
+        return Ok(PersistedIdentity {
+            account_id: env_account_id
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(parsed.account_id),
+            account_email: env_email
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(parsed.account_email),
+            desktop_token: parsed.desktop_token,
+        });
+    }
+
+    let identity = PersistedIdentity {
+        account_id: env_account_id
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        account_email: env_email
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_EMAIL.to_owned()),
+        desktop_token: random_hex_32()?,
+    };
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let tmp_path = data_dir.join(format!("control-plane.json.tmp.{suffix}"));
+    let mut encoded = serde_json::to_vec_pretty(&identity)?;
+    encoded.push(b'\n');
+
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|source| ConfigError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        file.write_all(&encoded).map_err(|source| ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        }
+    })?;
+    fs::rename(&tmp_path, &config_path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        ConfigError::Io {
+            path: config_path.clone(),
+            source,
+        }
+    })?;
+
+    Ok(identity)
+}

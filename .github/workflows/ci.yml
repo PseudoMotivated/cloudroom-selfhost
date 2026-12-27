@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main, ui-custom]
+  pull_request:
+    branches: [main, ui-custom]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust build & clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace with clippy
+        run: cargo clippy --locked --workspace --exclude cloudroom-stdb-module --all-targets -- -D warnings
+
+      - name: Build cloudroom-stdb-bridge (release)
+        run: cargo build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge
+
+      - name: Build cloudroom-stdb-module (wasm32-unknown-unknown release)
+        run: cargo build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudroom-selfhost-linux-x86_64
+          retention-days: 7
+          path: |
+            target/release/cloudroom-stdb-bridge
+            target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm
+
+  scripts-and-upstream:
+    name: Scripts, syntax & upstream patch check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Syntax check bash, Python, and Node scripts
+        run: |
+          for f in ops/*.sh e2e/*.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate-merge-sqlite.py
+          node --check ops/tailnet-gui-proxy.mjs
+          node --check ops/migrate-pull-remote.mjs
+
+      - name: ShellCheck ops and E2E scripts (errors only)
+        run: shellcheck -S error ops/*.sh e2e/*.sh
+
+      - name: Verify patches against live davidondrej/cloudroom
+        run: bash ops/upstream-check.sh

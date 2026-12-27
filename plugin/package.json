@@ -1,0 +1,22 @@
+{
+  "name": "room-plugin-selfhost-stdb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mirrors Cloudroom projects, threads, and events into the self-hosted SpacetimeDB bridge without modifying upstream GUI files.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Self-Hosted SpacetimeDB Sync",
+    "description": "Zero-invasive mirror from Cloudroom GUI into SpacetimeDB via cloudroom-stdb-bridge, plus room-cli stdb commands.",
+    "branding": {
+      "icon": "Database"
+    },
+    "server": "./server.ts",
+    "skills": ["skills"]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/sync.test.ts"
+  }
+}

@@ -1,0 +1,2459 @@
+use crate::{AgyLoginRun, AppState};
+use crate::auth::{authenticate_desktop, verify_bootstrap_auth};
+use crate::config::{BridgeConfig, random_hex_32};
+use crate::stdb_client::{LoopRecord, SandboxRecord, StateStore, StoreError, now_ms, unix_ms_to_iso8601};
+use axum::Json;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use cloudroom_lxc_driver::{CreateSandboxOptions, ExecOptions, SandboxState};
+use cloudroom_selfhost_protocol::{
+    AutoDeletePolicy, DesiredSandboxState, LoopMode, SandboxLifecycle, SandboxPort,
+    ThreadAccessLevel,
+};
+use http::{HeaderMap, Method, StatusCode};
+use ring::digest::{SHA256, digest};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use uuid::Uuid;
+
+const MAX_DESKTOP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+const LOGIN_NAMES: &[&str] = &[
+    "claude",
+    "codex",
+    "pi",
+    "github",
+    "cursor",
+    "opencode",
+    "mcp",
+    "hermes",
+    "devin",
+    "kimi",
+    "antigravity",
+    "openclaw",
+    "agent-zero",
+    "omp",
+    "a0lite",
+];
+
+const SAAS_STUB_PATHS: &[&str] = &[
+    "popups",
+    "leaderboard",
+    "referrals",
+    "wrapped",
+    "gpu",
+    "gpu-offer",
+    "loop-offer",
+    "setup-events",
+    "shares",
+    "org",
+    "push",
+    "snippets",
+    "plugins",
+    "projects",
+    "project-shares",
+    "connectors",
+    "decide",
+    "director",
+    "inference",
+    "uncensored",
+    "sandbox-resize",
+    "setup-share",
+    "project-suggest",
+    "refusal-check",
+    "search-rank",
+    "skill-rank",
+    "usage-request",
+    "voice-token",
+    "config",
+];
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [(http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response()
+}
+
+pub async fn loop_templates() -> Response {
+    json_response(StatusCode::OK, json!([]))
+}
+
+pub fn sandbox_name_for_thread(thread_id: &str) -> String {
+    let mut slug = String::with_capacity(thread_id.len());
+    let mut prev_dash = false;
+    for ch in thread_id.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let candidate = if slug.is_empty() {
+        "room-sandbox".to_owned()
+    } else {
+        format!("room-{slug}")
+    };
+    if candidate.len() <= 62 {
+        return candidate;
+    }
+    let hash = hex::encode(digest(&SHA256, thread_id.as_bytes()).as_ref());
+    let prefix = candidate[..53].trim_end_matches('-');
+    format!("{prefix}-{}", &hash[..8])
+}
+
+fn make_store_id(thread_id: &str) -> String {
+    let hash = hex::encode(digest(&SHA256, thread_id.as_bytes()).as_ref());
+    format!("st_{}", &hash[..16])
+}
+
+fn is_valid_session_id(candidate: &str) -> bool {
+    let Some(rest) = candidate.strip_prefix("cr_") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 80
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn normalize_session_id(candidate: Option<&str>, fallback_store_id: &str) -> String {
+    if let Some(s) = candidate
+        && is_valid_session_id(s)
+    {
+        return s.to_owned();
+    }
+    let cleaned: String = fallback_store_id
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .take(77)
+        .collect();
+    format!("cr_{cleaned}")
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_secrets_field(value: Option<&Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect(),
+        ),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Some(Vec::new());
+            }
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+                return Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                );
+            }
+            Some(
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect(),
+            )
+        }
+        Some(_) => None,
+    }
+}
+
+fn hint_for_value(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() >= 8 {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("…{tail}")
+    } else {
+        "set".to_owned()
+    }
+}
+
+pub fn unlimited_usage_response() -> Value {
+    json!({
+        "plan": "self-hosted",
+        "credits": 999_999,
+        "credits_limit": 999_999,
+        "resets_at": null,
+        "extra_credits": 0,
+        "extra_credits_total": 0,
+        "call_eligible": true,
+        "threads_left": 999_999,
+        "threads_hour_left": 999_999,
+        "recheck_seconds": 600,
+        "burning": []
+    })
+}
+
+fn build_handoff_response(config: &BridgeConfig) -> Value {
+    json!({
+        "account": {
+            "id": config.account_id,
+            "email": config.account_email
+        },
+        "sandboxes": {
+            "token": config.desktop_token
+        }
+    })
+}
+
+fn build_reach(rec: &SandboxRecord) -> Value {
+    let restricted_env = rec
+        .environment_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let allow_mac = if restricted_env { false } else { rec.allow_mac };
+    json!({
+        "keys": rec.secrets,
+        "environment": rec.environment_id,
+        "allow_mac": allow_mac,
+        "mac_jobs": allow_mac,
+        "unlockable": rec.secrets.is_some() || !rec.allow_mac
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WakeSource {
+    Template,
+    Resume,
+    Reuse,
+}
+
+impl WakeSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Template => "template",
+            Self::Resume => "resume",
+            Self::Reuse => "reuse",
+        }
+    }
+}
+
+/// Valid API view states for `/api/desktop/sandboxes`.
+///
+/// Unrepresentable invalid state: `Awake` always carries a `SandboxRecord` (guaranteeing
+/// `origin`, `coreUrl`, `token`, and `reach`), and only `Awake` can attach `startup` timing.
+enum SandboxViewState<'a> {
+    New,
+    Awake {
+        record: &'a SandboxRecord,
+        startup: Option<(WakeSource, u64)>,
+    },
+    Asleep(Option<&'a SandboxRecord>),
+    Archived,
+    Deleted,
+}
+
+fn build_view(thread: &str, view: SandboxViewState<'_>) -> Value {
+    let (state_str, generation, awake_record, startup) = match view {
+        SandboxViewState::New => ("new", 1, None, None),
+        SandboxViewState::Awake { record, startup } => {
+            ("awake", record.generation, Some(record), startup)
+        }
+        SandboxViewState::Asleep(rec) => ("asleep", rec.map(|r| r.generation).unwrap_or(1), None, None),
+        SandboxViewState::Archived => ("archived", 1, None, None),
+        SandboxViewState::Deleted => ("deleted", 1, None, None),
+    };
+
+    let mut obj = Map::new();
+    obj.insert("thread".to_owned(), json!(thread));
+    obj.insert("state".to_owned(), json!(state_str));
+    obj.insert("generation".to_owned(), json!(generation));
+    obj.insert("issue".to_owned(), Value::Null);
+    obj.insert("vps".to_owned(), json!(false));
+    if let Some(r) = awake_record {
+        obj.insert("origin".to_owned(), json!(r.core_url));
+        obj.insert("coreUrl".to_owned(), json!(r.core_url));
+        obj.insert("token".to_owned(), json!(r.core_token));
+        obj.insert("reach".to_owned(), build_reach(r));
+    }
+    if let Some((source, duration_ms)) = startup {
+        obj.insert(
+            "startup".to_owned(),
+            json!({ "source": source.as_str(), "duration_ms": duration_ms }),
+        );
+    }
+    Value::Object(obj)
+}
+
+async fn get_settings(store: &dyn StateStore) -> Result<Map<String, Value>, StoreError> {
+    let raw = store.get_config("settings").await?;
+    let Some(raw) = raw else {
+        return Ok(Map::new());
+    };
+    Ok(serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default())
+}
+
+async fn patch_settings(
+    store: &dyn StateStore,
+    patch: Map<String, Value>,
+) -> Result<Map<String, Value>, StoreError> {
+    let mut current = get_settings(store).await?;
+    for (k, v) in patch {
+        current.insert(k, v);
+    }
+    let encoded = serde_json::to_string(&Value::Object(current.clone()))?;
+    store.set_config("settings", &encoded).await?;
+    Ok(current)
+}
+
+async fn safe_status(state: &AppState, name: &str) -> SandboxState {
+    state
+        .driver
+        .status(name)
+        .await
+        .unwrap_or(SandboxState::Missing)
+}
+
+async fn build_core_env(
+    config: &BridgeConfig,
+    store: &dyn StateStore,
+    store_id: &str,
+    core_token: &str,
+    secrets: Option<&[String]>,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut env = BTreeMap::new();
+    let saved = store.list_env_secrets().await?;
+    for (k, v) in saved {
+        let allowed = match secrets {
+            None => true,
+            Some(list) => list.iter().any(|entry| entry == &k),
+        };
+        if allowed {
+            env.insert(k, v);
+        }
+    }
+    env.insert("CLOUDROOM_LISTEN".to_owned(), "127.0.0.1:9840".to_owned());
+    env.insert("CLOUDROOM_STORE".to_owned(), store_id.to_owned());
+    env.insert(
+        "CLOUDROOM_STATE_DIR".to_owned(),
+        "/var/lib/cloudroom/history".to_owned(),
+    );
+    env.insert(
+        "CLOUDROOM_ACCOUNT_HOME".to_owned(),
+        "/home/cloudroom-agent".to_owned(),
+    );
+    env.insert(
+        "CLOUDROOM_API_URL".to_owned(),
+        config.core_callback_url.clone(),
+    );
+    env.insert("CLOUDROOM_TOKEN".to_owned(), core_token.to_owned());
+    env.insert("CLOUDROOM_LOCAL_HISTORY".to_owned(), "1".to_owned());
+    env.entry("CLOUDROOM_CODEX_BINARY".to_owned())
+        .or_insert_with(|| "/usr/local/bin/codex".to_owned());
+    env.entry("CLOUDROOM_CODEX_HOME".to_owned())
+        .or_insert_with(|| "/home/cloudroom-agent/.codex".to_owned());
+    env.entry("CLOUDROOM_CODEX_MODEL".to_owned())
+        .or_insert_with(|| "gpt-5.4".to_owned());
+    env.entry("CLOUDROOM_PI_BINARY".to_owned())
+        .or_insert_with(|| "/usr/local/bin/pi".to_owned());
+    env.entry("CLOUDROOM_PI_HOME".to_owned())
+        .or_insert_with(|| "/home/cloudroom-agent/.pi/agent".to_owned());
+    env.entry("CLOUDROOM_PI_MODEL".to_owned())
+        .or_insert_with(|| "claude-sonnet-4-6".to_owned());
+    env.entry("CLOUDROOM_PI_PROVIDER".to_owned())
+        .or_insert_with(|| "anthropic".to_owned());
+    Ok(env)
+}
+
+async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
+    let Ok(logins) = state.store.list_logins().await else {
+        return;
+    };
+    let mut pushed_any = false;
+    for (name, val) in logins {
+        let (path, content): (&str, Option<String>) = match name.as_str() {
+            "codex" => (
+                "/home/cloudroom-agent/.codex/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "claude" => {
+                if let Some(obj) = val.as_object() {
+                    if let Some(tok) = obj.get("token").and_then(Value::as_str) {
+                        let plan = obj.get("plan").and_then(Value::as_str).unwrap_or("");
+                        (
+                            "/var/lib/cloudroom/history/claude-oauth-token",
+                            Some(format!("{tok}\n{plan}\n")),
+                        )
+                    } else if let Some(key) = obj.get("apiKey").and_then(Value::as_str) {
+                        (
+                            "/var/lib/cloudroom/history/claude-api-key",
+                            Some(format!("{key}\n")),
+                        )
+                    } else {
+                        (
+                            "/home/cloudroom-agent/.claude/.credentials.json",
+                            serde_json::to_string(&val).ok(),
+                        )
+                    }
+                } else {
+                    (
+                        "/home/cloudroom-agent/.claude/.credentials.json",
+                        val.as_str().map(ToOwned::to_owned),
+                    )
+                }
+            }
+            "opencode" => (
+                "/home/cloudroom-agent/.local/share/opencode/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "pi" => (
+                "/home/cloudroom-agent/.pi/agent/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "antigravity" => {
+                if let Some(obj) = val.as_object() {
+                    if let Some(api_key) = obj.get("apiKey").and_then(Value::as_str) {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-api-key",
+                            Some(api_key.to_owned()),
+                        )
+                    } else if let Some(oauth) = obj.get("oauth") {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                            serde_json::to_string(oauth).ok(),
+                        )
+                    } else {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                            serde_json::to_string(&val).ok(),
+                        )
+                    }
+                } else {
+                    (
+                        "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                        val.as_str().map(ToOwned::to_owned),
+                    )
+                }
+            }
+            _ => continue,
+        };
+        if let Some(text) = content.filter(|s| !s.is_empty())
+            && state
+                .driver
+                .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
+                .await
+                .is_ok()
+        {
+            pushed_any = true;
+        }
+    }
+    if pushed_any {
+        let _ = state
+            .driver
+            .exec(
+                sandbox_name,
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
+                ],
+                ExecOptions::default(),
+            )
+            .await;
+    }
+}
+
+async fn wake_lock_for(state: &AppState, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = state.wake_locks.lock().await;
+    map.entry(thread.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+async fn ensure_sandbox_awake(
+    state: &AppState,
+    thread: &str,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let lock = wake_lock_for(state, thread).await;
+    let _guard = lock.lock().await;
+
+    let started = Instant::now();
+    let existing = state
+        .store
+        .get_sandbox(thread)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sandbox_name = existing
+        .as_ref()
+        .map(|r| r.sandbox_name.clone())
+        .unwrap_or_else(|| sandbox_name_for_thread(thread));
+    let status = safe_status(state, &sandbox_name).await;
+
+    let (mut record, source) = if let Some(mut rec) = existing.clone()
+        && status == SandboxState::Running
+    {
+        let next_session = non_empty_str(body.get("session"))
+            .or_else(|| rec.session_id().map(ToOwned::to_owned));
+        if let Some(p) = non_empty_str(body.get("parent")) {
+            rec.parent_thread_id = Some(p);
+        }
+        rec.desired_state = DesiredSandboxState::Running;
+        rec.lifecycle = SandboxLifecycle::Running(next_session);
+        rec.updated_at_ms = now_ms();
+        (rec, WakeSource::Reuse)
+    } else if let Some(mut rec) = existing.clone()
+        && status == SandboxState::Stopped
+    {
+        state
+            .driver
+            .start(&sandbox_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let next_session = non_empty_str(body.get("session"))
+            .or_else(|| rec.session_id().map(ToOwned::to_owned));
+        if let Some(p) = non_empty_str(body.get("parent")) {
+            rec.parent_thread_id = Some(p);
+        }
+        rec.desired_state = DesiredSandboxState::Running;
+        rec.lifecycle = SandboxLifecycle::Running(next_session);
+        rec.updated_at_ms = now_ms();
+        (rec, WakeSource::Resume)
+    } else {
+        let used_ports: Vec<u16> = state
+            .store
+            .list_sandboxes()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|s| s.core_port.get())
+            .collect();
+        let core_port = state
+            .driver
+            .allocate_port(&used_ports)
+            .await
+            .map_err(|e| e.to_string())?;
+        let core_token = random_hex_32().map_err(|e| e.to_string())?;
+        let store_id = existing
+            .as_ref()
+            .map(|r| r.store_id.clone())
+            .unwrap_or_else(|| make_store_id(thread));
+        let secrets = existing
+            .as_ref()
+            .map(|r| r.secrets.clone())
+            .unwrap_or_else(|| parse_secrets_field(body.get("secrets")));
+        let environment_id = existing
+            .as_ref()
+            .and_then(|r| r.environment_id.clone())
+            .or_else(|| non_empty_str(body.get("environment_id")));
+        let allow_mac = existing
+            .as_ref()
+            .map(|r| r.allow_mac)
+            .unwrap_or_else(|| body.get("allow_mac").and_then(Value::as_bool).unwrap_or(true));
+        let attach_gpu = existing
+            .as_ref()
+            .map(|r| r.gpu_attached)
+            .unwrap_or(state.config.attach_gpu_by_default);
+
+        let core_env = build_core_env(
+            &state.config,
+            state.store.as_ref(),
+            &store_id,
+            &core_token,
+            secrets.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut labels = BTreeMap::new();
+        labels.insert("thread".to_owned(), thread.to_owned());
+        labels.insert("store".to_owned(), store_id.clone());
+
+        let (created_name, created_port) = state
+            .driver
+            .create(
+                &sandbox_name,
+                CreateSandboxOptions {
+                    template: state.config.sandbox_template.clone(),
+                    core_port,
+                    callback_port: Some(state.config.listen_port),
+                    core_env,
+                    profiles: state.config.sandbox_profiles.clone(),
+                    memory_limit: Some(state.config.sandbox_memory_limit.clone()),
+                    cpu_limit: Some(state.config.sandbox_cpu_limit.clone()),
+                    pids_limit: Some(state.config.sandbox_pids_limit.clone()),
+                    attach_gpu,
+                    storage_pool: state.config.storage_pool.clone(),
+                    labels,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
+
+        if safe_status(state, &created_name).await != SandboxState::Running {
+            state
+                .driver
+                .start(&created_name)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        inject_saved_logins(state, &created_name).await;
+
+        let now = now_ms();
+        let initial_session = non_empty_str(body.get("session"))
+            .or_else(|| existing.as_ref().and_then(|r| r.session_id().map(ToOwned::to_owned)));
+        let rec = SandboxRecord {
+            thread_id: thread.to_owned(),
+            sandbox_name: created_name,
+            store_id,
+            core_port: valid_port,
+            core_url: format!("http://127.0.0.1:{}", valid_port.get()),
+            core_token,
+            parent_thread_id: non_empty_str(body.get("parent"))
+                .or_else(|| existing.as_ref().and_then(|r| r.parent_thread_id.clone())),
+            environment_id,
+            secrets,
+            allow_mac,
+            gpu_attached: attach_gpu,
+            desired_state: DesiredSandboxState::Running,
+            lifecycle: SandboxLifecycle::Running(initial_session),
+            generation: existing.as_ref().map(|r| r.generation).unwrap_or(1),
+            created_at_ms: existing.as_ref().map(|r| r.created_at_ms).unwrap_or(now),
+            updated_at_ms: now,
+        };
+        (rec, WakeSource::Template)
+    };
+
+    record = state
+        .store
+        .upsert_sandbox(record)
+        .await
+        .map_err(|e| e.to_string())?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    Ok((
+        StatusCode::OK,
+        build_view(
+            thread,
+            SandboxViewState::Awake {
+                record: &record,
+                startup: Some((source, duration_ms)),
+            },
+        ),
+    ))
+}
+
+async fn handle_sandboxes(
+    state: &AppState,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    match action {
+        "wake" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            ensure_sandbox_awake(state, &thread, body).await
+        }
+        "awake" => {
+            let records = state.store.list_sandboxes().await.map_err(|e| e.to_string())?;
+            let mut sandboxes = Vec::new();
+            for rec in records {
+                if safe_status(state, &rec.sandbox_name).await == SandboxState::Running {
+                    sandboxes.push(json!({
+                        "thread": rec.thread_id,
+                        "origin": rec.core_url,
+                        "token": rec.core_token
+                    }));
+                }
+            }
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "sandboxes": sandboxes,
+                    "runs": [],
+                    "recheck_ms": 15_000
+                }),
+            ))
+        }
+        "lookup" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
+                return Ok((StatusCode::OK, build_view(&thread, SandboxViewState::New)));
+            };
+            let view = match safe_status(state, &rec.sandbox_name).await {
+                SandboxState::Running => SandboxViewState::Awake {
+                    record: &rec,
+                    startup: None,
+                },
+                SandboxState::Stopped => SandboxViewState::Asleep(Some(&rec)),
+                SandboxState::Missing => SandboxViewState::New,
+            };
+            Ok((StatusCode::OK, build_view(&thread, view)))
+        }
+        "mode" => Ok((
+            StatusCode::OK,
+            json!({
+                "sandboxes": true,
+                "limited": false,
+                "queue": null,
+                "region_blocked": false,
+                "capacity": null,
+                "plan": "self-hosted",
+                "preload": false,
+                "failed_renewal": null,
+                "recheck_ms": 300_000
+            }),
+        )),
+        "usage" => Ok((StatusCode::OK, unlimited_usage_response())),
+        "usage_wave" => Ok((StatusCode::OK, json!({ "wave": null }))),
+        "usage_view" => Ok((
+            StatusCode::OK,
+            json!({
+                "plan": "self-hosted",
+                "credits": 999_999,
+                "credits_limit": 999_999,
+                "threads_left": 999_999,
+                "threads_hour_left": 999_999,
+                "rows": []
+            }),
+        )),
+        "thread_credits" => Ok((
+            StatusCode::OK,
+            json!({
+                "since": unix_ms_to_iso8601(now_ms()),
+                "credits": 0,
+                "minutes": [],
+                "gpu": []
+            }),
+        )),
+        "capabilities" => Ok((StatusCode::OK, json!({ "capabilities": null }))),
+        "warm" => Ok((StatusCode::OK, json!({ "ok": true, "recheck_ms": 300_000 }))),
+        "secrets" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "secrets": null,
+                        "keys": null,
+                        "allow_mac": false,
+                        "mac_jobs": false,
+                        "found": false,
+                        "environment": null,
+                        "unlockable": false
+                    }),
+                ));
+            };
+            let restricted_env = rec
+                .environment_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let allow_mac = if restricted_env { false } else { rec.allow_mac };
+            let secrets_val = if restricted_env {
+                json!([])
+            } else {
+                json!(rec.secrets)
+            };
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "secrets": secrets_val,
+                    "keys": rec.secrets,
+                    "allow_mac": allow_mac,
+                    "mac_jobs": allow_mac,
+                    "found": true,
+                    "environment": rec.environment_id,
+                    "unlockable": rec.secrets.is_some() || !rec.allow_mac
+                }),
+            ))
+        }
+        "allow_mac" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let Some(mut rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
+                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Sandbox not found." })));
+            };
+            rec.allow_mac = true;
+            rec.updated_at_ms = now_ms();
+            state.store.upsert_sandbox(rec).await.map_err(|e| e.to_string())?;
+            Ok((StatusCode::OK, json!({ "ok": true, "allow_mac": true })))
+        }
+        "unlock_access" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let Some(mut rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
+                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Sandbox not found." })));
+            };
+            rec.secrets = None;
+            rec.allow_mac = true;
+            rec.updated_at_ms = now_ms();
+            state.store.upsert_sandbox(rec).await.map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({ "ok": true, "secrets": null, "allow_mac": true }),
+            ))
+        }
+        "children" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let children: Vec<Value> = state
+                .store
+                .list_children(&thread)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|rec| {
+                    json!({
+                        "thread": rec.thread_id,
+                        "sandboxName": rec.sandbox_name,
+                        "coreUrl": rec.core_url,
+                        "origin": rec.core_url,
+                        "storeId": rec.store_id,
+                        "session": rec.session_id(),
+                        "parent": rec.parent_thread_id,
+                        "environment": rec.environment_id,
+                        "gpuAttached": rec.gpu_attached,
+                        "createdAt": rec.created_at_ms,
+                        "updatedAt": rec.updated_at_ms
+                    })
+                })
+                .collect();
+            Ok((StatusCode::OK, json!({ "children": children })))
+        }
+        "stop" | "archive" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let (desired, view) = if action == "archive" {
+                (DesiredSandboxState::Archived, SandboxViewState::Archived)
+            } else {
+                (DesiredSandboxState::Stopped, SandboxViewState::Asleep(None))
+            };
+            if let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
+                let status = safe_status(state, &rec.sandbox_name).await;
+                if status == SandboxState::Running {
+                    state
+                        .driver
+                        .stop(&rec.sandbox_name, false)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let next_lifecycle = match status {
+                    SandboxState::Missing => SandboxLifecycle::Missing,
+                    SandboxState::Running | SandboxState::Stopped => {
+                        SandboxLifecycle::Stopped(rec.session_id().map(ToOwned::to_owned))
+                    }
+                };
+                state
+                    .store
+                    .update_sandbox_state(&thread, desired, next_lifecycle)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok((StatusCode::OK, build_view(&thread, view)))
+        }
+        "restore" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
+            if let Some(ref r) = rec
+                && safe_status(state, &r.sandbox_name).await == SandboxState::Running
+            {
+                return Ok((
+                    StatusCode::OK,
+                    build_view(
+                        &thread,
+                        SandboxViewState::Awake {
+                            record: r,
+                            startup: None,
+                        },
+                    ),
+                ));
+            }
+            Ok((
+                StatusCode::OK,
+                build_view(&thread, SandboxViewState::Asleep(rec.as_ref())),
+            ))
+        }
+        "delete" | "remove" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            if let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
+                let status = safe_status(state, &rec.sandbox_name).await;
+                if status == SandboxState::Running {
+                    state
+                        .driver
+                        .stop(&rec.sandbox_name, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                if status != SandboxState::Missing {
+                    state
+                        .driver
+                        .delete(&rec.sandbox_name)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                state.store.delete_sandbox(&thread).await.map_err(|e| e.to_string())?;
+            }
+            Ok((StatusCode::OK, build_view(&thread, SandboxViewState::Deleted)))
+        }
+        "label" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            if let Some(mut rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
+                if let Some(s) = non_empty_str(body.get("session")) {
+                    rec.lifecycle = match rec.lifecycle {
+                        SandboxLifecycle::Running(_) => SandboxLifecycle::Running(Some(s)),
+                        SandboxLifecycle::Stopped(_) | SandboxLifecycle::Provisioning => {
+                            SandboxLifecycle::Stopped(Some(s))
+                        }
+                        SandboxLifecycle::Missing => SandboxLifecycle::Missing,
+                    };
+                }
+                if body.get("parent") == Some(&Value::Null) {
+                    rec.parent_thread_id = None;
+                } else if let Some(p) = non_empty_str(body.get("parent")) {
+                    rec.parent_thread_id = Some(p);
+                }
+                rec.updated_at_ms = now_ms();
+                state.store.upsert_sandbox(rec).await.map_err(|e| e.to_string())?;
+            }
+            Ok((StatusCode::OK, json!({ "saved": true })))
+        }
+        "threads" => {
+            let sandboxes = state.store.list_sandboxes().await.map_err(|e| e.to_string())?;
+            let threads: Vec<Value> = sandboxes
+                .into_iter()
+                .map(|rec| {
+                    let created_iso = unix_ms_to_iso8601(rec.created_at_ms);
+                    let updated_iso = unix_ms_to_iso8601(rec.updated_at_ms);
+                    json!({
+                        "thread": rec.thread_id,
+                        "session": normalize_session_id(rec.session_id(), &rec.store_id),
+                        "project": "personal",
+                        "project_name": null,
+                        "repository": null,
+                        "title": null,
+                        "state": "open",
+                        "sandbox": rec.sandbox_name,
+                        "harness": null,
+                        "model": null,
+                        "reasoning": null,
+                        "parent": rec.parent_thread_id,
+                        "parent_state": null,
+                        "loop": false,
+                        "pinned_at": null,
+                        "created_at": created_iso,
+                        "woke_at": updated_iso,
+                        "updated_at": updated_iso
+                    })
+                })
+                .collect();
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "threads": threads,
+                    "next": "",
+                    "more": false,
+                    "recheck_ms": 60_000,
+                    "recheck_offline_ms": 600_000
+                }),
+            ))
+        }
+        "records" => Ok((StatusCode::OK, json!({ "records": [], "more": false }))),
+        "local" => Ok((StatusCode::OK, json!({ "saved": true }))),
+        "move" => {
+            let Some(thread) = non_empty_str(body.get("thread")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
+            let view = match rec.as_ref() {
+                None => SandboxViewState::New,
+                Some(r) => match safe_status(state, &r.sandbox_name).await {
+                    SandboxState::Running => SandboxViewState::Awake {
+                        record: r,
+                        startup: None,
+                    },
+                    SandboxState::Stopped => SandboxViewState::Asleep(Some(r)),
+                    SandboxState::Missing => SandboxViewState::New,
+                },
+            };
+            Ok((StatusCode::OK, build_view(&thread, view)))
+        }
+        "from_copy" | "codex" | "github" => Ok((StatusCode::OK, json!({ "ok": true }))),
+        _ => {
+            let label = if action.is_empty() { "(empty)" } else { action };
+            Ok((
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Unknown sandbox action: {label}") }),
+            ))
+        }
+    }
+}
+
+async fn handle_vps(_state: &AppState, body: &Map<String, Value>) -> Result<Value, String> {
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+
+    if action == "code" {
+        return Ok(json!({ "code": "SELFHOST", "expiresAt": null }));
+    }
+
+    // Report VPS as disconnected so the UI treats this self-hosted LXD backend as native "Cloud"
+    // rather than labeling threads as "VPS".
+    Ok(json!({
+        "connected": false,
+        "name": null,
+        "useForCloud": false,
+        "fallback": false,
+        "busy": null,
+        "state": "disconnected",
+        "critical": null,
+        "health": null
+    }))
+}
+
+fn decode_jwt_claims(jwt: &str) -> Option<Value> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn handle_codex_accounts(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("list");
+    let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+    let stored = settings
+        .get("codexAccounts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut selected: Option<String> = stored
+        .get("selected")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut accounts: Vec<Value> = stored
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut mutated = false;
+    match action {
+        "list" => {}
+        "add" => {
+            let Some(tokens) = body.get("tokens").and_then(Value::as_object) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing tokens." })));
+            };
+            let Some(access_token) = non_empty_str(tokens.get("access_token")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing access_token." })));
+            };
+            let refresh_token = non_empty_str(tokens.get("refresh_token")).unwrap_or_default();
+            let id_token = non_empty_str(tokens.get("id_token")).unwrap_or_default();
+            let claims = decode_jwt_claims(&id_token).or_else(|| decode_jwt_claims(&access_token));
+            let email = claims
+                .as_ref()
+                .and_then(|c| c.get("email"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let auth_claim = claims
+                .as_ref()
+                .and_then(|c| c.get("https://api.openai.com/auth"));
+            let plan = auth_claim
+                .and_then(|a| a.get("chatgpt_plan_type"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let account_id = auth_claim
+                .and_then(|a| a.get("chatgpt_account_id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let expires_at = claims
+                .as_ref()
+                .and_then(|c| c.get("exp"))
+                .and_then(Value::as_i64)
+                .map(|s| s * 1000);
+            let id = format!("cdx_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let name = non_empty_str(body.get("name")).or_else(|| email.clone());
+
+            accounts.push(json!({
+                "id": id,
+                "name": name,
+                "email": email,
+                "plan": plan,
+                "accountId": account_id,
+                "error": Value::Null,
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "idToken": id_token,
+                "expiresAt": expires_at,
+            }));
+            if body.get("use").and_then(Value::as_bool).unwrap_or(false) || selected.is_none() {
+                selected = Some(id);
+            }
+            let auth_json = json!({
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "id_token": id_token,
+                    "account_id": account_id,
+                }
+            });
+            let _ = store.set_login("codex", &auth_json.to_string()).await;
+            mutated = true;
+        }
+        "use" => {
+            selected = non_empty_str(body.get("id"));
+            if let Some(sel) = selected.as_deref()
+                && let Some(acct) = accounts.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(sel))
+            {
+                let auth_json = json!({
+                    "tokens": {
+                        "access_token": acct.get("accessToken").and_then(Value::as_str).unwrap_or(""),
+                        "refresh_token": acct.get("refreshToken").and_then(Value::as_str).unwrap_or(""),
+                        "id_token": acct.get("idToken").and_then(Value::as_str).unwrap_or(""),
+                        "account_id": acct.get("accountId").and_then(Value::as_str),
+                    }
+                });
+                let _ = store.set_login("codex", &auth_json.to_string()).await;
+            }
+            mutated = true;
+        }
+        "remove" => {
+            if let Some(id) = non_empty_str(body.get("id")) {
+                accounts.retain(|a| a.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                if selected.as_deref() == Some(id.as_str()) {
+                    selected = accounts
+                        .first()
+                        .and_then(|a| a.get("id"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                mutated = true;
+            }
+        }
+        "rename" => {
+            if let Some(id) = non_empty_str(body.get("id")) {
+                let next_name = non_empty_str(body.get("name"));
+                for acct in &mut accounts {
+                    if acct.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        && let Some(obj) = acct.as_object_mut()
+                    {
+                        obj.insert("name".to_owned(), json!(next_name));
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        "move" => {
+            if let Some(id) = non_empty_str(body.get("id"))
+                && let Some(idx) = accounts
+                    .iter()
+                    .position(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                let dir = body.get("direction").and_then(Value::as_str).unwrap_or("");
+                if dir == "up" && idx > 0 {
+                    accounts.swap(idx, idx - 1);
+                    mutated = true;
+                } else if dir == "down" && idx + 1 < accounts.len() {
+                    accounts.swap(idx, idx + 1);
+                    mutated = true;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if mutated {
+        let mut patch = Map::new();
+        patch.insert(
+            "codexAccounts".to_owned(),
+            json!({ "selected": selected, "accounts": accounts }),
+        );
+        patch_settings(store, patch)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let public_accounts: Vec<Value> = accounts
+        .iter()
+        .filter_map(|a| {
+            let access_token = a.get("accessToken").and_then(Value::as_str)?;
+            if access_token.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "id": a.get("id").and_then(Value::as_str).unwrap_or(""),
+                "name": a.get("name").cloned().unwrap_or(Value::Null),
+                "email": a.get("email").cloned().unwrap_or(Value::Null),
+                "plan": a.get("plan").cloned().unwrap_or(Value::Null),
+                "accountId": a.get("accountId").cloned().unwrap_or(Value::Null),
+                "error": a.get("error").cloned().unwrap_or(Value::Null),
+                "accessToken": access_token,
+                "expiresAt": a.get("expiresAt").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+
+    Ok((
+        StatusCode::OK,
+        json!({
+            "selected": selected,
+            "accounts": public_accounts,
+        }),
+    ))
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_agy_sign_in_url(output: &str) -> Option<String> {
+    let clean = strip_ansi_escapes(output);
+    let mut rest = clean.as_str();
+    while let Some(idx) = rest.find("https://") {
+        let candidate_slice = &rest[idx..];
+        let end = candidate_slice
+            .find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"' || c == '\'')
+            .unwrap_or(candidate_slice.len());
+        let url = &candidate_slice[..end];
+        if let Ok(parsed) = reqwest::Url::parse(url)
+            && matches!(
+                parsed.host_str(),
+                Some("accounts.google.com") | Some("antigravity.google")
+            )
+            && end < candidate_slice.len()
+        {
+            return Some(url.to_owned());
+        }
+        rest = &candidate_slice[8..];
+    }
+    None
+}
+
+async fn cleanup_agy_run(mut run: AgyLoginRun) {
+    drop(run.stdin.take());
+    let _ = run.child.kill().await;
+    let _ = tokio::fs::remove_dir_all(&run.home_dir).await;
+}
+
+async fn handle_antigravity(
+    state: &AppState,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let store = state.store.as_ref();
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    match action {
+        "status" | "refresh" => {
+            let logins = store.list_logins().await.map_err(|e| e.to_string())?;
+            if let Some(saved) = logins.get("antigravity") {
+                let email = saved
+                    .get("email")
+                    .or_else(|| saved.get("oauth").and_then(|o| o.get("id_token_email")))
+                    .or_else(|| saved.get("oauth").and_then(|o| o.get("email")))
+                    .and_then(Value::as_str);
+                let catalog = saved.get("catalog").and_then(Value::as_str);
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": true,
+                        "email": email,
+                        "catalog": catalog,
+                        "refreshDue": false,
+                    }),
+                ))
+            } else {
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": false,
+                        "email": Value::Null,
+                        "catalog": Value::Null,
+                        "refreshDue": false,
+                    }),
+                ))
+            }
+        }
+        "begin" => {
+            // Reap stale sign-in attempts older than 10 minutes
+            {
+                let mut map = state.agy_logins.lock().await;
+                let stale: Vec<String> = map
+                    .iter()
+                    .filter(|(_, run)| run.started_at.elapsed() > Duration::from_secs(600))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale {
+                    if let Some(run) = map.remove(&k) {
+                        tokio::spawn(cleanup_agy_run(run));
+                    }
+                }
+            }
+
+            let agy_bin = ["/usr/local/bin/agy", "/home/cloudroom/.local/bin/agy"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .ok_or_else(|| "Antigravity CLI (agy) is not installed on this server.".to_owned())?;
+
+            let ticket = Uuid::new_v4().to_string();
+            let home_dir = PathBuf::from(format!("/tmp/cloudroom-agy-login-{ticket}"));
+            tokio::fs::create_dir_all(&home_dir)
+                .await
+                .map_err(|e| format!("failed to create agy login temp dir: {e}"))?;
+
+            // Exact upstream mechanism from cloudroom/gui/plugins/accounts/src/antigravity.ts:
+            // runs official `agy acp --login --disable-telemetry` inside a PTY via `script`.
+            let script_cmd = "cat | /usr/bin/script -q -c 'stty cols 4000 2>/dev/null; exec \"$AGY_BIN\" acp --login --disable-telemetry' /dev/null";
+            let mut cmd = Command::new("/bin/sh");
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let mut child = cmd
+                .arg("-c")
+                .arg(script_cmd)
+                .env("HOME", &home_dir)
+                .env("AGY_BIN", agy_bin)
+                .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("Could not start Antigravity CLI: {e}"))?;
+
+            let stdin = child.stdin.take();
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Missing agy stdout pipe".to_owned())?;
+
+            let mut acc = String::new();
+            let mut buf = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut found_url: Option<String> = None;
+
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(remaining, stdout.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if acc.len() > 32_768 {
+                            let trim = acc.len() - 32_768;
+                            acc.drain(..trim);
+                        }
+                        if let Some(url) = extract_agy_sign_in_url(&acc) {
+                            found_url = Some(url);
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+
+            // Keep draining stdout in the background so agy never blocks on a full pipe.
+            tokio::spawn(async move {
+                let mut drain = [0u8; 2048];
+                while let Ok(n) = stdout.read(&mut drain).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let Some(url) = found_url else {
+                cleanup_agy_run(AgyLoginRun {
+                    child,
+                    stdin,
+                    home_dir,
+                    started_at: Instant::now(),
+                })
+                .await;
+                return Ok((
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": "Antigravity did not show its Google sign-in link. Try again." }),
+                ));
+            };
+
+            state.agy_logins.lock().await.insert(
+                ticket.clone(),
+                AgyLoginRun {
+                    child,
+                    stdin,
+                    home_dir,
+                    started_at: Instant::now(),
+                },
+            );
+
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "ticket": ticket,
+                    "url": url,
+                }),
+            ))
+        }
+        "complete" => {
+            let Some(ticket) = non_empty_str(body.get("ticket")) else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Missing sign-in ticket. Start sign-in again." }),
+                ));
+            };
+            let Some(code) = non_empty_str(body.get("code")) else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Paste the code Google showed." }),
+                ));
+            };
+            let run_opt = state.agy_logins.lock().await.remove(&ticket);
+            let Some(mut run) = run_opt else {
+                return Ok((
+                    StatusCode::GONE,
+                    json!({ "error": "This sign-in expired. Start sign-in again." }),
+                ));
+            };
+
+            if let Some(mut stdin) = run.stdin.take() {
+                let line = format!("{}\n", code.trim());
+                let _ = stdin.write_all(line.as_bytes()).await;
+                let _ = stdin.flush().await;
+            }
+
+            let token_path = run
+                .home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token");
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut token_raw: Option<String> = None;
+            while Instant::now() < deadline {
+                if let Ok(text) = tokio::fs::read_to_string(&token_path).await
+                    && !text.trim().is_empty()
+                {
+                    token_raw = Some(text);
+                    break;
+                }
+                if let Ok(Some(_)) = run.child.try_wait() {
+                    if let Ok(text) = tokio::fs::read_to_string(&token_path).await
+                        && !text.trim().is_empty()
+                    {
+                        token_raw = Some(text);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            cleanup_agy_run(run).await;
+
+            let Some(raw) = token_raw else {
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": false,
+                        "restart": true,
+                    }),
+                ));
+            };
+
+            let oauth: Value = serde_json::from_str(&raw).map_err(|_| {
+                "Antigravity wrote an unreadable token file. Start sign-in again.".to_owned()
+            })?;
+            let email = oauth
+                .get("id_token_email")
+                .or_else(|| oauth.get("email"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let payload = json!({
+                "oauth": oauth,
+                "email": email,
+                "catalog": Value::Null,
+            });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // Also push the fresh token into any already-running Cloud LXD sandboxes
+            if let Ok(sandboxes) = store.list_sandboxes().await {
+                for sbx in sandboxes {
+                    if sbx.desired_state == DesiredSandboxState::Running
+                        && safe_status(state, &sbx.sandbox_name).await == SandboxState::Running
+                    {
+                        inject_saved_logins(state, &sbx.sandbox_name).await;
+                    }
+                }
+            }
+
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": email,
+                    "catalog": Value::Null,
+                    "restart": false,
+                }),
+            ))
+        }
+        "sync" => {
+            let Some(oauth) = body.get("oauth") else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing oauth payload." })));
+            };
+            let catalog = body.get("catalog").and_then(Value::as_str);
+            let email = oauth
+                .get("id_token_email")
+                .or_else(|| oauth.get("email"))
+                .and_then(Value::as_str);
+            let payload = json!({ "oauth": oauth, "catalog": catalog, "email": email });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": email,
+                    "catalog": catalog,
+                    "restart": false,
+                }),
+            ))
+        }
+        "key" => {
+            let Some(api_key) = non_empty_str(body.get("apiKey")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing apiKey." })));
+            };
+            let payload = json!({ "apiKey": api_key });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": Value::Null,
+                    "catalog": Value::Null,
+                }),
+            ))
+        }
+        "cancel" => {
+            if let Some(ticket) = non_empty_str(body.get("ticket"))
+                && let Some(run) = state.agy_logins.lock().await.remove(&ticket)
+            {
+                tokio::spawn(cleanup_agy_run(run));
+            }
+            Ok((StatusCode::OK, json!({ "cancelled": true })))
+        }
+        "disconnect" => {
+            let _ = store.delete_login("antigravity").await;
+            Ok((
+                StatusCode::OK,
+                json!({ "connected": false, "catalog": Value::Null }),
+            ))
+        }
+        _ => Ok((
+            StatusCode::OK,
+            json!({
+                "connected": false,
+                "email": Value::Null,
+                "catalog": Value::Null,
+            }),
+        )),
+    }
+}
+
+async fn handle_logins(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("save");
+    match action {
+        "status" => {
+            let logins = store.list_logins().await.map_err(|e| e.to_string())?;
+            let mut result = Map::new();
+            for &name in LOGIN_NAMES {
+                let present = matches!(
+                    logins.get(name),
+                    Some(v) if !v.is_null() && v.as_str() != Some("")
+                );
+                result.insert(name.to_owned(), json!(present));
+            }
+            Ok((StatusCode::OK, Value::Object(result)))
+        }
+        "get" => {
+            let Some(name) = non_empty_str(body.get("name")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing login name." })));
+            };
+            let logins = store.list_logins().await.map_err(|e| e.to_string())?;
+            let val = logins.get(&name).and_then(Value::as_str);
+            Ok((StatusCode::OK, json!({ "value": val })))
+        }
+        "remove" => {
+            let Some(name) = non_empty_str(body.get("name")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing login name." })));
+            };
+            store.delete_login(&name).await.map_err(|e| e.to_string())?;
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
+        "github" => Ok((StatusCode::OK, json!({ "account": null }))),
+        "deepapi" => Ok((StatusCode::OK, json!({ "key": null, "enabled": false }))),
+        "deepapi-consent" => Ok((StatusCode::OK, json!({ "ok": true, "approved": false }))),
+        _ => {
+            let Some(name) = non_empty_str(body.get("name")) else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Missing login name or value." }),
+                ));
+            };
+            let Some(val) = body.get("value") else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Missing login name or value." }),
+                ));
+            };
+            let encoded = serde_json::to_string(val).map_err(|e| e.to_string())?;
+            store.set_login(&name, &encoded).await.map_err(|e| e.to_string())?;
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
+    }
+}
+
+async fn build_environment_response(store: &dyn StateStore) -> Result<Map<String, Value>, StoreError> {
+    let settings = get_settings(store).await?;
+    let env_vars = store.list_env_secrets().await?;
+    let variables: Vec<Value> = env_vars
+        .into_iter()
+        .map(|(name, value)| json!({ "name": name, "hint": hint_for_value(&value) }))
+        .collect();
+    let mut mcp_keys: Vec<String> = settings
+        .get("envMcp")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    mcp_keys.sort();
+    let repo_sync = settings
+        .get("envRepoSync")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let repos = settings
+        .get("envRepos")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut obj = Map::new();
+    obj.insert("variables".to_owned(), Value::Array(variables));
+    obj.insert(
+        "setup".to_owned(),
+        json!(settings.get("envSetup").and_then(Value::as_str).unwrap_or("")),
+    );
+    obj.insert("repos".to_owned(), Value::Array(repos));
+    obj.insert("mcp".to_owned(), json!(mcp_keys));
+    obj.insert("repoSync".to_owned(), Value::Array(repo_sync));
+    obj.insert(
+        "commitEmail".to_owned(),
+        json!(settings.get("envCommitEmail").and_then(Value::as_str).unwrap_or("")),
+    );
+    obj.insert("commitSigning".to_owned(), json!({ "enabled": false }));
+    obj.insert("envId".to_owned(), Value::Null);
+    obj.insert("envName".to_owned(), json!("Default"));
+    obj.insert("githubAccountId".to_owned(), Value::Null);
+    obj.insert("matchOrgs".to_owned(), json!([]));
+    obj.insert("matchRepos".to_owned(), json!([]));
+    obj.insert("inheritSkills".to_owned(), json!(true));
+    obj.insert("skills".to_owned(), json!([]));
+    obj.insert("environments".to_owned(), json!([]));
+    obj.insert("githubAccounts".to_owned(), json!([]));
+    Ok(obj)
+}
+
+async fn handle_environment(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<Value, String> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("get");
+    match action {
+        "set" => {
+            if let Some(vars) = body.get("variables").and_then(Value::as_object) {
+                for (k, v) in vars {
+                    if let Some(s) = v.as_str() {
+                        store
+                            .set_env_secret(k, s)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        "remove" => {
+            if let Some(name) = non_empty_str(body.get("name")) {
+                store
+                    .delete_env_secret(&name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        "setup" => {
+            let mut patch = Map::new();
+            patch.insert(
+                "envSetup".to_owned(),
+                json!(body.get("setup").and_then(Value::as_str).unwrap_or("")),
+            );
+            patch_settings(store, patch)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        "commitEmail" => {
+            let mut patch = Map::new();
+            patch.insert(
+                "envCommitEmail".to_owned(),
+                json!(body.get("email").and_then(Value::as_str).unwrap_or("")),
+            );
+            patch_settings(store, patch)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        "addRepo" => {
+            if let Some(repo) = body
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+                let mut repos: BTreeSet<String> = settings
+                    .get("envRepos")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                repos.insert(repo.to_owned());
+                let mut patch = Map::new();
+                patch.insert("envRepos".to_owned(), json!(repos.into_iter().collect::<Vec<_>>()));
+                patch_settings(store, patch)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        "removeRepo" => {
+            if let Some(repo) = body
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+                let repos: Vec<String> = settings
+                    .get("envRepos")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|r| *r != repo)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut patch = Map::new();
+                patch.insert("envRepos".to_owned(), json!(repos));
+                patch_settings(store, patch)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        "mcp" => {
+            let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+            let mut current = settings
+                .get("envMcp")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(servers) = body.get("servers").and_then(Value::as_object) {
+                for (k, v) in servers {
+                    current.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(remove) = body.get("remove").and_then(Value::as_array) {
+                for k in remove.iter().filter_map(Value::as_str) {
+                    current.remove(k);
+                }
+            }
+            let mut patch = Map::new();
+            patch.insert("envMcp".to_owned(), Value::Object(current));
+            patch_settings(store, patch)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        "repoSync" => {
+            if let Some(repo) = body
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+                let mut list: Vec<Value> = settings
+                    .get("envRepoSync")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let idx = list
+                    .iter()
+                    .position(|item| item.get("repo").and_then(Value::as_str) == Some(repo));
+                if body.get("remove").and_then(Value::as_bool) == Some(true) {
+                    if let Some(i) = idx {
+                        list.remove(i);
+                    }
+                } else {
+                    let mut entry = idx
+                        .and_then(|i| list[i].as_object().cloned())
+                        .unwrap_or_else(|| {
+                            let mut m = Map::new();
+                            m.insert("repo".to_owned(), json!(repo));
+                            m.insert("branch".to_owned(), json!("main"));
+                            m.insert("every".to_owned(), json!(60));
+                            m.insert("on".to_owned(), json!(true));
+                            m
+                        });
+                    if let Some(on) = body.get("on").and_then(Value::as_bool) {
+                        entry.insert("on".to_owned(), json!(on));
+                    }
+                    if let Some(branch) = non_empty_str(body.get("branch")) {
+                        entry.insert("branch".to_owned(), json!(branch));
+                    }
+                    if let Some(every) = body.get("every").and_then(Value::as_f64) {
+                        entry.insert("every".to_owned(), json!(every));
+                    }
+                    if let Some(i) = idx {
+                        list[i] = Value::Object(entry);
+                    } else {
+                        list.push(Value::Object(entry));
+                    }
+                }
+                let mut patch = Map::new();
+                patch.insert("envRepoSync".to_owned(), Value::Array(list));
+                patch_settings(store, patch)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        "githubBranches" => {
+            let mut resp = build_environment_response(store)
+                .await
+                .map_err(|e| e.to_string())?;
+            resp.insert("branches".to_owned(), json!([]));
+            return Ok(Value::Object(resp));
+        }
+        "githubRepos" => {
+            let mut resp = build_environment_response(store)
+                .await
+                .map_err(|e| e.to_string())?;
+            resp.insert("available".to_owned(), json!([]));
+            return Ok(Value::Object(resp));
+        }
+        _ => {}
+    }
+
+    build_environment_response(store)
+        .await
+        .map(Value::Object)
+        .map_err(|e| e.to_string())
+}
+
+fn format_loop_for_api(rec: &LoopRecord) -> Value {
+    let payload = &rec.payload;
+    let schedule = &rec.schedule;
+    let origin = if payload.get("origin").and_then(Value::as_str) == Some("agent") {
+        "agent"
+    } else {
+        "app"
+    };
+    let kind = if payload.get("kind").and_then(Value::as_str) == Some("wake") {
+        "wake"
+    } else {
+        "loop"
+    };
+    let secrets = payload.get("secrets").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "id": rec.id,
+        "thread_id": payload.get("thread_id").and_then(Value::as_str).unwrap_or(""),
+        "session_id": payload.get("session_id").and_then(Value::as_str),
+        "project_id": if rec.project_id.is_empty() { None } else { Some(rec.project_id.as_str()) },
+        "name": rec.name,
+        "prompt": payload.get("prompt").and_then(Value::as_str).unwrap_or(""),
+        "cron": schedule.get("cron").and_then(Value::as_str),
+        "timezone": schedule.get("timezone").and_then(Value::as_str).unwrap_or("UTC"),
+        "run_at": schedule.get("run_at").and_then(Value::as_str),
+        "enabled": !rec.mode.is_paused(),
+        "next_run_at": schedule.get("next_run_at").and_then(Value::as_str),
+        "last_run_at": rec.last_run_at_ms.map(unix_ms_to_iso8601),
+        "last_error": null,
+        "failures": 0,
+        "runs": payload.get("runs").and_then(Value::as_u64).unwrap_or(0),
+        "origin": origin,
+        "created_at": unix_ms_to_iso8601(rec.created_at_ms),
+        "updated_at": unix_ms_to_iso8601(rec.updated_at_ms),
+        "kind": kind,
+        "new_thread": payload.get("new_thread").and_then(Value::as_bool).unwrap_or(false),
+        "script": payload.get("script").and_then(Value::as_str),
+        "secrets": secrets,
+        "allow_mac": payload.get("allow_mac").and_then(Value::as_bool),
+        "priority": payload.get("priority").and_then(Value::as_i64).unwrap_or(2),
+        "pin_model": payload.get("pin_model").and_then(Value::as_bool).unwrap_or(false),
+        "schedule": rec.schedule,
+        "payload": rec.payload
+    })
+}
+
+async fn handle_automations(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let thread_filter = body.get("thread").and_then(Value::as_str);
+            let project_filter = body.get("project").and_then(Value::as_str);
+            let loops: Vec<Value> = store
+                .list_loops()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|l| {
+                    if let Some(tf) = thread_filter
+                        && l.payload.get("thread_id").and_then(Value::as_str) != Some(tf)
+                    {
+                        return false;
+                    }
+                    if let Some(pf) = project_filter
+                        && l.project_id != pf
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .map(|l| format_loop_for_api(&l))
+                .collect();
+            Ok((StatusCode::OK, json!({ "automations": loops })))
+        }
+        "create" => {
+            let now = now_ms();
+            let id = non_empty_str(body.get("id"))
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+            let mut schedule = body
+                .get("schedule")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for key in ["cron", "timezone", "run_at", "next_run_at"] {
+                if let Some(v) = body.get(key) {
+                    schedule.insert(key.to_owned(), v.clone());
+                }
+            }
+            let mut payload = body
+                .get("payload")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let thread_id = body
+                .get("thread")
+                .or_else(|| body.get("thread_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let session_id = body
+                .get("session")
+                .or_else(|| body.get("session_id"))
+                .and_then(Value::as_str);
+            payload.insert("thread_id".to_owned(), json!(thread_id));
+            payload.insert("session_id".to_owned(), json!(session_id));
+            payload.insert(
+                "prompt".to_owned(),
+                json!(body.get("prompt").and_then(Value::as_str).unwrap_or("")),
+            );
+            payload.insert(
+                "new_thread".to_owned(),
+                json!(body.get("new_thread").and_then(Value::as_bool).unwrap_or(false)),
+            );
+            payload.insert(
+                "script".to_owned(),
+                json!(body.get("script").and_then(Value::as_str)),
+            );
+            payload.insert(
+                "secrets".to_owned(),
+                body.get("secrets")
+                    .filter(|v| v.is_array())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            payload.insert(
+                "allow_mac".to_owned(),
+                json!(body.get("allow_mac").and_then(Value::as_bool)),
+            );
+            payload.insert(
+                "origin".to_owned(),
+                json!(if body.get("origin").and_then(Value::as_str) == Some("agent") {
+                    "agent"
+                } else {
+                    "app"
+                }),
+            );
+            payload.insert(
+                "kind".to_owned(),
+                json!(if body.get("kind").and_then(Value::as_str) == Some("wake") {
+                    "wake"
+                } else {
+                    "loop"
+                }),
+            );
+            payload.insert(
+                "priority".to_owned(),
+                json!(body.get("priority").and_then(Value::as_i64).unwrap_or(2)),
+            );
+            payload.insert(
+                "pin_model".to_owned(),
+                json!(body.get("pin_model").and_then(Value::as_bool).unwrap_or(false)),
+            );
+            payload.insert("runs".to_owned(), json!(0));
+
+            let project_id = body
+                .get("project")
+                .or_else(|| body.get("project_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("personal")
+                .to_owned();
+            let name = non_empty_str(body.get("name")).unwrap_or_else(|| "Loop".to_owned());
+            let paused = body.get("enabled").and_then(Value::as_bool) == Some(false)
+                || body.get("paused").and_then(Value::as_bool) == Some(true);
+            let interval_secs = body
+                .get("interval_secs")
+                .and_then(Value::as_u64)
+                .or_else(|| schedule.get("interval_secs").and_then(Value::as_u64));
+
+            let mode = LoopMode::from_parts(paused, interval_secs.unwrap_or(0));
+
+            let rec = store
+                .upsert_loop(LoopRecord {
+                    id,
+                    project_id,
+                    name,
+                    schedule,
+                    payload,
+                    mode,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_run_at_ms: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((StatusCode::OK, json!({ "automation": format_loop_for_api(&rec) })))
+        }
+        "update" => {
+            let Some(id) = non_empty_str(body.get("id")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing loop id." })));
+            };
+            let Some(mut existing) = store.get_loop(&id).await.map_err(|e| e.to_string())? else {
+                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Loop not found." })));
+            };
+            if let Some(sched) = body.get("schedule").and_then(Value::as_object) {
+                for (k, v) in sched {
+                    existing.schedule.insert(k.clone(), v.clone());
+                }
+            }
+            for key in ["cron", "timezone", "run_at", "next_run_at"] {
+                if let Some(v) = body.get(key) {
+                    existing.schedule.insert(key.to_owned(), v.clone());
+                }
+            }
+            if let Some(pl) = body.get("payload").and_then(Value::as_object) {
+                for (k, v) in pl {
+                    existing.payload.insert(k.clone(), v.clone());
+                }
+            }
+            for key in ["prompt", "script", "allow_mac", "priority", "pin_model", "computer"] {
+                if let Some(v) = body.get(key) {
+                    existing.payload.insert(key.to_owned(), v.clone());
+                }
+            }
+            let next_paused = if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                !enabled
+            } else if let Some(paused) = body.get("paused").and_then(Value::as_bool) {
+                paused
+            } else {
+                existing.mode.is_paused()
+            };
+            let next_interval = body
+                .get("interval_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| existing.mode.interval_secs());
+            existing.mode = LoopMode::from_parts(next_paused, next_interval);
+            if let Some(name) = non_empty_str(body.get("name")) {
+                existing.name = name;
+            }
+            if let Some(project) = body.get("project").and_then(Value::as_str) {
+                existing.project_id = project.to_owned();
+            }
+            existing.updated_at_ms = now_ms();
+            let updated = store.upsert_loop(existing).await.map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({ "automation": format_loop_for_api(&updated) }),
+            ))
+        }
+        "delete" => {
+            let Some(id) = non_empty_str(body.get("id")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing loop id." })));
+            };
+            let deleted = store.delete_loop(&id).await.map_err(|e| e.to_string())?;
+            Ok((StatusCode::OK, json!({ "ok": true, "deleted": deleted })))
+        }
+        "run" => {
+            let Some(id) = non_empty_str(body.get("id")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing loop id." })));
+            };
+            let Some(mut existing) = store.get_loop(&id).await.map_err(|e| e.to_string())? else {
+                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Loop not found." })));
+            };
+            let now = now_ms();
+            let prev_runs = existing
+                .payload
+                .get("runs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            existing.payload.insert("runs".to_owned(), json!(prev_runs + 1));
+            existing.last_run_at_ms = Some(now);
+            existing.updated_at_ms = now;
+            let updated = store.upsert_loop(existing).await.map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({ "ok": true, "automation": format_loop_for_api(&updated) }),
+            ))
+        }
+        "archived" => {
+            let thread = body.get("thread").and_then(Value::as_str).unwrap_or("");
+            if !thread.is_empty() {
+                let now = now_ms();
+                for mut rec in store.list_loops().await.map_err(|e| e.to_string())? {
+                    if rec.payload.get("thread_id").and_then(Value::as_str) == Some(thread)
+                        && let LoopMode::Active(secs) = rec.mode
+                    {
+                        rec.mode = LoopMode::Paused(secs);
+                        rec.updated_at_ms = now;
+                        store.upsert_loop(rec).await.map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
+        "settings" => {
+            let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+            let mut current = settings
+                .get("automationSettings")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut changed = false;
+            for (k, v) in body {
+                if k != "action" {
+                    current.insert(k.clone(), v.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut patch = Map::new();
+                patch.insert("automationSettings".to_owned(), Value::Object(current.clone()));
+                patch_settings(store, patch)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok((StatusCode::OK, Value::Object(current)))
+        }
+        "runs" | "tokens" => Ok((StatusCode::OK, json!({ "runs": [] }))),
+        "history" => Ok((StatusCode::OK, json!({ "history": [] }))),
+        "events" => Ok((StatusCode::OK, json!({ "events": [] }))),
+        "reports" => Ok((StatusCode::OK, json!({ "reports": [] }))),
+        "averages" => Ok((StatusCode::OK, json!({ "averages": [] }))),
+        "loop_keys" => Ok((StatusCode::OK, json!({ "keys": [] }))),
+        "experimental_agents" => Ok((StatusCode::OK, json!({ "agents": [] }))),
+        "ack" | "hook" | "unhook" | "env" | "report" => {
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
+        _ => Ok((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Unknown automations action: {action}") }),
+        )),
+    }
+}
+
+async fn handle_thread_access(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+    let current = settings
+        .get("threadAccessLevel")
+        .and_then(Value::as_str)
+        .and_then(|s| ThreadAccessLevel::parse(s).ok())
+        .unwrap_or(ThreadAccessLevel::Full);
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("get");
+    if action == "get" {
+        return Ok((StatusCode::OK, json!({ "level": current.as_str() })));
+    }
+    let raw_requested = body.get("level").and_then(Value::as_str).unwrap_or("");
+    let Ok(requested) = ThreadAccessLevel::parse(raw_requested) else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid thread access level." }),
+        ));
+    };
+    let next = if action == "lower" {
+        current.lower_to(requested)
+    } else {
+        requested
+    };
+    let mut patch = Map::new();
+    patch.insert("threadAccessLevel".to_owned(), json!(next.as_str()));
+    patch_settings(store, patch)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((StatusCode::OK, json!({ "level": next.as_str() })))
+}
+
+async fn handle_auto_delete(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("get");
+    if action == "deleted" {
+        return Ok((StatusCode::OK, json!({ "threads": [] })));
+    }
+    if action == "set" {
+        let days_val = body.get("days").unwrap_or(&Value::Null);
+        let Ok(policy) = AutoDeletePolicy::from_json(days_val) else {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "Invalid auto-delete days value." }),
+            ));
+        };
+        let encoded = policy.to_json();
+        let mut patch = Map::new();
+        patch.insert("autoDeleteDays".to_owned(), encoded.clone());
+        patch_settings(store, patch)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok((
+            StatusCode::OK,
+            json!({ "days": encoded, "kept": null, "plan": null, "upgrade": null }),
+        ));
+    }
+    let policy = settings
+        .get("autoDeleteDays")
+        .and_then(|v| AutoDeletePolicy::from_json(v).ok())
+        .unwrap_or(AutoDeletePolicy::Never);
+    Ok((
+        StatusCode::OK,
+        json!({ "days": policy.to_json(), "kept": null, "plan": null, "upgrade": null }),
+    ))
+}
+
+async fn read_json_object(body: Body) -> Result<Map<String, Value>, (StatusCode, String)> {
+    let bytes = to_bytes(body, MAX_DESKTOP_BODY_BYTES)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.".to_owned()))?;
+    if bytes.is_empty() {
+        return Ok(Map::new());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid JSON body.".to_owned()))?
+        .trim();
+    if text.is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid JSON body.".to_owned()))?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "Expected a JSON object body.".to_owned(),
+        )),
+    }
+}
+
+pub async fn handle_desktop_route(
+    State(state): State<Arc<AppState>>,
+    Path(raw_route): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let route = raw_route.trim_end_matches('/');
+
+    // Local bootstrap endpoints (no desktop token required yet).
+    if (route == "handoff" && (method == Method::GET || method == Method::POST))
+        || (route == "redeem" && method == Method::POST)
+    {
+        if !verify_bootstrap_auth(&headers, &state.config) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Bootstrap token required.", "code": "bootstrap_unauthorized" }),
+            );
+        }
+        return json_response(StatusCode::OK, build_handoff_response(&state.config));
+    }
+
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Unauthorized.", "code": "desktop_signed_out" }),
+        );
+    };
+
+    if route == "sign-out" {
+        return json_response(StatusCode::OK, json!({ "ok": true }));
+    }
+
+    if route == "connect" {
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "connected": true, "url": state.config.website_url }),
+        );
+    }
+
+    if SAAS_STUB_PATHS.contains(&route) {
+        return json_response(StatusCode::OK, json!({}));
+    }
+
+    let payload = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+        match read_json_object(body).await {
+            Ok(map) => map,
+            Err((status, msg)) => return json_response(status, json!({ "error": msg })),
+        }
+    } else {
+        Map::new()
+    };
+
+    let result = match route {
+        "sandboxes" => handle_sandboxes(&state, &payload).await,
+        "vps" => handle_vps(&state, &payload)
+            .await
+            .map(|v| (StatusCode::OK, v)),
+        "codex-accounts" => handle_codex_accounts(state.store.as_ref(), &payload).await,
+        "antigravity" => handle_antigravity(&state, &payload).await,
+        "logins" => handle_logins(state.store.as_ref(), &payload).await,
+        "environment" => handle_environment(state.store.as_ref(), &payload)
+            .await
+            .map(|v| (StatusCode::OK, v)),
+        "automations" => handle_automations(state.store.as_ref(), &payload).await,
+        "thread-access" => handle_thread_access(state.store.as_ref(), &payload).await,
+        "auto-delete" => handle_auto_delete(state.store.as_ref(), &payload).await,
+        "usage" => Ok((StatusCode::OK, unlimited_usage_response())),
+        _ => Ok((
+            StatusCode::NOT_FOUND,
+            json!({ "error": format!("Unknown desktop route: {route}") }),
+        )),
+    };
+
+    match result {
+        Ok((status, body)) => json_response(status, body),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": err })),
+    }
+}

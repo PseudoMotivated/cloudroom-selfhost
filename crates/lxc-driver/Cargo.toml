@@ -1,0 +1,18 @@
+[package]
+name = "cloudroom-lxc-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust Incus/LXD Unix-socket sandbox driver for Cloudroom self-hosting."
+
+[dependencies]
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

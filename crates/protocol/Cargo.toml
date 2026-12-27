@@ -1,0 +1,16 @@
+[package]
+name = "cloudroom-selfhost-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+
+[features]
+default = []
+stdb = ["dep:spacetimedb"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+spacetimedb = { workspace = true, optional = true }
+thiserror = { workspace = true }

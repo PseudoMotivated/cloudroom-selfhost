@@ -1,0 +1,248 @@
+diff --git a/gui/apps/server/src/services/cloudroom/account-auth.ts b/gui/apps/server/src/services/cloudroom/account-auth.ts
+index ac35dff6..7cb4fb93 100644
+--- a/gui/apps/server/src/services/cloudroom/account-auth.ts
++++ b/gui/apps/server/src/services/cloudroom/account-auth.ts
+@@ -11,6 +11,7 @@ import { authRequiredMessages, CloudroomClient, CloudroomConnectionError, Cloudr
+ import { stopPreviews } from "./previews.js";
+ import {
+   accountSchema,
++  configuredWebsite,
+   connectionSchema,
+   devProdSyncBlocked,
+   HOSTED_WEBSITE,
+@@ -43,6 +44,12 @@ export interface AuthHooks {
+   retryStart: (threadId: string) => Promise<void>;
+ }
+ 
++const selfHostHandoffSchema = z.object({
++  account: accountSchema,
++  connection: connectionSchema.omit({ projectId: true }).strict().optional(),
++  sandboxes: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
++}).strict().refine((handoff) => handoff.connection || handoff.sandboxes, "A VM connection or cloud sandboxes are required.");
++
+ /**
+  * Isolated account & agent-login module (Claude, Codex, Cursor, Pi, login sync).
+  * Follows cloudroom-setup rules: keep login paths strictly stable and isolated.
+@@ -51,6 +58,7 @@ export class CloudAccountAuth {
+   private claudeConnected: boolean | null = null;
+   private readonly resumingStarts = new Set<string>();
+   private signInCopyAt = 0;
++  private selfHostBootstrapping: Promise<boolean> | null = null;
+   /** The Mac Codex login last resent after a Cloud refusal: each one is tried once, then only a new sign-in helps. */
+   private codexTried: string | null = null;
+   private healingCodex = 0;
+@@ -59,12 +67,22 @@ export class CloudAccountAuth {
+   private skillSyncTimer: ReturnType<typeof setTimeout> | null = null;
+   /** A Codex sign-in started here on the cloud VM (not a sandbox), so the status that sees it connected resumes. */
+   private codexSigningIn = false;
++  /** Remote-safe Codex Device Code sign-in used when running self-hosted headless (no localhost:1455 callback). */
++  private codexDeviceSignIn: {
++    sessionId: string;
++    verificationUri: string;
++    userCode: string;
++    expiresAt: number;
++    startedAt: number;
++    error: string | null;
++  } | null = null;
+   private loopLogins: { at: number; counts: Partial<Record<CloudLoginProvider, number>> } | null = null;
+ 
+   constructor(private readonly rt: CloudRuntime, private readonly hooks: AuthHooks) {}
+ 
+   resetOnStop(): void {
+     this.claudeConnected = null;
++    this.codexDeviceSignIn = null;
+     this.rt.codexAccounts.cancelBrowserSignIn();
+     if (this.skillSyncTimer) {
+       clearTimeout(this.skillSyncTimer);
+@@ -91,6 +109,56 @@ export class CloudAccountAuth {
+     }
+   }
+ 
++  /** Zero-click self-hosted bootstrap: fetches a handoff from a configured non-hosted
++   *  CLOUDROOM_WEBSITE_URL when CLOUDROOM_SELFHOST_BOOTSTRAP=1 and no connection is saved yet. */
++  bootstrapSelfHost(): Promise<boolean> {
++    if (this.selfHostBootstrapping) return this.selfHostBootstrapping;
++    const run = (async (): Promise<boolean> => {
++      if (process.env.CLOUDROOM_SELFHOST_BOOTSTRAP !== "1") return false;
++      const website = configuredWebsite();
++      if (website === HOSTED_WEBSITE || website === "https://cloudroom.dev") {
++        this.rt.host.warn("CLOUDROOM_SELFHOST_BOOTSTRAP ignored for hosted cloudroom.dev", website);
++        return false;
++      }
++      const existing = await this.rt.savedConnection();
++      if (existing?.token || existing?.sandboxToken) return false;
++      const epoch = this.rt.epoch;
++      const headers: Record<string, string> = {
++        Accept: "application/json",
++        "X-Cloudroom-Bootstrap": "1",
++      };
++      const bootstrapToken = process.env.CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN?.trim();
++      if (bootstrapToken) headers.Authorization = `Bearer ${bootstrapToken}`;
++      const response = await fetch(`${website}/api/desktop/handoff`, {
++        method: "GET",
++        headers,
++        redirect: "error",
++        signal: AbortSignal.timeout(10_000),
++      });
++      if (!response.ok) {
++        await response.body?.cancel();
++        throw new Error(`Self-host handoff returned HTTP ${response.status}.`);
++      }
++      const handoff = selfHostHandoffSchema.parse(await response.json());
++      if (this.rt.stopped || this.rt.epoch !== epoch) return false;
++      await this.configure(
++        handoff.connection ?? null,
++        handoff.account,
++        undefined,
++        website,
++        handoff.sandboxes?.token,
++      );
++      return true;
++    })().catch((error: unknown) => {
++      this.rt.host.warn("Self-hosted bootstrap failed", error);
++      return false;
++    }).finally(() => {
++      this.selfHostBootstrapping = null;
++    });
++    this.selfHostBootstrapping = run;
++    return run;
++  }
++
+   /** Saves a VM connection, the desktop token for cloud sandboxes, or both (docs/scopes/sandboxes.md). */
+   configure(raw: unknown, account?: CloudroomAccount, signal?: AbortSignal, websiteUrl?: string, sandboxToken?: string): Promise<void> {
+     return this.rt.changeConnection(async () => {
+@@ -533,6 +601,7 @@ export class CloudAccountAuth {
+     if (sandbox) {
+       let copied = false;
+       if (action === "cancel") {
++        this.codexDeviceSignIn = null;
+         this.rt.codexAccounts.cancelBrowserSignIn();
+         cancelMacCodexLogin();
+       }
+@@ -541,11 +610,63 @@ export class CloudAccountAuth {
+         // When Cloud has no Codex login yet and this computer already has a live-verified Codex login with
+         // login copying enabled, reuse it with zero clicks. Otherwise run website-managed browser PKCE OAuth:
+         // no local CLI install, no copy_logins_off dead-end, and central website token renewal (ADR 0195).
++        // On a headless self-hosted server (accessed over Tailscale), localhost:1455 callbacks cannot reach
++        // back from a remote browser, so use Cloudroom's built-in OpenAI Device Code flow instead.
+         const canCopyLocal = sandbox.state === "missing"
+           && await copyLogins(this.rt.host.deps) === true
+           && !await this.rt.codexAccounts.selected();
+         if (canCopyLocal && await this.resendMacCodex()) copied = true;
+-        else await this.rt.codexAccounts.startBrowserSignIn();
++        else if (process.env.CLOUDROOM_SELFHOST_BOOTSTRAP === "1") {
++          const started = await this.rt.codexAccounts.request({ action: "start" }) as {
++            sessionId: string;
++            verificationUri: string;
++            userCode: string;
++            expiresAt: number;
++          };
++          this.codexDeviceSignIn = {
++            sessionId: started.sessionId,
++            verificationUri: started.verificationUri,
++            userCode: started.userCode,
++            expiresAt: started.expiresAt,
++            startedAt: Date.now(),
++            error: null,
++          };
++        } else await this.rt.codexAccounts.startBrowserSignIn();
++      }
++      if (this.codexDeviceSignIn && !copied) {
++        const device = this.codexDeviceSignIn;
++        if (action !== "login") {
++          const polled = await this.rt.codexAccounts.request({
++            action: "poll",
++            sessionId: device.sessionId,
++          }) as { status: "pending" | "complete" | "error"; message: string | null };
++          if (polled.status === "complete") {
++            this.codexDeviceSignIn = null;
++            this.codexFixed();
++            void this.rt.sandboxes.copyCloudLogins(true).catch(() => {});
++            const localHostId = this.rt.host.config?.dataDir
++              ? readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir })
++              : null;
++            if (localHostId) {
++              this.rt.host.deps.lifecycleDedupers?.providerModelCatalogs.markProviderStale(localHostId, "codex");
++              this.rt.host.deps.hub?.notifyHost(localHostId, ["provider-model-catalog-changed"]);
++            }
++            const status = (await this.sandboxLogin("codex")) ?? sandbox;
++            return { ...status, state: "connected" as const };
++          }
++          if (polled.status === "error") {
++            this.codexDeviceSignIn = null;
++            return { ...sandbox, state: "error" as const, message: polled.message ?? "Codex sign-in failed." };
++          }
++        }
++        return {
++          ...sandbox,
++          state: "waiting" as const,
++          login_id: device.sessionId,
++          verification_url: device.verificationUri,
++          user_code: device.userCode,
++          message: "Enter this code on OpenAI's sign-in page.",
++        };
+       }
+       const oauth = this.rt.codexAccounts.browserSignIn();
+       if (oauth && !copied) {
+diff --git a/gui/apps/server/src/services/cloudroom/account.ts b/gui/apps/server/src/services/cloudroom/account.ts
+index c6119378..4be60abc 100644
+--- a/gui/apps/server/src/services/cloudroom/account.ts
++++ b/gui/apps/server/src/services/cloudroom/account.ts
+@@ -5,7 +5,7 @@ import { z } from "zod";
+ import { getProject, type DbConnection } from "@cloudroom/db";
+ import type { AppDeps } from "../../types.js";
+ import { ApiError } from "../../errors.js";
+-import { cloudroom, configuredWebsite, trustedWebsite } from "./commands.js";
++import { cloudroom, configuredWebsite, HOSTED_WEBSITE, trustedWebsite } from "./commands.js";
+ import { cancelClaudeToken } from "./claude-token.js";
+ import { cancelGithubLogin } from "./github-login.js";
+ import { macAccess, supportedMacAccessLevels } from "./previews.js";
+@@ -37,6 +37,9 @@ const accounts = new WeakMap<DbConnection, CloudroomAccountService>();
+ function callbackPage(success: boolean, message: string, nonce: string): string {
+   const title = success ? "You’re signed in" : "Sign-in not completed";
+   const escaped = message.replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!);
++  let brandHref = HOSTED_WEBSITE;
++  try { brandHref = configuredWebsite(); } catch { /* Fall back to hosted URL on malformed env values. */ }
++  const escapedBrandHref = brandHref.replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!);
+   return `<!doctype html>
+ <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${title} | Cloudroom</title>
+ <style nonce="${nonce}">
+@@ -46,7 +49,7 @@ main{width:100%;max-width:560px;padding:48px;border:1px solid #303030;background
+ h1{margin:0 0 20px;font-size:clamp(28px,5vw,40px);font-weight:500;letter-spacing:-1.5px;line-height:1.15}p{margin:0;color:#b5b5b5;font-size:17px;line-height:1.65;overflow-wrap:anywhere}.next{margin-top:32px;padding-top:28px;border-top:1px solid #303030}.next strong{display:block;margin-bottom:8px;font-size:16px;font-weight:500}.next p{font-size:14px}.open{display:flex;align-items:center;justify-content:space-between;gap:16px}.button{flex-shrink:0;padding:12px 18px;background:var(--accent);color:#0a0a0a;font-size:14px;font-weight:700;text-decoration:none}.button:focus-visible{outline:2px solid var(--accent);outline-offset:4px}.local{margin-top:32px;font-size:12px;color:#999}
+ @media(max-width:480px){main{padding:32px 24px}.status{margin-top:32px}.open{flex-direction:column;align-items:flex-start}}
+ </style></head><body><main>
+-<a class="brand" href="https://www.cloudroom.dev">cloudroom<span>.</span></a>
++<a class="brand" href="${escapedBrandHref}">cloudroom<span>.</span></a>
+ <div class="status"><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${success ? '<path d="m5 12 4 4L19 6"/>' : '<path d="M12 5v9m0 3v2"/>'}</svg></span>${success ? "Sign-in complete" : "Please try again"}</div>
+ <h1>${title}</h1><p>${escaped}</p>
+ ${success
+diff --git a/gui/apps/server/src/services/cloudroom/commands.ts b/gui/apps/server/src/services/cloudroom/commands.ts
+index 6e11945c..54e02cea 100644
+--- a/gui/apps/server/src/services/cloudroom/commands.ts
++++ b/gui/apps/server/src/services/cloudroom/commands.ts
+@@ -218,6 +218,7 @@ class CloudroomService {
+   devProdSyncBlocked() { return this.auth.devProdSyncBlocked(); }
+   syncSkillNow(name: string) { return this.auth.syncSkillNow(name); }
+   configure(raw: unknown, account?: CloudroomAccount, signal?: AbortSignal, websiteUrl?: string, sandboxToken?: string) { return this.auth.configure(raw, account, signal, websiteUrl, sandboxToken); }
++  bootstrapSelfHost() { return this.auth.bootstrapSelfHost(); }
+   disconnect(refused?: string) { return this.auth.disconnect(refused); }
+   copyLoginsNow() { return this.auth.copyLoginsNow(); }
+   resetSignInCopy() { this.auth.resetSignInCopy(); }
+diff --git a/gui/apps/server/src/services/cloudroom/delivery.ts b/gui/apps/server/src/services/cloudroom/delivery.ts
+index ab49e03f..168d7231 100644
+--- a/gui/apps/server/src/services/cloudroom/delivery.ts
++++ b/gui/apps/server/src/services/cloudroom/delivery.ts
+@@ -119,7 +119,12 @@ export class CloudDelivery {
+     this.timer.unref();
+     const epoch = this.rt.epoch;
+     void this.rt.dropRetiredVm().then(async (saved) => {
+-      if (!saved?.token || this.rt.stopped || epoch !== this.rt.epoch) return;
++      if (this.rt.stopped || epoch !== this.rt.epoch) return;
++      if (!saved?.token && !saved?.sandboxToken && process.env.CLOUDROOM_SELFHOST_BOOTSTRAP === "1") {
++        await this.auth.bootstrapSelfHost();
++        return;
++      }
++      if (!saved?.token) return;
+       const capabilities = capabilitiesSchema.parse(await (await this.rt.client()).capabilities());
+       if (this.rt.stopped || epoch !== this.rt.epoch) return;
+       this.rt.lastCapabilities = capabilities;
