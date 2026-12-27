@@ -43,9 +43,8 @@ struct PersistedIdentity {
     desktop_token: String,
 }
 
-/// Explicit bootstrap authentication policy for `/api/desktop/handoff`.
-///
-/// Unrepresentable invalid state: `RequireToken` can never hold an empty/blank token.
+/// Bootstrap authentication policy for `/api/desktop/handoff`.
+/// `RequireToken` always holds a non-empty token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapAuthPolicy {
     OpenLocalOnly,

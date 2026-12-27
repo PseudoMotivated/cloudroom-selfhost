@@ -3,13 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Mirrors Cloudroom projects, threads, and events into the self-hosted SpacetimeDB bridge without modifying upstream GUI files.",
+  "description": "Mirrors Cloudroom projects, threads, and events into SpacetimeDB via cloudroom-stdb-bridge.",
   "engines": {
     "room": ">=0.0"
   },
   "room": {
     "name": "Self-Hosted SpacetimeDB Sync",
-    "description": "Zero-invasive mirror from Cloudroom GUI into SpacetimeDB via cloudroom-stdb-bridge, plus room-cli stdb commands.",
+    "description": "Mirrors Cloudroom GUI projects, threads, and events into SpacetimeDB and adds room-cli stdb commands.",
     "branding": {
       "icon": "Database"
     },

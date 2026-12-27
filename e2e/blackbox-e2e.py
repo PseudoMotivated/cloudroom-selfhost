@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-Pure blackbox end-to-end test suite for Self-Hosted Cloudroom (LXD + SpacetimeDB + Rust Bridge + Core).
+End-to-end test suite for cloudroom-selfhost.
 
-Runs inside the client LXC (cr-e2e-client) against the live server LXC (cr-e2e-server:9860).
-Zero mocks, zero unit tests, zero in-process fakes: every request hits real SpacetimeDB 2.19,
-real cloudroom_stdb_module.wasm reducers, real cloudroom-stdb-bridge, and real LXD containers
-running the unmodified upstream Cloudroom Core binary.
+Runs inside the client LXD container (cr-e2e-client) against the server LXD container
+(cr-e2e-server:9860), exercising SpacetimeDB, cloudroom-stdb-bridge, LXD sandboxes,
+and cloudroom-core.
 """
 
 from __future__ import annotations

@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Configure a fresh Ubuntu 24.04 host (self-hosted Linux) to run self-hosted Cloudroom:
-#   - Zero Docker
-#   - Zero Node.js required for the control plane (SpacetimeDB + pure-Rust cloudroom-stdb-bridge)
-#   - Unix-socket-only Incus/LXD (explicitly disables core.https_address / :8443)
-#   - spacetimedb.service (strictly loopback 127.0.0.1:3000)
-#   - cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, 9860)
-#   - cloudroom-gui.service (127.0.0.1:39886) exposed only inside tailnet via tailscale serve
+# Configure an Ubuntu 24.04 host to run self-hosted Cloudroom:
+#   - Unix-socket-only LXD (unsets core.https_address / closes :8443)
+#   - spacetimedb.service (loopback 127.0.0.1:3000)
+#   - cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, port 9860)
+#   - cloudroom-gui.service (127.0.0.1:39886) exposed over Tailscale Serve
 set -euo pipefail
 
 BACKEND="lxd"
@@ -132,7 +130,7 @@ STDB_BIN=$(detect_spacetimedb_bin)
 BRIDGE_BUILD_PATH="${REPO_ROOT}/target/release/cloudroom-stdb-bridge"
 STDB_MODULE_PATH="${REPO_ROOT}/crates/stdb-module"
 
-# 1. Build/install the pure-Rust control-plane bridge binary (no Node.js required).
+# 1. Build/install the control-plane bridge binary.
 if [ "$BUILD_BRIDGE" = 1 ]; then
   if [ "$DRY_RUN" = 1 ]; then
     echo "[dry-run] (cd $REPO_ROOT && cargo build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge)"
@@ -414,7 +412,7 @@ Host setup complete.
 Publish or update the SpacetimeDB control-plane module (uses persistent local owner login):
   spacetime publish --server ${STDB_URL} -y --module-path ${STDB_MODULE_PATH} ${STDB_DB}
 
-Install the zero-invasive SpacetimeDB sync plugin into Cloudroom GUI:
+Install the optional SpacetimeDB sync plugin into Cloudroom GUI:
   room-cli plugin install ${REPO_ROOT}/plugin --yes
 
 Ensure host firewall allows TCP ${CTRL_PORT} only from cloudroom-br0 (${BRIDGE_GW}/24) and loopback, never WAN or tailnet.

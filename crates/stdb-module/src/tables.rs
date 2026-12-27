@@ -35,8 +35,7 @@ pub struct LoginEntry {
     pub updated_at_ms: i64,
 }
 
-/// Canonical LXC sandbox state. Invalid states such as a `Missing` or `Provisioning`
-/// container carrying an active `session_id` are unrepresentable by construction.
+/// Canonical LXD sandbox record. Only `Running` and `Stopped` lifecycles carry a `session_id`.
 #[spacetimedb::table(accessor = sandbox, public)]
 #[derive(Debug, Clone)]
 pub struct Sandbox {

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Pure blackbox E2E test runner across two real LXD containers (cr-e2e-server + cr-e2e-client).
-# Zero mocks, zero unit tests, zero smoke tests, zero Incus (LXD only).
+# End-to-end test runner across two LXD containers (cr-e2e-server and cr-e2e-client).
 set -euo pipefail
 
 E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -18,7 +17,7 @@ lxc file push "$E2E_DIR/blackbox-e2e.py" "${CLIENT_CT}/opt/cloudroom/blackbox-e2
 lxc file push "$REPO_ROOT/ops/action-graph.sh" "${CLIENT_CT}/opt/cloudroom/action-graph.sh" --mode 0755
 lxc file push "$REPO_ROOT/ops/consolidate-to-stdb.sh" "${CLIENT_CT}/opt/cloudroom/consolidate-to-stdb.sh" --mode 0755
 
-echo "=== Running pure blackbox E2E: ${CLIENT_CT} -> http://${SERVER_IP}:9860 (${SERVER_CT}) ==="
+echo "=== Running E2E: ${CLIENT_CT} -> http://${SERVER_IP}:9860 (${SERVER_CT}) ==="
 lxc exec "$CLIENT_CT" -- env \
   E2E_SERVER_URL="http://${SERVER_IP}:9860" \
   E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \

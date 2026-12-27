@@ -331,7 +331,7 @@ async fn can_bind_loopback_port(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).await.is_ok()
 }
 
-/// Pure-Rust Incus/LXD Unix-socket sandbox driver implementing [`SandboxDriver`].
+/// LXD/Incus Unix-socket sandbox driver implementing [`SandboxDriver`].
 #[derive(Debug, Clone)]
 pub struct LxcSandboxDriver {
     client: LxcClient,

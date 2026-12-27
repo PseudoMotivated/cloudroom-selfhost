@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the golden Ubuntu 24.04 LXD template container ("cloudroom-sandbox")
 # ready for copy-on-write cloning by crates/lxc-driver.
-# Zero Docker. Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" without sudo.
+# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" without sudo.
 set -euo pipefail
 
 BACKEND="lxd"
