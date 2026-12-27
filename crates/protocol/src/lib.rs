@@ -1,8 +1,5 @@
-//! Explicit state machines and validated domain types shared between
-//! `cloudroom-stdb-module` (SpacetimeDB WASM) and `cloudroom-stdb-bridge` (native Rust).
-//!
-//! Every implicit stringly-typed state machine in the control plane is replaced by an
-//! exhaustive sum type with explicit legal transitions so invalid states cannot be represented.
+//! Domain types and state machines shared between `cloudroom-stdb-module` (WASM)
+//! and `cloudroom-stdb-bridge` (native server).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -167,11 +164,8 @@ impl DesiredSandboxState {
     }
 }
 
-/// Actual runtime lifecycle of an LXC sandbox.
-///
-/// Unrepresentable invalid states:
-/// - `Missing` and `Provisioning` cannot hold an attached active `session_id`.
-/// - Only `Running` and `Stopped` carry an optional `session_id`.
+/// Runtime lifecycle of an LXD sandbox.
+/// Only `Running` and `Stopped` carry an optional `session_id`.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxLifecycle {
@@ -358,11 +352,8 @@ impl RelayAction {
 }
 
 /// Relay message delivery state.
-///
-/// Unrepresentable invalid states:
-/// - `Pending` and `Delivered` cannot carry an error string.
-/// - `Failed` and `TargetGone` MUST carry a non-empty `reason`.
-/// - Terminal states (`Delivered`, `Failed`, `TargetGone`) cannot transition again.
+/// Delivery state of a cross-sandbox relay message.
+/// `Failed` and `TargetGone` require a non-empty reason; terminal states cannot transition again.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayDeliveryState {
@@ -443,10 +434,7 @@ impl RelayDeliveryState {
 // ---------------------------------------------------------------------------
 
 /// Loop scheduling mode.
-///
-/// Unrepresentable invalid states:
-/// - `Active` is guaranteed to have `interval_secs >= 1`.
-/// - `ManualOnly` cannot hold a scheduling interval.
+/// Scheduling mode for an automation loop (`Active` requires `interval_secs >= 1`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopMode {
@@ -844,11 +832,7 @@ impl AutoDeletePolicy {
 // ---------------------------------------------------------------------------
 
 /// Lifecycle of a project workspace environment (consolidating SQLite `environments`).
-///
-/// Unrepresentable invalid states:
-/// - `Ready`/`Parked` must hold a non-empty workspace path.
-/// - `Provisioning`/`TearingDown`/`Removed` cannot hold a workspace path.
-/// - `Removed` is strictly terminal.
+/// Lifecycle of a workspace environment (`Ready` and `Parked` require a workspace path; `Removed` is terminal).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvironmentLifecycle {
@@ -977,11 +961,7 @@ pub struct ClaimedMessage {
 }
 
 /// Queue state for a deferred/queued thread message (consolidating SQLite `queued_thread_messages`).
-///
-/// Unrepresentable invalid states:
-/// - `Waiting` cannot carry a `claim_token`; `Claimed` requires non-empty `claim_token`.
-/// - `Waiting -> Dispatched` directly is forbidden (must be claimed first).
-/// - `Dispatched` and `Cancelled` are strictly terminal.
+/// Lifecycle of a queued thread message (`Waiting -> Claimed -> Dispatched | Failed | Cancelled`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedMessageState {
@@ -1089,11 +1069,7 @@ impl QueuedMessageState {
 }
 
 /// Resolution state for a pending user interaction (consolidating SQLite `pending_interactions`).
-///
-/// Unrepresentable invalid states:
-/// - `Pending` cannot hold a resolution JSON payload.
-/// - `Resolved` must carry non-empty resolution JSON; `Cancelled` must carry a reason.
-/// - Terminal states (`Resolved`, `Expired`, `Cancelled`) cannot transition again.
+/// Lifecycle of a pending user interaction (`Pending -> Resolved | Expired | Cancelled`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InteractionState {

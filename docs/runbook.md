@@ -8,7 +8,7 @@ Runbook for provisioning an Ubuntu 24.04 host (or dedicated unprivileged LXD ser
 Tailnet (HTTPS via tailscale serve)
   └── cloudroom-tailnet-proxy (127.0.0.1:39887, caller-proof HTTP/WS proxy)
         └── cloudroom-gui.service (127.0.0.1:39886, upstream Cloudroom GUI)
-              └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, pure Rust)
+              └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge)
                     ├── SpacetimeDB (127.0.0.1:3000, db=cloudroom, loopback only)
                     ├── LXD Unix socket (core.https_address unset, :8443 closed)
                     └── CoW Sandboxes on cloudroom-br0 (10.244.0.1/24, ACL-isolated)

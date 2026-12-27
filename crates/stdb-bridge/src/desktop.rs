@@ -265,10 +265,8 @@ impl WakeSource {
     }
 }
 
-/// Valid API view states for `/api/desktop/sandboxes`.
-///
-/// Unrepresentable invalid state: `Awake` always carries a `SandboxRecord` (guaranteeing
-/// `origin`, `coreUrl`, `token`, and `reach`), and only `Awake` can attach `startup` timing.
+/// API view states for `/api/desktop/sandboxes`.
+/// Only `Awake` carries a live `SandboxRecord` and optional startup timing.
 enum SandboxViewState<'a> {
     New,
     Awake {
