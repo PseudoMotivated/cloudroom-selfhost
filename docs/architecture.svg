@@ -94,7 +94,7 @@
     <text x="146" y="80" class="box-body">uploads, records, relay, thread, diagnostics</text>
 
     <text x="16" y="102" class="mono">/files/*</text>
-    <text x="146" y="102" class="box-body">gzipped JSONL history chunk upload (If-None-Match)</text>
+    <text x="146" y="102" class="box-body">gzipped JSONL history chunks (If-None-Match)</text>
 
     <text x="16" y="124" class="mono">/api/stdb/*</text>
     <text x="146" y="124" class="box-body">live plugin sync, batch consolidation, snapshot</text>
@@ -118,7 +118,7 @@
     <text x="128" y="80" class="mono-muted">history_chunk, relay_message, diagnostic_log</text>
 
     <text x="16" y="102" class="box-body">Scheduler:</text>
-    <text x="128" y="102" class="mono-muted">automation_loop, loop_schedule (ScheduleAt), loop_run_outbox</text>
+    <text x="128" y="102" class="mono-muted">automation_loop, loop_schedule, loop_run_outbox</text>
 
     <text x="16" y="124" class="box-body">Workspace:</text>
     <text x="128" y="124" class="mono-muted">project, environment_row, thread_row, thread_event,</text>
@@ -169,21 +169,21 @@
     <line x1="14" y1="36" x2="354" y2="36" stroke="#e2e8f0" stroke-width="1" />
     <text x="14" y="56" class="box-body">cloudroom-core (systemd, user: cloudroom)</text>
     <text x="14" y="75" class="box-body">Runs coding agent under cloudroom-agent</text>
-    <text x="14" y="94" class="mono-muted">core.env + saved harness credentials injected on wake</text>
+    <text x="14" y="94" class="mono-muted">core.env + harness logins injected on wake</text>
     <text x="14" y="114" class="mono-muted">bind=instance proxy: 127.0.0.1:9860 -&gt; host :9860</text>
-    <text x="14" y="132" class="mono-muted">ACL blocks lateral containers, LAN RFC1918, CGNAT, :3000</text>
+    <text x="14" y="132" class="mono-muted">ACL blocks lateral, RFC1918, CGNAT, host :3000</text>
   </g>
 
   <!-- Sandbox N -->
   <g transform="translate(776, 560)">
     <rect width="368" height="144" rx="6" fill="#ffffff" stroke="#334155" stroke-width="1.5" />
-    <text x="14" y="24" class="box-title">room-thr-def456  (1 container / thread)</text>
+    <text x="14" y="24" class="box-title">room-thr-def456</text>
     <text x="354" y="24" text-anchor="end" class="mono">127.0.0.1:20002 -&gt; :9840</text>
     <line x1="14" y1="36" x2="354" y2="36" stroke="#e2e8f0" stroke-width="1" />
-    <text x="14" y="56" class="box-body">Independent CoW filesystem &amp; cgroup limits</text>
+    <text x="14" y="56" class="box-body">One container per thread (CoW rootfs &amp; cgroups)</text>
     <text x="14" y="75" class="box-body">Direct session stream from GUI to :20002</text>
-    <text x="14" y="94" class="mono-muted">Uploads history chunks to /api/core/uploads + /files/*</text>
-    <text x="14" y="114" class="mono-muted">Child/parent messages relayed through /api/core/relay</text>
+    <text x="14" y="94" class="mono-muted">History chunks -&gt; /api/core/uploads + /files/*</text>
+    <text x="14" y="114" class="mono-muted">Child/parent messages -&gt; /api/core/relay</text>
     <text x="14" y="132" class="mono-muted">Stopped on idle/archive; resumed on next wake</text>
   </g>
 
