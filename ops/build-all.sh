@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build self-hosted Cloudroom artifacts cleanly (automatically uses `heavy` when installed).
+# Build self-hosted Cloudroom artifacts:
 #   - target/release/cloudroom-stdb-bridge
 #   - target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm
 #   - Optional: --upstream-dir PATH with --with-core and/or --with-gui
@@ -37,9 +37,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-run_heavy() {
-  if command -v heavy >/dev/null 2>&1; then
-    heavy "$@"
+# Optional command wrapper (e.g. nice/ionice/systemd-run) via BUILD_WRAPPER env var.
+run_build() {
+  if [ -n "${BUILD_WRAPPER:-}" ]; then
+    # shellcheck disable=SC2086
+    $BUILD_WRAPPER "$@"
   else
     "$@"
   fi
@@ -71,15 +73,15 @@ read -r -a CARGO_CMD <<< "$(pick_cargo)"
 echo "Using Cargo command: ${CARGO_CMD[*]}"
 
 echo "=== 1/2 Building cloudroom-stdb-bridge (release) ==="
-(cd "$REPO_ROOT" && run_heavy "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge)
+(cd "$REPO_ROOT" && run_build "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge)
 
 echo "=== 2/2 Building cloudroom-stdb-module (wasm32-unknown-unknown release) ==="
-(cd "$REPO_ROOT" && run_heavy "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown)
+(cd "$REPO_ROOT" && run_build "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown)
 
 if [ "$WITH_CORE" = 1 ]; then
   [ -n "$UPSTREAM_DIR" ] && [ -d "$UPSTREAM_DIR/core" ] || fail "--with-core requires --upstream-dir pointing to davidondrej/cloudroom"
   echo "=== Building upstream core/ (release) ==="
-  (cd "$UPSTREAM_DIR/core" && run_heavy "${CARGO_CMD[@]}" build --locked --release --jobs 2)
+  (cd "$UPSTREAM_DIR/core" && run_build "${CARGO_CMD[@]}" build --locked --release --jobs 2)
 fi
 
 if [ "$WITH_GUI" = 1 ]; then
@@ -88,8 +90,8 @@ if [ "$WITH_GUI" = 1 ]; then
   echo "=== Building headless upstream GUI server + web app (no Electron) ==="
   (
     cd "$UPSTREAM_DIR/gui"
-    run_heavy pnpm install --frozen-lockfile
-    run_heavy pnpm exec turbo run build \
+    run_build pnpm install --frozen-lockfile
+    run_build pnpm exec turbo run build \
       --filter=@cloudroom/bundled-plugins \
       --filter=@cloudroom/plugin-sdk \
       --filter=@cloudroom/app \

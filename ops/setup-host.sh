@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Configure an Ubuntu 24.04 host to run self-hosted Cloudroom:
-#   - Unix-socket-only LXD (unsets core.https_address / closes :8443)
+#   - Unix-socket-only LXD (unsets core.https_address)
 #   - spacetimedb.service (loopback 127.0.0.1:3000)
 #   - cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, port 9860)
 #   - cloudroom-gui.service (127.0.0.1:39886) exposed over Tailscale Serve
@@ -170,7 +170,7 @@ else
   echo "Note: Node.js not found; skipping cloudroom-gui.service (SpacetimeDB + Rust control plane do not require Node.js)."
 fi
 
-# 2. Enforce Unix-socket-only Incus/LXD (never expose :8443 on TCP).
+# 2. Enforce Unix-socket-only LXD (never expose TCP listener).
 echo "Enforcing Unix-socket-only $CLI (disabling core.https_address)..."
 run "$CLI" config unset core.https_address || true
 if [ "$DRY_RUN" = 0 ]; then
@@ -406,7 +406,7 @@ Host setup complete.
   SpacetimeDB:   ${STDB_URL} (db=${STDB_DB}, data=${STDB_DATA_DIR}, loopback only)
   Control plane: ${WEBSITE_URL} (binary=${BRIDGE_INSTALL_PATH}, callback=${CALLBACK_URL})
   GUI server:    $([ "$INSTALL_GUI" = 1 ] && echo "http://127.0.0.1:${GUI_PORT} (ROOM_APP_URL=${APP_URL})" || echo "skipped (Node.js not installed)")
-  Runtime:       ${CLI} (Unix socket only; core.https_address unset / :8443 closed)
+  Runtime:       ${CLI} (Unix socket only; core.https_address unset)
   Telemetry:     CLOUDROOM_TELEMETRY=false
 
 Publish or update the SpacetimeDB control-plane module (uses persistent local owner login):

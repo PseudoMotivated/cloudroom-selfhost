@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Idempotently configure an isolated Incus/LXD bridge, ACL, and profile for Cloudroom sandboxes.
-# Blocks container-to-container traffic and host/LAN RFC1918 traffic (e.g. YunoHost) while
+# Blocks container-to-container traffic and host/LAN RFC1918 traffic while
 # permitting outbound internet, bridge DNS, and control-plane callbacks on the bridge gateway.
 set -euo pipefail
 
@@ -188,7 +188,7 @@ fi
 
 ACL_YAML=$(cat <<EOF
 name: ${ACL}
-description: Cloudroom sandbox isolation (blocks lateral, RFC1918/YunoHost, and non-callback host ports)
+description: Cloudroom sandbox isolation (blocks lateral, RFC1918, and non-callback host ports)
 config: {}
 egress:
   - action: reject

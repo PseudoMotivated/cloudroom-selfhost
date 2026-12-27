@@ -133,7 +133,7 @@ Credentials for supported agent harnesses are stored in SpacetimeDB (`login_entr
 | `cloudroom-stdb-bridge` | `127.0.0.1:9860` (or bridge GW) | Host loopback and sandboxes via LXD `bind=instance` proxy |
 | Cloudroom GUI server | `127.0.0.1:39886` | Host loopback only (`tailnet-gui-proxy`) |
 | `tailnet-gui-proxy` | `127.0.0.1:39887` | Local `tailscale serve` only |
-| LXD daemon | Unix socket | Service user in `lxd` group (`core.https_address` unset; `:8443` closed) |
+| LXD daemon | Unix socket | Service user in `lxd` group (`core.https_address` unset) |
 | Sandbox Core API | `127.0.0.1:20000..29999` -> container `:9840` | Host loopback only |
 
 Each sandbox runs unprivileged (`security.privileged=false`) with `cloudroom-core` under user `cloudroom` and agent processes under `cloudroom-agent` (primary group only, no `sudo`).
