@@ -360,6 +360,20 @@ async fn build_core_env(
             env.insert(k, v);
         }
     }
+    // Inject GH_TOKEN from saved native "github" login if not explicitly overridden by env_secret
+    if !env.contains_key("GH_TOKEN") {
+        let gh_allowed = match secrets {
+            None => true,
+            Some(list) => list.iter().any(|entry| entry == "GH_TOKEN"),
+        };
+        if gh_allowed
+            && let Ok(logins) = store.list_logins().await
+            && let Some(raw_gh) = logins.get("github")
+            && let Some(parsed) = parse_github_login(raw_gh)
+        {
+            env.insert("GH_TOKEN".to_owned(), parsed.token);
+        }
+    }
     env.insert("CLOUDROOM_LISTEN".to_owned(), "127.0.0.1:9840".to_owned());
     env.insert("CLOUDROOM_STORE".to_owned(), store_id.to_owned());
     env.insert(
@@ -393,14 +407,141 @@ async fn build_core_env(
     Ok(env)
 }
 
+struct ParsedGithubLogin {
+    token: String,
+    name: Option<String>,
+    email: Option<String>,
+    login: Option<String>,
+    avatar_url: Option<String>,
+    missing_workflow_scope: Option<bool>,
+}
+
+fn parse_github_login(val: &Value) -> Option<ParsedGithubLogin> {
+    let owned: Value;
+    let obj = if let Some(m) = val.as_object() {
+        m
+    } else if let Some(s) = val.as_str() {
+        owned = serde_json::from_str::<Value>(s).ok()?;
+        owned.as_object()?
+    } else {
+        return None;
+    };
+    let token = obj
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let str_opt = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    Some(ParsedGithubLogin {
+        token,
+        name: str_opt("name"),
+        email: str_opt("email"),
+        login: str_opt("login"),
+        avatar_url: str_opt("avatarUrl").or_else(|| str_opt("avatar_url")),
+        missing_workflow_scope: obj.get("missingWorkflowScope").and_then(Value::as_bool),
+    })
+}
+
+async fn fetch_github_profile(
+    client: &reqwest::Client,
+    token: &str,
+) -> Option<(String, Option<String>, Option<String>, bool)> {
+    let resp = client
+        .get("https://api.github.com/user")
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "cloudroom-selfhost")
+        .header("Authorization", format!("Bearer {token}"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let scopes = resp
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let missing_workflow = scopes
+        .as_deref()
+        .map(|s| {
+            !s.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("workflow"))
+        })
+        .unwrap_or(false);
+    let body: Value = resp.json().await.ok()?;
+    let login = body.get("login").and_then(Value::as_str)?.to_owned();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let avatar_url = body
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((login, name, avatar_url, missing_workflow))
+}
+
+fn format_gh_hosts_yaml(login: &str, token: &str) -> String {
+    let safe_user = login.replace(['\r', '\n', '"', '\''], "");
+    let safe_tok = token.replace(['\r', '\n'], "");
+    format!(
+        "github.com:\n    git_protocol: https\n    users:\n        {safe_user}:\n            oauth_token: {safe_tok}\n    user: {safe_user}\n    oauth_token: {safe_tok}\n"
+    )
+}
+
+fn format_git_config(name: Option<&str>, email: Option<&str>) -> String {
+    let mut out = String::new();
+    if name.is_some() || email.is_some() {
+        out.push_str("[user]\n");
+        if let Some(n) = name {
+            out.push_str(&format!("\tname = {}\n", n.replace(['\r', '\n'], "")));
+        }
+        if let Some(e) = email {
+            out.push_str(&format!("\temail = {}\n", e.replace(['\r', '\n'], "")));
+        }
+    }
+    out.push_str("[credential \"https://github.com\"]\n\thelper =\n\thelper = !/usr/local/bin/gh auth git-credential\n");
+    out.push_str("[credential \"https://gist.github.com\"]\n\thelper =\n\thelper = !/usr/local/bin/gh auth git-credential\n");
+    out
+}
+
 async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
     let Ok(logins) = state.store.list_logins().await else {
         return;
     };
     let mut pushed_any = false;
     for (name, val) in logins {
-        let mut extra_file: Option<(&str, String)> = None;
+        let mut extra_file: Option<(&str, String, &str)> = None;
         let (path, content): (&str, Option<String>) = match name.as_str() {
+            "github" => {
+                if let Some(parsed) = parse_github_login(&val) {
+                    let user = parsed
+                        .login
+                        .as_deref()
+                        .or(parsed.name.as_deref())
+                        .unwrap_or("github-user");
+                    extra_file = Some((
+                        "/home/cloudroom-agent/.gitconfig",
+                        format_git_config(parsed.name.as_deref(), parsed.email.as_deref()),
+                        "0644",
+                    ));
+                    (
+                        "/home/cloudroom-agent/.config/gh/hosts.yml",
+                        Some(format_gh_hosts_yaml(user, &parsed.token)),
+                    )
+                } else {
+                    continue;
+                }
+            }
             "codex" => (
                 "/home/cloudroom-agent/.codex/auth.json",
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
@@ -449,6 +590,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                         extra_file = Some((
                             "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models",
                             format!("{}\n", cat.trim_end()),
+                            "0640",
                         ));
                     }
                     if let Some(api_key) = obj.get("apiKey").and_then(Value::as_str) {
@@ -485,14 +627,14 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
         {
             pushed_any = true;
         }
-        if let Some((extra_path, extra_text)) = extra_file
+        if let Some((extra_path, extra_text, extra_mode)) = extra_file
             && state
                 .driver
                 .push_file(
                     sandbox_name,
                     extra_path,
                     extra_text.into_bytes(),
-                    Some("0640"),
+                    Some(extra_mode),
                     None,
                     None,
                 )
@@ -510,7 +652,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
                 ],
                 ExecOptions::default(),
             )
@@ -565,6 +707,7 @@ async fn ensure_sandbox_awake(
             .start(&sandbox_name)
             .await
             .map_err(|e| e.to_string())?;
+        inject_saved_logins(state, &sandbox_name).await;
         let next_session = non_empty_str(body.get("session"))
             .or_else(|| rec.session_id().map(ToOwned::to_owned));
         if let Some(p) = non_empty_str(body.get("parent")) {
@@ -1047,7 +1190,16 @@ async fn handle_sandboxes(
             };
             Ok((StatusCode::OK, build_view(&thread, view)))
         }
-        "from_copy" | "codex" | "github" => Ok((StatusCode::OK, json!({ "ok": true }))),
+        "from_copy" | "codex" => Ok((StatusCode::OK, json!({ "ok": true }))),
+        "github" => {
+            if let Some(thread) = non_empty_str(body.get("thread"))
+                && let Ok(Some(rec)) = state.store.get_sandbox(&thread).await
+                && safe_status(state, &rec.sandbox_name).await == SandboxState::Running
+            {
+                inject_saved_logins(state, &rec.sandbox_name).await;
+            }
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
         _ => {
             let label = if action.is_empty() { "(empty)" } else { action };
             Ok((
@@ -1821,9 +1973,10 @@ async fn handle_antigravity(
 }
 
 async fn handle_logins(
-    store: &dyn StateStore,
+    state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
+    let store = state.store.as_ref();
     let action = body
         .get("action")
         .and_then(Value::as_str)
@@ -1856,7 +2009,49 @@ async fn handle_logins(
             store.delete_login(&name).await.map_err(|e| e.to_string())?;
             Ok((StatusCode::OK, json!({ "ok": true })))
         }
-        "github" => Ok((StatusCode::OK, json!({ "account": null }))),
+        "github" => {
+            let logins = store.list_logins().await.map_err(|e| e.to_string())?;
+            let Some(raw) = logins.get("github") else {
+                return Ok((StatusCode::OK, json!({ "account": null })));
+            };
+            let Some(mut parsed) = parse_github_login(raw) else {
+                return Ok((StatusCode::OK, json!({ "account": null })));
+            };
+            if parsed.login.is_none()
+                && let Some((login, gh_name, avatar_url, missing_wf)) =
+                    fetch_github_profile(&state.http_client, &parsed.token).await
+            {
+                parsed.login = Some(login.clone());
+                if parsed.name.is_none() {
+                    parsed.name = gh_name.clone();
+                }
+                parsed.avatar_url = avatar_url.clone();
+                parsed.missing_workflow_scope = Some(missing_wf);
+                let enriched = json!({
+                    "token": parsed.token,
+                    "name": parsed.name,
+                    "email": parsed.email,
+                    "login": login,
+                    "avatarUrl": avatar_url,
+                    "missingWorkflowScope": missing_wf,
+                });
+                let _ = store.set_login("github", &enriched.to_string()).await;
+            }
+            let Some(login) = parsed.login else {
+                return Ok((StatusCode::OK, json!({ "account": null })));
+            };
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "account": {
+                        "login": login,
+                        "name": parsed.name,
+                        "avatarUrl": parsed.avatar_url,
+                        "missingWorkflowScope": parsed.missing_workflow_scope.unwrap_or(false),
+                    }
+                }),
+            ))
+        }
         "deepapi" => Ok((StatusCode::OK, json!({ "key": null, "enabled": false }))),
         "deepapi-consent" => Ok((StatusCode::OK, json!({ "ok": true, "approved": false }))),
         _ => {
@@ -1872,6 +2067,42 @@ async fn handle_logins(
                     json!({ "error": "Missing login name or value." }),
                 ));
             };
+            if name == "github"
+                && let Some(mut parsed) = parse_github_login(val)
+            {
+                if let Some((login, gh_name, avatar_url, missing_wf)) =
+                    fetch_github_profile(&state.http_client, &parsed.token).await
+                {
+                    parsed.login = Some(login);
+                    if parsed.name.is_none() {
+                        parsed.name = gh_name;
+                    }
+                    parsed.avatar_url = avatar_url;
+                    parsed.missing_workflow_scope = Some(missing_wf);
+                }
+                let enriched = json!({
+                    "token": parsed.token,
+                    "name": parsed.name,
+                    "email": parsed.email,
+                    "login": parsed.login,
+                    "avatarUrl": parsed.avatar_url,
+                    "missingWorkflowScope": parsed.missing_workflow_scope.unwrap_or(false),
+                });
+                store
+                    .set_login("github", &enriched.to_string())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Ok(sandboxes) = store.list_sandboxes().await {
+                    for sbx in sandboxes {
+                        if sbx.desired_state == DesiredSandboxState::Running
+                            && safe_status(state, &sbx.sandbox_name).await == SandboxState::Running
+                        {
+                            inject_saved_logins(state, &sbx.sandbox_name).await;
+                        }
+                    }
+                }
+                return Ok((StatusCode::OK, json!({ "ok": true })));
+            }
             let encoded = serde_json::to_string(val).map_err(|e| e.to_string())?;
             store.set_login(&name, &encoded).await.map_err(|e| e.to_string())?;
             Ok((StatusCode::OK, json!({ "ok": true })))
@@ -1925,7 +2156,24 @@ async fn build_environment_response(store: &dyn StateStore) -> Result<Map<String
     obj.insert("inheritSkills".to_owned(), json!(true));
     obj.insert("skills".to_owned(), json!([]));
     obj.insert("environments".to_owned(), json!([]));
-    obj.insert("githubAccounts".to_owned(), json!([]));
+    let github_accounts: Vec<Value> = store
+        .list_logins()
+        .await
+        .ok()
+        .and_then(|l| l.get("github").and_then(parse_github_login))
+        .and_then(|p| {
+            let login = p.login?;
+            Some(vec![json!({
+                "id": "default",
+                "login": login,
+                "name": p.name,
+                "avatarUrl": p.avatar_url,
+                "missingWorkflowScope": p.missing_workflow_scope.unwrap_or(false),
+                "isDefault": true,
+            })])
+        })
+        .unwrap_or_default();
+    obj.insert("githubAccounts".to_owned(), Value::Array(github_accounts));
     Ok(obj)
 }
 
@@ -2610,7 +2858,7 @@ pub async fn handle_desktop_route(
             .map(|v| (StatusCode::OK, v)),
         "codex-accounts" => handle_codex_accounts(state.store.as_ref(), &payload).await,
         "antigravity" => handle_antigravity(&state, &payload).await,
-        "logins" => handle_logins(state.store.as_ref(), &payload).await,
+        "logins" => handle_logins(&state, &payload).await,
         "environment" => handle_environment(state.store.as_ref(), &payload)
             .await
             .map(|v| (StatusCode::OK, v)),
