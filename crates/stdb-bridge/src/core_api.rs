@@ -42,7 +42,7 @@ const UNSUPPORTED_SAAS_OPS: &[&str] = &[
 /// Explicit resolution of a cross-sandbox relay target.
 enum RelayTarget {
     Sandbox {
-        record: SandboxRecord,
+        record: Box<SandboxRecord>,
         is_parent: bool,
     },
     MissingParent,
@@ -260,7 +260,10 @@ async fn resolve_relay_target(
     };
 
     match state.store.get_sandbox(target_thread_id).await? {
-        Some(record) => Ok(RelayTarget::Sandbox { record, is_parent }),
+        Some(record) => Ok(RelayTarget::Sandbox {
+            record: Box::new(record),
+            is_parent,
+        }),
         None => Ok(if is_parent {
             RelayTarget::MissingParent
         } else {
@@ -297,7 +300,7 @@ async fn handle_relay(
     };
 
     let (target, is_parent) = match resolve_relay_target(state, sender, action, obj).await {
-        Ok(RelayTarget::Sandbox { record, is_parent }) => (record, is_parent),
+        Ok(RelayTarget::Sandbox { record, is_parent }) => (*record, is_parent),
         Ok(RelayTarget::MissingParent) => {
             return (
                 StatusCode::GONE,

@@ -886,7 +886,7 @@ impl StateStore for SpacetimeStore {
             let secrets_json = record
                 .secrets
                 .as_ref()
-                .map(|s| serde_json::to_string(s))
+                .map(serde_json::to_string)
                 .transpose()?;
             let args = json!([
                 record.thread_id,

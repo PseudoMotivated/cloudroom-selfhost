@@ -722,8 +722,8 @@ mod tests {
 
     #[tokio::test]
     async fn core_relay_strips_unknown_fields_wakes_stopped_and_returns_410_for_local_parent() {
-        let received: Arc<StdMutex<Option<(Value, Option<String>)>>> =
-            Arc::new(StdMutex::new(None));
+        type CapturedRelay = Arc<StdMutex<Option<(Value, Option<String>)>>>;
+        let received: CapturedRelay = Arc::new(StdMutex::new(None));
         let received_ref = received.clone();
 
         let fake_core = Router::new().route(
