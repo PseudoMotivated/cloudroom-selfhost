@@ -5,6 +5,9 @@
 # swaps cloudroom-stdb-bridge + SpacetimeDB WASM, verifies /health, and rolls back on failure.
 set -euo pipefail
 
+export HOME="${HOME:-/root}"
+export GH_CONFIG_DIR="${GH_CONFIG_DIR:-/root/.config/gh}"
+
 REQ_DIR="/var/lib/cloudroom-selfhost/update-request"
 SPEC_FILE="${REQ_DIR}/spec.json"
 RESULT_FILE="${REQ_DIR}/result.json"
@@ -30,8 +33,10 @@ REF=""
 REPO=""
 RESOLVED_SHA=""
 
+WROTE_RESULT=0
 write_result() {
   local status=$1 msg=$2
+  WROTE_RESULT=1
   python3 - "$RESULT_FILE" "$REQ_ID" "$status" "$SOURCE" "$REF" "$REPO" "$RESOLVED_SHA" "$msg" <<'PY'
 import datetime, json, os, sys
 out, rid, st, src, ref, repo, sha, msg = sys.argv[1:9]
@@ -114,7 +119,14 @@ SPACETIME_BIN=$(command -v spacetime || echo /root/.local/bin/spacetime)
 [ -x "$SPACETIME_BIN" ] || fail_update "spacetime CLI not found"
 
 STAGE=$(mktemp -d)
-cleanup() { rm -rf "$STAGE"; }
+cleanup() {
+  local rc=$?
+  rm -rf "$STAGE"
+  if [ "$rc" != 0 ] && [ "$WROTE_RESULT" = 0 ] && [ -n "$REQ_ID" ]; then
+    write_result "error" "self-update failed (exit $rc)" || true
+  fi
+  exit "$rc"
+}
 trap cleanup EXIT
 
 if [ "$SOURCE" = "ci" ]; then
