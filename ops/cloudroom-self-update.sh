@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Request an atomic self-update of cloudroom-server without sudo.
-# Writes a validated request into /var/lib/cloudroom-selfhost/update-request/spec.json,
+# Writes a validated request into /var/lib/cloudroom-selfupdate/spec.json,
 # which triggers cloudroom-selfupdate.path -> cloudroom-selfupdate.service.
 set -euo pipefail
 
-REQ_DIR="${CLOUDROOM_UPDATE_REQ_DIR:-/var/lib/cloudroom-selfhost/update-request}"
+REQ_DIR="${CLOUDROOM_UPDATE_REQ_DIR:-/var/lib/cloudroom-selfupdate}"
 SPEC_FILE="${REQ_DIR}/spec.json"
 RESULT_FILE="${REQ_DIR}/result.json"
 LOG_FILE="${REQ_DIR}/status.log"
