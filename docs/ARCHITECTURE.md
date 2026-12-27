@@ -115,11 +115,12 @@ When a child or peer sandbox posts to `POST /api/core/relay`:
 3. If the target sandbox is stopped (and the action is not `pin`), the bridge starts it first.
 4. It strips control-plane routing fields (`thread`, `label`, `parent`, `background`) so the forwarded body matches Core's strict `#[serde(deny_unknown_fields)]` schema, sets `x-cloudroom-sender`, and posts to `<target.core_url>/v1/sessions/<session>/relay`.
 
-### 5. Harness Login Storage & Injection
+### 5. Harness & GitHub Login Storage & Injection
 
-Credentials for supported agent harnesses are stored in SpacetimeDB (`login_entry`) and pushed into each sandbox during wake:
+Credentials for supported agent harnesses and GitHub are stored in SpacetimeDB (`login_entry`) and pushed into each sandbox during wake and resume (creating missing parent directories before `push_file`):
 
-- **Antigravity:** `/api/desktop/antigravity` (`begin` / `complete` / `cancel`) runs `agy acp --login --disable-telemetry` under a PTY to obtain the token, stores it in `login_entry`, and pushes `/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token` into sandboxes.
+- **GitHub:** `/api/desktop/logins` (`name: "github"`) stores the OAuth token and caches profile metadata (`login`, `name`, `avatarUrl`, `missingWorkflowScope`) via GitHub's `/user` API. On wake/resume (and live on save), the bridge pushes `/home/cloudroom-agent/.config/gh/hosts.yml` (`0600`) and `/home/cloudroom-agent/.gitconfig` (configuring `!/usr/local/bin/gh auth git-credential`), injects `GH_TOKEN` into `cloudroom-core` for repo cloning, and serves `githubRepos` / `githubBranches` on `/api/desktop/environment`.
+- **Antigravity:** `/api/desktop/antigravity` (`begin` / `complete` / `cancel`) runs `agy acp --login --disable-telemetry` under a PTY to obtain the token, probes available models via `agy models`, stores both in `login_entry`, and pushes `/home/cloudroom-agent/.gemini/antigravity-cli/{antigravity-oauth-token,cloudroom-models}` into sandboxes.
 - **Codex:** `/api/desktop/codex-accounts` manages accounts obtained via OpenAI's Device Code flow and injects `auth.json` into `/home/cloudroom-agent/.codex/`.
 - **Claude Code:** OAuth tokens and API keys are written to `/var/lib/cloudroom/history/claude-oauth-token` and `/var/lib/cloudroom/history/claude-api-key` for Core's credential loader.
 
@@ -143,7 +144,7 @@ Each sandbox runs unprivileged (`security.privileged=false`) with `cloudroom-cor
 - Container-to-container traffic across the bridge
 - RFC1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
 - Link-local (`169.254.0.0/16`) and Tailscale CGNAT (`100.64.0.0/10`)
-- All gateway ports except DNS (`53`) and control-plane callbacks (`9860`)
+- All gateway ports except DNS (`53`), DHCP lease renewal (`udp/67`), and control-plane callbacks (`9860`)
 
 Outbound internet access remains open for package installation, Git operations, and model provider APIs.
 

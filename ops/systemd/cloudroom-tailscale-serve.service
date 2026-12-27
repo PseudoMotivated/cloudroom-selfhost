@@ -1,0 +1,12 @@
+[Unit]
+Description=Configure Tailscale Serve for Cloudroom once authenticated
+After=network-online.target tailscaled.service cloudroom-tailnet-proxy.service
+Wants=tailscaled.service cloudroom-tailnet-proxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/cloudroom-selfhost/tailscale-auto-serve.sh
+
+[Install]
+WantedBy=multi-user.target
