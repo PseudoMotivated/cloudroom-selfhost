@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the golden Ubuntu 24.04 LXD template container ("cloudroom-sandbox")
 # ready for copy-on-write cloning by crates/lxc-driver.
-# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" without sudo.
+# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" with passwordless sudo
+# (the disposable LXD sandbox itself is the security boundary).
 set -euo pipefail
 
 BACKEND="lxd"
@@ -120,6 +121,7 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
     pkg-config \
     python3 \
     ripgrep \
+    sudo \
     unzip \
     xz-utils >/dev/null
 
@@ -227,15 +229,20 @@ PY
   '
 fi
 
-echo "Configuring unprivileged cloudroom and cloudroom-agent accounts (no sudo)..."
+echo "Configuring cloudroom and cloudroom-agent accounts (passwordless sudo inside sandbox)..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
   id cloudroom >/dev/null 2>&1 ||
     useradd --system --user-group --create-home --home-dir /var/lib/cloudroom --shell /usr/sbin/nologin cloudroom
   id cloudroom-agent >/dev/null 2>&1 ||
     useradd --create-home --user-group --shell /bin/bash cloudroom-agent
 
-  # Ensure cloudroom-agent has ONLY its primary group (required by configure.py) and no sudo.
+  # Keep cloudroom-agent in ONLY its primary group (required by configure.py); grant sudo via sudoers.d.
   usermod -G "" cloudroom-agent
+  cat > /etc/sudoers.d/cloudroom-agent <<EOF
+cloudroom-agent ALL=(ALL) NOPASSWD:ALL
+EOF
+  chmod 0440 /etc/sudoers.d/cloudroom-agent
+  visudo -cf /etc/sudoers.d/cloudroom-agent >/dev/null
   agent_home=$(getent passwd cloudroom-agent | cut -d: -f6)
   chmod 700 /var/lib/cloudroom "$agent_home"
   install -d -m 700 -o cloudroom -g cloudroom /var/lib/cloudroom/history
@@ -257,12 +264,23 @@ EOF
   chmod 640 /etc/cloudroom/core.env.template
 
   python3 /usr/local/lib/cloudroom/configure.py --storage-only /etc/cloudroom
+  python3 - <<PY
+import json, pathlib
+p = pathlib.Path("/etc/cloudroom/storage.json")
+data = json.loads(p.read_text(encoding="utf-8"))
+data["agent_sudo"] = True
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
 
-  # Gate systemd unit on per-sandbox core.env so the template boots cleanly if inspected directly.
+  # Gate systemd unit on per-sandbox core.env and allow agent sudo inside the disposable container.
   install -d -m 755 /etc/systemd/system/cloudroom.service.d
   cat > /etc/systemd/system/cloudroom.service.d/template-guard.conf <<EOF
 [Unit]
 ConditionPathExists=/etc/cloudroom/core.env
+
+[Service]
+NoNewPrivileges=no
+CapabilityBoundingSet=
 EOF
   systemctl daemon-reload
   systemctl enable cloudroom.service

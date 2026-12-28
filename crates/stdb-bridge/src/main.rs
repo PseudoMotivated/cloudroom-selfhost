@@ -1,6 +1,7 @@
 use cloudroom_lxc_driver::{LxcSandboxDriver, SandboxDriver};
 use cloudroom_stdb_bridge::config::BridgeConfig;
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
+use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
 use cloudroom_stdb_bridge::stdb_client::SpacetimeStore;
 use cloudroom_stdb_bridge::{AppState, build_router};
 use std::sync::Arc;
@@ -33,7 +34,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState::new(config.clone(), store, driver));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let outbox_handle = spawn_outbox_worker(state.clone(), shutdown_rx);
+    let outbox_handle = spawn_outbox_worker(state.clone(), shutdown_rx.clone());
+    let reaper_handle = spawn_reaper_worker(state.clone(), shutdown_rx);
 
     let listener = TcpListener::bind(&bind_addr).await?;
     info!(
@@ -56,6 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Err(err) = outbox_handle.await {
         warn!(error = %err, "outbox worker join error");
+    }
+    if let Err(err) = reaper_handle.await {
+        warn!(error = %err, "reaper worker join error");
     }
     Ok(())
 }

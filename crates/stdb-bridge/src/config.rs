@@ -15,6 +15,9 @@ pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
 pub const DEFAULT_SANDBOX_PIDS_LIMIT: &str = "8192";
+pub const DEFAULT_SANDBOX_IDLE_SLEEP_SECS: u64 = 1800;
+pub const DEFAULT_SANDBOX_MAX_RUNNING: usize = 6;
+pub const DEFAULT_SANDBOX_REAPER_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_SPACETIMEDB_URL: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
 
@@ -76,6 +79,9 @@ pub struct BridgeConfig {
     pub sandbox_memory_limit: String,
     pub sandbox_cpu_limit: String,
     pub sandbox_pids_limit: String,
+    pub sandbox_idle_sleep_secs: u64,
+    pub sandbox_max_running: usize,
+    pub sandbox_reaper_interval_secs: u64,
     pub attach_gpu_by_default: bool,
     pub storage_pool: Option<String>,
     pub spacetimedb_url: String,
@@ -140,6 +146,19 @@ impl BridgeConfig {
             .unwrap_or_else(|| DEFAULT_SANDBOX_CPU_LIMIT.to_owned());
         let sandbox_pids_limit = non_empty("CLOUDROOM_SANDBOX_PIDS_LIMIT")
             .unwrap_or_else(|| DEFAULT_SANDBOX_PIDS_LIMIT.to_owned());
+        let sandbox_idle_sleep_secs = parse_u64(
+            non_empty("CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS").as_deref(),
+            DEFAULT_SANDBOX_IDLE_SLEEP_SECS,
+        );
+        let sandbox_max_running = parse_usize(
+            non_empty("CLOUDROOM_SANDBOX_MAX_RUNNING").as_deref(),
+            DEFAULT_SANDBOX_MAX_RUNNING,
+        );
+        let sandbox_reaper_interval_secs = parse_u64(
+            non_empty("CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS").as_deref(),
+            DEFAULT_SANDBOX_REAPER_INTERVAL_SECS,
+        )
+        .max(10);
         let attach_gpu_by_default =
             parse_bool(non_empty("CLOUDROOM_SANDBOX_ATTACH_GPU").as_deref(), false);
         let storage_pool = non_empty("CLOUDROOM_SANDBOX_STORAGE_POOL");
@@ -165,6 +184,9 @@ impl BridgeConfig {
             sandbox_memory_limit,
             sandbox_cpu_limit,
             sandbox_pids_limit,
+            sandbox_idle_sleep_secs,
+            sandbox_max_running,
+            sandbox_reaper_interval_secs,
             attach_gpu_by_default,
             storage_pool,
             spacetimedb_url,
@@ -231,6 +253,14 @@ fn parse_bool(raw: Option<&str>, fallback: bool) -> bool {
         "0" | "false" | "no" => false,
         _ => fallback,
     }
+}
+
+fn parse_u64(raw: Option<&str>, fallback: u64) -> u64 {
+    raw.and_then(|s| s.parse().ok()).unwrap_or(fallback)
+}
+
+fn parse_usize(raw: Option<&str>, fallback: usize) -> usize {
+    raw.and_then(|s| s.parse().ok()).unwrap_or(fallback)
 }
 
 fn parse_list(raw: Option<&str>, fallback: &[&str]) -> Vec<String> {
