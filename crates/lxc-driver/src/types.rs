@@ -58,11 +58,17 @@ pub struct HostHealth {
 }
 
 #[derive(Debug, Clone)]
+pub enum SandboxBootstrap {
+    Thread(BTreeMap<String, String>),
+    Spare,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateSandboxOptions {
     pub template: String,
     pub core_port: u16,
     pub callback_port: Option<u16>,
-    pub core_env: BTreeMap<String, String>,
+    pub bootstrap: SandboxBootstrap,
     pub profiles: Vec<String>,
     pub memory_limit: Option<String>,
     pub cpu_limit: Option<String>,

@@ -53,9 +53,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let outbox_handle = spawn_outbox_worker(state.clone(), shutdown_rx.clone());
-    let reaper_handle = spawn_reaper_worker(state.clone(), shutdown_rx);
+    let reaper_handle = spawn_reaper_worker(state.clone(), shutdown_rx.clone());
 
     let listener = TcpListener::bind(&bind_addr).await?;
+    let spare_handle = cloudroom_stdb_bridge::spare::spawn_worker(state.clone(), shutdown_rx);
     info!(
         listen = %format!("http://{bind_addr}"),
         core_callback = %config.core_callback_url,
@@ -79,6 +80,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = reaper_handle.await {
         warn!(error = %err, "reaper worker join error");
+    }
+    if let Err(err) = spare_handle.await {
+        warn!(error = %err, "spare worker join error");
     }
     Ok(())
 }

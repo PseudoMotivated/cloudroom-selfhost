@@ -4,6 +4,7 @@ pub mod core_api;
 pub mod desktop;
 pub mod outbox;
 pub mod reaper;
+pub mod spare;
 pub mod state_cli;
 pub mod stdb_client;
 pub mod stdb_sync;
@@ -37,6 +38,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub started_at: Instant,
     pub wake_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) spare: Arc<tokio::sync::Mutex<Option<spare::Spare>>>,
+    pub(crate) refill_spare: Arc<tokio::sync::Notify>,
     pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
     pub relay_timeout: Duration,
     pub wake_retry_count: usize,
@@ -60,6 +63,8 @@ impl AppState {
             http,
             started_at: Instant::now(),
             wake_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            spare: Arc::new(tokio::sync::Mutex::new(None)),
+            refill_spare: Arc::new(tokio::sync::Notify::new()),
             agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_timeout: Duration::from_secs(30),
             wake_retry_count: 20,
@@ -526,6 +531,16 @@ mod tests {
         let basic = BASE64_STANDARD.encode(format!("{}:{}", cfg.account_id, cfg.desktop_token));
         let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
         let client = reqwest::Client::new();
+
+        // Wake gates on Core HTTP readiness; the mock driver allocates 20000 first.
+        let stub_core = Router::new().route(
+            "/v1/health",
+            axum::routing::get(|| async { Json(json!({ "status": "ready" })) }),
+        );
+        let stub_listener = TcpListener::bind("127.0.0.1:20000").await.unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(stub_listener, stub_core).await;
+        });
 
         // /health
         let health: Value = client
