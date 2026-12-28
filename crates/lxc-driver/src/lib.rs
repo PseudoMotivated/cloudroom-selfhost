@@ -14,7 +14,7 @@ pub use driver::{
 pub use error::LxcError;
 pub use types::{
     BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, ExecResult, HostHealth,
-    LxcBackendKind, SandboxDriver, SandboxState, SandboxSummary,
+    LxcBackendKind, SandboxBootstrap, SandboxDriver, SandboxState, SandboxSummary,
 };
 
 #[cfg(test)]
@@ -217,7 +217,7 @@ mod tests {
             template: "cloudroom-base".to_owned(),
             core_port,
             callback_port: Some(9860),
-            core_env,
+            bootstrap: SandboxBootstrap::Thread(core_env),
             profiles: vec!["default".to_owned()],
             memory_limit: Some("4GiB".to_owned()),
             cpu_limit: Some("2".to_owned()),
@@ -530,7 +530,10 @@ mod tests {
         let driver = LxcSandboxDriver::new(server.socket_path.to_string_lossy(), LxcBackendKind::Incus);
 
         let mut bad_opts = base_create_options(20020);
-        bad_opts.core_env.insert("BAD-KEY".to_owned(), "v".to_owned());
+        let SandboxBootstrap::Thread(env) = &mut bad_opts.bootstrap else {
+            panic!("expected thread bootstrap");
+        };
+        env.insert("BAD-KEY".to_owned(), "v".to_owned());
         assert!(driver.create("room-fail", bad_opts).await.is_err());
         assert!(server.requests.lock().await.is_empty());
 

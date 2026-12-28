@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use cloudroom_lxc_driver::{CreateSandboxOptions, ExecOptions, SandboxState};
+use cloudroom_lxc_driver::{CORE_ENV_PATH, ExecOptions, SandboxBootstrap, SandboxState, serialize_env_file};
 use cloudroom_selfhost_protocol::{
     AutoDeletePolicy, DesiredSandboxState, LoopMode, SandboxLifecycle, SandboxPort,
     ThreadAccessLevel,
@@ -251,6 +251,7 @@ fn build_reach(rec: &SandboxRecord) -> Value {
 #[derive(Debug, Clone, Copy)]
 enum WakeSource {
     Template,
+    Spare,
     Resume,
     Reuse,
 }
@@ -259,6 +260,7 @@ impl WakeSource {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Template => "template",
+            Self::Spare => "spare",
             Self::Resume => "resume",
             Self::Reuse => "reuse",
         }
@@ -274,26 +276,28 @@ enum SandboxViewState<'a> {
         startup: Option<(WakeSource, u64)>,
     },
     Asleep(Option<&'a SandboxRecord>),
+    Failed { generation: u64, issue: &'static str },
     Archived,
     Deleted,
 }
 
 fn build_view(thread: &str, view: SandboxViewState<'_>) -> Value {
-    let (state_str, generation, awake_record, startup) = match view {
-        SandboxViewState::New => ("new", 1, None, None),
+    let (state_str, generation, awake_record, startup, issue) = match view {
+        SandboxViewState::New => ("new", 1, None, None, None),
         SandboxViewState::Awake { record, startup } => {
-            ("awake", record.generation, Some(record), startup)
+            ("awake", record.generation, Some(record), startup, None)
         }
-        SandboxViewState::Asleep(rec) => ("asleep", rec.map(|r| r.generation).unwrap_or(1), None, None),
-        SandboxViewState::Archived => ("archived", 1, None, None),
-        SandboxViewState::Deleted => ("deleted", 1, None, None),
+        SandboxViewState::Asleep(rec) => ("asleep", rec.map(|r| r.generation).unwrap_or(1), None, None, None),
+        SandboxViewState::Failed { generation, issue } => ("failed", generation, None, None, Some(issue)),
+        SandboxViewState::Archived => ("archived", 1, None, None, None),
+        SandboxViewState::Deleted => ("deleted", 1, None, None, None),
     };
 
     let mut obj = Map::new();
     obj.insert("thread".to_owned(), json!(thread));
     obj.insert("state".to_owned(), json!(state_str));
     obj.insert("generation".to_owned(), json!(generation));
-    obj.insert("issue".to_owned(), Value::Null);
+    obj.insert("issue".to_owned(), json!(issue));
     obj.insert("vps".to_owned(), json!(false));
     if let Some(r) = awake_record {
         obj.insert("origin".to_owned(), json!(r.core_url));
@@ -340,6 +344,48 @@ async fn safe_status(state: &AppState, name: &str) -> SandboxState {
         .status(name)
         .await
         .unwrap_or(SandboxState::Missing)
+}
+
+const CORE_UNREACHABLE: &str = "The sandbox is on, but Cloudroom Core is unreachable.";
+const LXD_UNREACHABLE: &str = "Cloudroom could not check the sandbox in LXD.";
+const UNASSIGNED_SANDBOX: &str = "The sandbox exists in LXD, but Cloudroom has no matching thread record.";
+
+async fn core_is_ready(state: &AppState, rec: &SandboxRecord) -> bool {
+    async {
+        let response = state.http
+            .get(format!("http://127.0.0.1:{}/v1/health", rec.core_port.get()))
+            .bearer_auth(&rec.core_token)
+            .timeout(Duration::from_secs(1))
+            .send().await?.error_for_status()?;
+        Ok::<_, reqwest::Error>(response.json::<Value>().await?["status"] == "ready")
+    }.await.unwrap_or(false)
+}
+
+async fn observe_sandbox<'a>(
+    state: &AppState,
+    thread: &str,
+    record: Option<&'a SandboxRecord>,
+) -> SandboxViewState<'a> {
+    let name = record.map(|r| r.sandbox_name.clone()).unwrap_or_else(|| sandbox_name_for_thread(thread));
+    let generation = record.map_or(1, |r| r.generation);
+    match (state.driver.status(&name).await, record) {
+        (Ok(SandboxState::Running), Some(rec)) if core_is_ready(state, rec).await => {
+            SandboxViewState::Awake { record: rec, startup: None }
+        }
+        (Ok(SandboxState::Running), Some(_)) => SandboxViewState::Failed { generation, issue: CORE_UNREACHABLE },
+        (Ok(SandboxState::Stopped), Some(rec)) => SandboxViewState::Asleep(Some(rec)),
+        (Ok(SandboxState::Missing), _) => SandboxViewState::New,
+        (Ok(_), None) => SandboxViewState::Failed { generation, issue: UNASSIGNED_SANDBOX },
+        (Err(_), _) => SandboxViewState::Failed { generation, issue: LXD_UNREACHABLE },
+    }
+}
+
+async fn wait_for_core(state: &AppState, rec: &SandboxRecord) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !core_is_ready(state, rec).await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await.is_ok()
 }
 
 async fn build_core_env(
@@ -390,20 +436,6 @@ async fn build_core_env(
     );
     env.insert("CLOUDROOM_TOKEN".to_owned(), core_token.to_owned());
     env.insert("CLOUDROOM_LOCAL_HISTORY".to_owned(), "1".to_owned());
-    env.entry("CLOUDROOM_CODEX_BINARY".to_owned())
-        .or_insert_with(|| "/usr/local/bin/codex".to_owned());
-    env.entry("CLOUDROOM_CODEX_HOME".to_owned())
-        .or_insert_with(|| "/home/cloudroom-agent/.codex".to_owned());
-    env.entry("CLOUDROOM_CODEX_MODEL".to_owned())
-        .or_insert_with(|| "gpt-5.4".to_owned());
-    env.entry("CLOUDROOM_PI_BINARY".to_owned())
-        .or_insert_with(|| "/usr/local/bin/pi".to_owned());
-    env.entry("CLOUDROOM_PI_HOME".to_owned())
-        .or_insert_with(|| "/home/cloudroom-agent/.pi/agent".to_owned());
-    env.entry("CLOUDROOM_PI_MODEL".to_owned())
-        .or_insert_with(|| "claude-sonnet-4-6".to_owned());
-    env.entry("CLOUDROOM_PI_PROVIDER".to_owned())
-        .or_insert_with(|| "anthropic".to_owned());
     Ok(env)
 }
 
@@ -572,14 +604,22 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             vec![
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "mkdir -p /home/cloudroom-agent/.config/gh /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini/antigravity-cli /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi/agent /var/lib/cloudroom/history".to_owned(),
+                "cd /home/cloudroom-agent && \
+                 install -d -m 0700 -o cloudroom-agent -g cloudroom-agent \
+                   .config .config/gh .config/cursor .codex .claude .gemini .gemini/antigravity-cli \
+                   .local .local/share .local/share/opencode .local/share/devin .pi .pi/agent \
+                   .hermes .kimi-code .kimi-code/credentials .agent-zero \
+                   .a0lite .a0lite/config .a0lite/config/.a0lite .omp .omp/agent && \
+                 install -d -m 0700 -o cloudroom -g cloudroom /var/lib/cloudroom/history".to_owned(),
             ],
             ExecOptions::default(),
         )
         .await;
     let mut pushed_any = false;
     for (name, val) in logins {
-        let mut extra_file: Option<(&str, String, &str)> = None;
+        let decoded: Option<Value> = val.as_str().and_then(|raw| serde_json::from_str(raw).ok());
+        let payload = decoded.as_ref().unwrap_or(&val);
+        let mut files: Vec<(String, String, &str)> = Vec::new();
         let (path, content): (&str, Option<String>) = match name.as_str() {
             "github" => {
                 if let Some(parsed) = parse_github_login(&val) {
@@ -588,8 +628,8 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                         .as_deref()
                         .or(parsed.name.as_deref())
                         .unwrap_or("github-user");
-                    extra_file = Some((
-                        "/home/cloudroom-agent/.gitconfig",
+                    files.push((
+                        "/home/cloudroom-agent/.gitconfig".to_owned(),
                         format_git_config(parsed.name.as_deref(), parsed.email.as_deref()),
                         "0644",
                     ));
@@ -606,7 +646,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
             "claude" => {
-                if let Some(obj) = val.as_object() {
+                if let Some(obj) = payload.as_object() {
                     if let Some(tok) = obj.get("token").and_then(Value::as_str) {
                         let plan = obj.get("plan").and_then(Value::as_str).unwrap_or("");
                         (
@@ -621,7 +661,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     } else {
                         (
                             "/home/cloudroom-agent/.claude/.credentials.json",
-                            serde_json::to_string(&val).ok(),
+                            serde_json::to_string(payload).ok(),
                         )
                     }
                 } else {
@@ -640,14 +680,14 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
             "antigravity" => {
-                if let Some(obj) = val.as_object() {
+                if let Some(obj) = payload.as_object() {
                     if let Some(cat) = obj
                         .get("catalog")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                     {
-                        extra_file = Some((
-                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models",
+                        files.push((
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models".to_owned(),
                             format!("{}\n", cat.trim_end()),
                             "0640",
                         ));
@@ -665,7 +705,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     } else {
                         (
                             "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
-                            serde_json::to_string(&val).ok(),
+                            serde_json::to_string(payload).ok(),
                         )
                     }
                 } else {
@@ -675,42 +715,27 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     )
                 }
             }
+            "cursor" => (
+                "/home/cloudroom-agent/.config/cursor/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "hermes" | "devin" | "kimi" | "agent-zero" | "omp" | "a0lite" => {
+                files.extend(portable_login_files(&name, payload));
+                ("", None)
+            }
             _ => continue,
         };
         if let Some(text) = content.filter(|s| !s.is_empty()) {
-            match state
-                .driver
-                .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
-                .await
-            {
+            files.push((path.to_owned(), text, "0600"));
+        }
+        for (path, text, mode) in files {
+            match state.driver.push_file(sandbox_name, &path, text.into_bytes(), Some(mode), None, None).await {
                 Ok(()) => pushed_any = true,
                 Err(err) => tracing::warn!(
                     sandbox = sandbox_name,
                     path,
                     error = %err,
                     "failed to inject saved login file"
-                ),
-            }
-        }
-        if let Some((extra_path, extra_text, extra_mode)) = extra_file {
-            match state
-                .driver
-                .push_file(
-                    sandbox_name,
-                    extra_path,
-                    extra_text.into_bytes(),
-                    Some(extra_mode),
-                    None,
-                    None,
-                )
-                .await
-            {
-                Ok(()) => pushed_any = true,
-                Err(err) => tracing::warn!(
-                    sandbox = sandbox_name,
-                    path = extra_path,
-                    error = %err,
-                    "failed to inject extra login file"
                 ),
             }
         }
@@ -723,12 +748,61 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes/auth.json /home/cloudroom-agent/.hermes/.env /home/cloudroom-agent/.hermes/config.yaml /home/cloudroom-agent/.kimi-code /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.a0lite/config /home/cloudroom-agent/.omp/agent 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
                 ],
                 ExecOptions::default(),
             )
             .await;
     }
+}
+
+// Match the portable file payloads in upstream gui's cloudroom/sandboxes.ts.
+fn portable_login_files(name: &str, payload: &Value) -> Vec<(String, String, &'static str)> {
+    let mut files = Vec::new();
+    let mut add = |path: &str, content: &str| {
+        if !content.trim().is_empty() {
+            files.push((format!("/home/cloudroom-agent/{path}"), content.to_owned(), "0600"));
+        }
+    };
+    let fields: &[(&str, &str)] = match name {
+        "hermes" => &[
+            ("auth", ".hermes/auth.json"),
+            ("env", ".hermes/.env"),
+            ("config", ".hermes/config.yaml"),
+        ],
+        "devin" => &[("credentials", ".local/share/devin/credentials.toml")],
+        "kimi" => &[("config", ".kimi-code/config.toml")],
+        "omp" => &[("config", ".omp/agent/config.yml"), ("models", ".omp/agent/models.yml")],
+        "a0lite" => &[
+            ("config", ".a0lite/config/.a0lite/config.json"),
+            ("env", ".a0lite/config/.a0lite/.env"),
+        ],
+        _ => &[],
+    };
+    for (field, path) in fields {
+        if let Some(content) = payload[field].as_str() {
+            add(path, content);
+        }
+    }
+    if name == "kimi" && let Some(tokens) = payload["credentials"].as_object() {
+        for (file, token) in tokens {
+            if file.starts_with("kimi-code") && file.ends_with(".json")
+                && crate::core_api::sanitize_segment(file).is_some()
+                && let Some(token) = token.as_str()
+            {
+                add(&format!(".kimi-code/credentials/{file}"), token);
+            }
+        }
+    }
+    if name == "agent-zero" && let Some(host) = payload["host"].as_str()
+        && !host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '#' | '\\' | '`' | '$'))
+    {
+        add(".agent-zero/.env", &format!("AGENT_ZERO_HOST={host}\n"));
+        if let Some(cookies) = payload["cookies"].as_array() {
+            add(".agent-zero/session_cookies.json", &json!({"hosts": {(host): cookies}}).to_string());
+        }
+    }
+    files
 }
 
 async fn wake_lock_for(state: &AppState, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -756,7 +830,13 @@ async fn ensure_sandbox_awake(
         .as_ref()
         .map(|r| r.sandbox_name.clone())
         .unwrap_or_else(|| sandbox_name_for_thread(thread));
-    let status = safe_status(state, &sandbox_name).await;
+    let status = state.driver.status(&sandbox_name).await.map_err(|_| LXD_UNREACHABLE.to_owned())?;
+    if existing.is_none() && status != SandboxState::Missing {
+        return Ok((StatusCode::OK, build_view(thread, SandboxViewState::Failed {
+            generation: 1,
+            issue: UNASSIGNED_SANDBOX,
+        })));
+    }
 
     let (mut record, source) = if let Some(mut rec) = existing.clone()
         && status == SandboxState::Running
@@ -799,11 +879,6 @@ async fn ensure_sandbox_awake(
             .into_iter()
             .map(|s| s.core_port.get())
             .collect();
-        let core_port = state
-            .driver
-            .allocate_port(&used_ports)
-            .await
-            .map_err(|e| e.to_string())?;
         let core_token = random_hex_32().map_err(|e| e.to_string())?;
         let store_id = existing
             .as_ref()
@@ -840,36 +915,50 @@ async fn ensure_sandbox_awake(
         labels.insert("thread".to_owned(), thread.to_owned());
         labels.insert("store".to_owned(), store_id.clone());
 
-        let (created_name, created_port) = state
-            .driver
-            .create(
-                &sandbox_name,
-                CreateSandboxOptions {
-                    template: state.config.sandbox_template.clone(),
-                    core_port,
-                    callback_port: Some(state.config.listen_port),
-                    core_env,
-                    profiles: state.config.sandbox_profiles.clone(),
-                    memory_limit: Some(state.config.sandbox_memory_limit.clone()),
-                    cpu_limit: Some(state.config.sandbox_cpu_limit.clone()),
-                    pids_limit: Some(state.config.sandbox_pids_limit.clone()),
-                    attach_gpu,
-                    storage_pool: state.config.storage_pool.clone(),
-                    labels,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
-
-        if safe_status(state, &created_name).await != SandboxState::Running {
-            state
-                .driver
-                .start(&created_name)
-                .await
-                .map_err(|e| e.to_string())?;
+        let template_path = state.config.template_state_path.clone();
+        let template_lock = tokio::task::spawn_blocking(move || {
+            crate::state_cli::lock_template_directory(&template_path, false)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let active_template = state.config.resolve_active_sandbox_template()?;
+        let mut claimed = None;
+        if !attach_gpu && let Some(spare) = crate::spare::take(state, &active_template) {
+            let activate = async {
+                let env = serialize_env_file(&core_env).map_err(|e| e.to_string())?;
+                state.driver.push_file(
+                    &spare.name, CORE_ENV_PATH, env.into_bytes(), Some("0640"), Some(0), Some(0),
+                ).await.map_err(|e| e.to_string())?;
+                inject_saved_logins(state, &spare.name).await;
+                let start = state.driver.exec(&spare.name, vec![
+                    "systemctl".into(), "start".into(), "cloudroom.service".into(),
+                ], ExecOptions { timeout_ms: Some(5_000), ..ExecOptions::default() })
+                    .await.map_err(|e| e.to_string())?;
+                if start.exit_code() != Some(0) {
+                    return Err("Core service could not start in the spare".to_owned());
+                }
+                Ok::<_, String>(())
+            }.await;
+            match activate {
+                Ok(()) => claimed = Some(spare),
+                Err(error) => {
+                    tracing::warn!(%error, sandbox = %spare.name, "could not claim the sandbox spare");
+                    state.driver.delete(&spare.name).await.map_err(|e| e.to_string())?;
+                }
+            }
         }
-        inject_saved_logins(state, &created_name).await;
+        let (created_name, created_port, source) = if let Some(spare) = claimed {
+            (spare.name, spare.port, WakeSource::Spare)
+        } else {
+            let core_port = state.driver.allocate_port(&used_ports).await.map_err(|e| e.to_string())?;
+            let (name, port) = state.driver.create(&sandbox_name, crate::spare::clone_options(
+                state, active_template, core_port, SandboxBootstrap::Thread(core_env), attach_gpu, labels,
+            )).await.map_err(|e| e.to_string())?;
+            inject_saved_logins(state, &name).await;
+            (name, port, WakeSource::Template)
+        };
+        drop(template_lock);
+        let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
 
         let now = now_ms();
         let initial_session = non_empty_str(body.get("session"))
@@ -893,7 +982,7 @@ async fn ensure_sandbox_awake(
             created_at_ms: existing.as_ref().map(|r| r.created_at_ms).unwrap_or(now),
             updated_at_ms: now,
         };
-        (rec, WakeSource::Template)
+        (rec, source)
     };
 
     record = state
@@ -901,6 +990,12 @@ async fn ensure_sandbox_awake(
         .upsert_sandbox(record)
         .await
         .map_err(|e| e.to_string())?;
+    if !wait_for_core(state, &record).await {
+        return Ok((StatusCode::OK, build_view(thread, SandboxViewState::Failed {
+            generation: record.generation,
+            issue: CORE_UNREACHABLE,
+        })));
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok((
         StatusCode::OK,
@@ -924,7 +1019,10 @@ async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
-            ensure_sandbox_awake(state, &thread, body).await
+            let state = state.clone();
+            let body = body.clone();
+            tokio::spawn(async move { ensure_sandbox_awake(&state, &thread, &body).await })
+                .await.map_err(|e| e.to_string())?
         }
         "awake" => {
             let records = state.store.list_sandboxes().await.map_err(|e| e.to_string())?;
@@ -951,17 +1049,10 @@ async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
-            let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
-                return Ok((StatusCode::OK, build_view(&thread, SandboxViewState::New)));
-            };
-            let view = match safe_status(state, &rec.sandbox_name).await {
-                SandboxState::Running => SandboxViewState::Awake {
-                    record: &rec,
-                    startup: None,
-                },
-                SandboxState::Stopped => SandboxViewState::Asleep(Some(&rec)),
-                SandboxState::Missing => SandboxViewState::New,
-            };
+            let lock = wake_lock_for(state, &thread).await;
+            let _guard = lock.lock().await;
+            let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
+            let view = observe_sandbox(state, &thread, rec.as_ref()).await;
             Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "mode" => Ok((
@@ -1001,7 +1092,10 @@ async fn handle_sandboxes(
             }),
         )),
         "capabilities" => Ok((StatusCode::OK, json!({ "capabilities": null }))),
-        "warm" => Ok((StatusCode::OK, json!({ "ok": true, "recheck_ms": 300_000 }))),
+        "warm" => {
+            state.refill_spare.notify_one();
+            Ok((StatusCode::OK, json!({ "ok": true, "recheck_ms": 300_000 })))
+        }
         "secrets" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
@@ -1135,25 +1229,11 @@ async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
+            let lock = wake_lock_for(state, &thread).await;
+            let _guard = lock.lock().await;
             let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
-            if let Some(ref r) = rec
-                && safe_status(state, &r.sandbox_name).await == SandboxState::Running
-            {
-                return Ok((
-                    StatusCode::OK,
-                    build_view(
-                        &thread,
-                        SandboxViewState::Awake {
-                            record: r,
-                            startup: None,
-                        },
-                    ),
-                ));
-            }
-            Ok((
-                StatusCode::OK,
-                build_view(&thread, SandboxViewState::Asleep(rec.as_ref())),
-            ))
+            let view = observe_sandbox(state, &thread, rec.as_ref()).await;
+            Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "delete" | "remove" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
@@ -1249,18 +1329,10 @@ async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
+            let lock = wake_lock_for(state, &thread).await;
+            let _guard = lock.lock().await;
             let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
-            let view = match rec.as_ref() {
-                None => SandboxViewState::New,
-                Some(r) => match safe_status(state, &r.sandbox_name).await {
-                    SandboxState::Running => SandboxViewState::Awake {
-                        record: r,
-                        startup: None,
-                    },
-                    SandboxState::Stopped => SandboxViewState::Asleep(Some(r)),
-                    SandboxState::Missing => SandboxViewState::New,
-                },
-            };
+            let view = observe_sandbox(state, &thread, rec.as_ref()).await;
             Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "from_copy" | "codex" => Ok((StatusCode::OK, json!({ "ok": true }))),

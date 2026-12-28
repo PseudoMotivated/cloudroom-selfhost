@@ -6,6 +6,7 @@ Wants=tailscaled.service cloudroom-tailnet-proxy.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=30
 ExecStart=/usr/local/lib/cloudroom-selfhost/tailscale-auto-serve.sh
 
 [Install]

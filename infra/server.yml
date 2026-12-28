@@ -1,0 +1,255 @@
+---
+- name: Converge the Cloudroom server
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    PATH: "/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  vars_files:
+    - release-manifest.yml
+  vars:
+    cloudroom_repo_root: "{{ playbook_dir | dirname }}"
+    cloudroom_artifacts: ""
+    cloudroom_builder_sha: ""
+    cloudroom_require_data_mount: false
+    cloudroom_install_gui: true
+    cloudroom_install_tailscale: "{{ cloudroom_install_gui }}"
+    env_dir: /etc/cloudroom-selfhost
+    data_dir: /var/lib/cloudroom-selfhost
+    stdb_data_dir: /var/lib/cloudroom-stdb
+    gui_data_dir: /var/lib/cloudroom-gui
+    opt_dir: /opt/cloudroom
+    lib_dir: /usr/local/lib/cloudroom-selfhost
+    selfupdate_req_dir: /var/lib/cloudroom-selfupdate
+    template_state_file: "{{ selfupdate_req_dir }}/template-state.json"
+    durable_paths:
+      - { path: "{{ env_dir }}", name: config, owner: root, group: "{{ service_user }}", mode: "0750" }
+      - { path: "{{ data_dir }}", name: selfhost, owner: "{{ service_user }}", group: "{{ service_user }}", mode: "0700" }
+      - { path: "{{ stdb_data_dir }}", name: stdb, owner: "{{ service_user }}", group: "{{ service_user }}", mode: "0700" }
+      - { path: "{{ gui_data_dir }}", name: gui, owner: "{{ service_user }}", group: "{{ service_user }}", mode: "0700" }
+      - { path: /var/lib/tailscale, name: tailscale, owner: root, group: root, mode: "0700" }
+      - { path: /var/lib/cloudroom-release-owner, name: release-owner, owner: root, group: root, mode: "0700" }
+  handlers:
+    - name: Reload Cloudroom units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+    - name: Restart the updater watcher
+      ansible.builtin.systemd_service:
+        name: cloudroom-selfupdate.path
+        state: restarted
+  tasks:
+    - name: Check for the appliance data mount
+      ansible.builtin.command: "mountpoint -q {{ data_mount_path }}"
+      register: data_mount
+      check_mode: false
+      failed_when: data_mount.rc not in [0, 1, 32]
+      changed_when: false
+
+    - name: Require the persistent appliance data volume
+      ansible.builtin.assert:
+        that: data_mount.rc == 0
+        fail_msg: "Attach the persistent data volume at {{ data_mount_path }} before provisioning the appliance."
+      when: cloudroom_require_data_mount | bool
+
+    - name: Read administrator overrides
+      ansible.builtin.stat:
+        path: "{{ (data_mount_path ~ '/config') if data_mount.rc == 0 else env_dir }}/local.yml"
+      register: local_override
+
+    - name: Load administrator overrides
+      ansible.builtin.include_vars:
+        file: "{{ local_override.stat.path }}"
+      when: local_override.stat.exists
+
+    - name: Install server prerequisites
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, git, gh, openssl, snapd]
+        update_cache: true
+        cache_valid_time: 3600
+      when: cloudroom_artifacts | length > 0
+
+    - name: Check for nested LXD
+      ansible.builtin.command: lxc query /1.0
+      register: lxd_probe
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Preview nested LXD installation
+      ansible.builtin.debug:
+        msg: Install the pinned LXD 5.21 snap channel
+      when: ansible_check_mode and lxd_probe.rc != 0 and cloudroom_artifacts | length > 0
+      changed_when: true
+
+    - name: Install nested LXD
+      ansible.builtin.command: snap install lxd --channel=5.21/stable
+      when: lxd_probe.rc != 0 and cloudroom_artifacts | length > 0
+      register: lxd_install
+      changed_when: true
+
+    - name: Wait for the nested LXD daemon
+      ansible.builtin.command: lxd waitready --timeout=90
+      when: lxd_install is changed
+      changed_when: false
+
+    - name: Read nested LXD settings
+      ansible.builtin.command: lxc query /1.0
+      register: nested_lxd_raw
+      check_mode: false
+      changed_when: false
+      when: lxd_probe.rc == 0 or not ansible_check_mode
+
+    - name: Validate nested LXD
+      ansible.builtin.assert:
+        that:
+          - lxd_config.environment.server_version is version(min_lxd_version, '>=')
+          - not lxd_config.config.get('core.https_address')
+      vars:
+        lxd_config: "{{ nested_lxd_raw.stdout | from_json }}"
+      when: nested_lxd_raw is not skipped
+
+    - name: Converge nested LXD
+      ansible.builtin.import_tasks: nested-lxd.yml
+      when: nested_lxd_raw is not skipped
+
+    - name: Create the service group
+      ansible.builtin.group:
+        name: "{{ service_user }}"
+        gid: "{{ service_gid if data_mount.rc == 0 else omit }}"
+        system: true
+
+    - name: Create the service user
+      ansible.builtin.user:
+        name: "{{ service_user }}"
+        group: "{{ service_user }}"
+        uid: "{{ service_uid if data_mount.rc == 0 else omit }}"
+        system: true
+        home: "{{ data_dir }}"
+        shell: /usr/sbin/nologin
+        create_home: false
+      when: lxd_probe.rc == 0 or not ansible_check_mode
+
+    - name: Inspect local paths before wiring the data volume
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop: "{{ durable_paths }}"
+      register: local_paths
+      when: data_mount.rc == 0
+
+    - name: Require migration before mounting over any existing directories
+      ansible.builtin.assert:
+        that: not item.stat.exists or (item.stat.islnk and item.stat.lnk_target == data_mount_path ~ '/' ~ item.item.name)
+        fail_msg: "Move {{ item.item.path }} into {{ data_mount_path }}/{{ item.item.name }} before provisioning an existing server."
+      loop: "{{ local_paths.results }}"
+      when: data_mount.rc == 0
+
+    - name: Create durable backing directories
+      ansible.builtin.file:
+        path: "{{ (data_mount_path ~ '/' ~ item.name) if data_mount.rc == 0 else item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ durable_paths }}"
+
+    - name: Bind service paths to the durable volume
+      ansible.builtin.file:
+        src: "{{ data_mount_path }}/{{ item.name }}"
+        path: "{{ item.path }}"
+        state: link
+        owner: root
+        group: root
+        follow: false
+        force: "{{ ansible_check_mode }}"
+      loop: "{{ durable_paths }}"
+      when: data_mount.rc == 0
+
+    - name: Create application directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default('root') }}"
+        group: "{{ item.group | default('root') }}"
+        mode: "{{ item.mode | default('0755') }}"
+      loop:
+        - { path: "{{ opt_dir }}" }
+        - { path: "{{ lib_dir }}" }
+        - { path: "{{ selfupdate_req_dir }}" }
+        - { path: "{{ selfupdate_req_dir }}/inbox", group: "{{ service_user }}", mode: "1770" }
+        - { path: "{{ stdb_data_dir }}/data", owner: "{{ service_user }}", group: "{{ service_user }}", mode: "0700" }
+        - { path: "{{ gui_data_dir }}/caller-proofs", owner: "{{ service_user }}", group: "{{ service_user }}", mode: "0700" }
+
+    - name: Install the updater submission lock
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ selfupdate_req_dir }}/inbox/submit.lock"
+        owner: root
+        group: "{{ service_user }}"
+        mode: "0660"
+        force: false
+
+    - name: Seed administrator updater configuration
+      ansible.builtin.copy:
+        dest: "{{ env_dir }}/self-update.conf"
+        owner: root
+        group: root
+        mode: "0600"
+        force: false
+        content: |
+          ALLOWED_REPOS="{{ allowed_selfupdate_repos }}"
+          SANDBOX_PROFILE="{{ lxd_profile }}"
+          LEGACY_TEMPLATE_NAME="{{ legacy_sandbox_template }}"
+          STDB_DB="{{ stdb_db }}"
+          CORE_VERSION_DEFAULT="{{ sandbox_template_core_version }}"
+          TEMPLATE_BASE_IMAGE="{{ server_base_image }}"
+
+    - name: Install Cloudroom operational scripts
+      ansible.builtin.copy:
+        src: "{{ cloudroom_repo_root }}/ops/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - { src: cloudroom-self-update.sh, dest: /usr/local/bin/cloudroom-self-update }
+        - { src: self-update-apply.sh, dest: "{{ lib_dir }}/apply-update.sh" }
+        - { src: stage-release.sh, dest: "{{ lib_dir }}/stage-release.sh" }
+        - { src: action-graph.sh, dest: /usr/local/bin/cloudroom-action-graph }
+        - { src: consolidate-to-stdb.sh, dest: /usr/local/bin/cloudroom-consolidate }
+        - { src: tailnet-gui-proxy.mjs, dest: "{{ lib_dir }}/tailnet-gui-proxy.mjs" }
+        - { src: tailscale-auto-serve.sh, dest: "{{ lib_dir }}/tailscale-auto-serve.sh" }
+      diff: false
+
+    - name: Install the updater watcher units
+      ansible.builtin.copy:
+        src: "{{ cloudroom_repo_root }}/ops/systemd/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [cloudroom-selfupdate.service, cloudroom-selfupdate.path]
+      notify: [Reload Cloudroom units, Restart the updater watcher]
+
+    - name: Converge authenticated Tailnet access
+      ansible.builtin.import_tasks: tailscale.yml
+      when: cloudroom_artifacts | length > 0 and cloudroom_install_tailscale | bool
+
+    - name: Install and converge release artifacts
+      ansible.builtin.import_tasks: release.yml
+      when: cloudroom_artifacts | length > 0
+
+    - name: Reload changed service definitions
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable recovery of pending update requests at boot
+      ansible.builtin.systemd_service:
+        name: cloudroom-selfupdate.service
+        enabled: true
+      when: not ansible_check_mode
+
+    - name: Enable the updater watcher
+      ansible.builtin.systemd_service:
+        name: cloudroom-selfupdate.path
+        enabled: true
+        state: started
+      when: not ansible_check_mode

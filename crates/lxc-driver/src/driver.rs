@@ -10,7 +10,7 @@ use crate::client::{LxcClient, LxcRequestOptions, RequestBody, encode_uri_compon
 use crate::error::LxcError;
 use crate::types::{
     BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, HostHealth, LxcBackendKind,
-    SandboxDriver, SandboxState, SandboxSummary,
+    SandboxBootstrap, SandboxDriver, SandboxState, SandboxSummary,
 };
 
 pub const PORT_MIN: u16 = 20_000;
@@ -591,7 +591,10 @@ impl SandboxDriver for LxcSandboxDriver {
             }
 
             // Pre-validate and serialize core.env before cloning so failures leave no orphan.
-            let serialized_env = serialize_env_file(&options.core_env)?;
+            let serialized_env = match options.bootstrap {
+                SandboxBootstrap::Thread(env) => Some(serialize_env_file(&env)?),
+                SandboxBootstrap::Spare => None,
+            };
 
             let mut config = Map::new();
             for (raw_key, value) in options.labels {
@@ -697,15 +700,25 @@ impl SandboxDriver for LxcSandboxDriver {
                 .await?;
 
             let init_result = async {
-                self.push_file(
-                    &name,
-                    CORE_ENV_PATH,
-                    serialized_env.into_bytes(),
-                    Some(CORE_ENV_MODE),
-                    Some(0),
-                    Some(0),
-                )
-                .await?;
+                if let Some(env) = serialized_env {
+                    self.push_file(
+                        &name,
+                        CORE_ENV_PATH,
+                        env.into_bytes(),
+                        Some(CORE_ENV_MODE),
+                        Some(0),
+                        Some(0),
+                    )
+                    .await?;
+                } else {
+                    match self.pull_file(&name, CORE_ENV_PATH).await {
+                        Err(err) if err.is_not_found() => {}
+                        Err(err) => return Err(err),
+                        Ok(_) => return Err(LxcError::InvalidInput(
+                            "Spare template already contains per-thread Core settings".to_owned(),
+                        )),
+                    }
+                }
                 self.start(&name).await
             }
             .await;

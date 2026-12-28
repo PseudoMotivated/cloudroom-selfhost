@@ -1,0 +1,36 @@
+[Unit]
+Description=Cloudroom Self-Hosted Control Plane (Rust SpacetimeDB + LXD Bridge)
+After=network-online.target spacetimedb.service
+Wants=network-online.target spacetimedb.service
+
+[Service]
+Type=simple
+User={{ service_user }}
+Group={{ service_user }}
+SupplementaryGroups={{ socket_group }}
+WorkingDirectory=/var/lib/cloudroom-selfhost
+EnvironmentFile=/etc/cloudroom-selfhost/control-plane.env
+ExecStart=/opt/cloudroom/cloudroom-stdb-bridge
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/cloudroom-selfhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+LimitNOFILE=65536
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
