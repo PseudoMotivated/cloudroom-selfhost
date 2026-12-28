@@ -10,6 +10,8 @@ ACL="cloudroom-sandbox-acl"
 PROFILE="cloudroom-sandbox"
 CALLBACK_PORT="9860"
 POOL=""
+COW_POOL=""
+ROOT_SIZE="20GiB"
 MEMORY_LIMIT="8GiB"
 CPU_LIMIT="4"
 PIDS_LIMIT="8192"
@@ -27,7 +29,9 @@ Options:
   --acl NAME                 Network ACL name (default: cloudroom-sandbox-acl)
   --profile NAME             Sandbox profile name (default: cloudroom-sandbox)
   --callback-port PORT       Host control-plane port allowed on gateway (default: 9860)
-  --pool NAME                Storage pool for profile root disk (default: auto-detect)
+  --pool NAME                Storage pool for profile root disk (default: prefer btrfs/zfs, else first pool)
+  --cow-pool NAME            Create/use a btrfs CoW storage pool (default source: /var/lib/cloudroom-lxd-btrfs)
+  --root-size SIZE           Per-sandbox rootfs quota on CoW pools (default: 20GiB; empty to disable)
   --memory LIMIT             Profile memory limit (default: 8GiB)
   --cpu LIMIT                Profile CPU limit (default: 4)
   --pids LIMIT               Profile process limit (default: 8192)
@@ -47,6 +51,8 @@ while [ $# -gt 0 ]; do
     --profile) PROFILE=${2:-}; shift 2 ;;
     --callback-port) CALLBACK_PORT=${2:-}; shift 2 ;;
     --pool) POOL=${2:-}; shift 2 ;;
+    --cow-pool) COW_POOL=${2:-}; shift 2 ;;
+    --root-size) ROOT_SIZE=${2:-}; shift 2 ;;
     --memory) MEMORY_LIMIT=${2:-}; shift 2 ;;
     --cpu) CPU_LIMIT=${2:-}; shift 2 ;;
     --pids) PIDS_LIMIT=${2:-}; shift 2 ;;
@@ -146,16 +152,42 @@ print(f"{gw}|{net}|{','.join(str(c) for c in blocked)}|{tcp_block}|{udp_block}")
 PY
 )
 
+if [ -n "$COW_POOL" ]; then
+  POOL="$COW_POOL"
+  if [ "$DRY_RUN" = 0 ] && ! $CLI storage show "$POOL" >/dev/null 2>&1; then
+    BTRFS_SRC="/var/lib/cloudroom-lxd-btrfs"
+    FS_TYPE=$(df -T /var/lib 2>/dev/null | awk 'NR==2 {print $2}')
+    if [ "$FS_TYPE" = "btrfs" ]; then
+      run mkdir -p "$BTRFS_SRC"
+      run "$CLI" storage create "$POOL" btrfs source="$BTRFS_SRC"
+    else
+      run "$CLI" storage create "$POOL" btrfs
+    fi
+  elif [ "$DRY_RUN" = 1 ]; then
+    run "$CLI" storage create "$POOL" btrfs source=/var/lib/cloudroom-lxd-btrfs
+  fi
+fi
+
 if [ -z "$POOL" ]; then
   if [ "$DRY_RUN" = 1 ]; then
     POOL="default"
   else
-    POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
+    # Prefer CoW storage drivers (btrfs/zfs) over dir so sandbox clones store only deltas.
+    POOL=$($CLI storage list --format=csv | awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' || true)
+    [ -n "$POOL" ] || POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
     [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
   fi
 fi
 
-echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL"
+POOL_DRIVER=""
+if [ "$DRY_RUN" = 0 ]; then
+  POOL_DRIVER=$($CLI storage list --format=csv | awk -F, -v p="$POOL" '$1==p {print $2; exit}' || true)
+  if [ "$POOL_DRIVER" = "dir" ]; then
+    echo "WARN: storage pool '$POOL' uses 'dir' (full copies, no CoW deltas). Re-run with --cow-pool cloudroom-btrfs on btrfs." >&2
+  fi
+fi
+
+echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=${POOL_DRIVER:-unknown})"
 
 # 1. Isolated IPv4 NAT bridge (IPv6 disabled so no IPv6 lateral bypass occurs).
 if [ "$DRY_RUN" = 0 ] && $CLI network show "$BRIDGE" >/dev/null 2>&1; then
@@ -280,6 +312,9 @@ if [ "$DRY_RUN" = 0 ] && $CLI profile device show "$PROFILE" | grep -q '^root:';
   run "$CLI" profile device set "$PROFILE" root path=/ pool="$POOL"
 else
   run "$CLI" profile device add "$PROFILE" root disk path=/ pool="$POOL"
+fi
+if [ -n "$ROOT_SIZE" ] && [[ "$POOL_DRIVER" == "btrfs" || "$POOL_DRIVER" == "zfs" || "$DRY_RUN" = 1 ]]; then
+  run "$CLI" profile device set "$PROFILE" root size="$ROOT_SIZE"
 fi
 
 if [ "$DRY_RUN" = 0 ] && $CLI profile device show "$PROFILE" | grep -q '^eth0:'; then

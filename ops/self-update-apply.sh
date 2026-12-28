@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Root-side atomic updater invoked by cloudroom-selfupdate.service when
-# /var/lib/cloudroom-selfhost/update-request/spec.json changes.
-# Downloads verified CI or Release artifacts from an allowlisted GitHub repo,
-# swaps cloudroom-stdb-bridge + SpacetimeDB WASM, verifies /health, and rolls back on failure.
+# /var/lib/cloudroom-selfupdate/spec.json changes.
+# Supports:
+#   - ci / release: swaps cloudroom-stdb-bridge + SpacetimeDB WASM, verifies /health, rolls back on failure.
+#   - gui: builds headless room-runtime on-server from upstream + repo patches (bootstrap + patches/ui/*.patch),
+#          atomically swaps /opt/cloudroom-gui, restarts cloudroom-gui.service, verifies HTTP, rolls back on failure.
 set -euo pipefail
 
 export HOME="${HOME:-/root}"
@@ -14,6 +16,10 @@ RESULT_FILE="${REQ_DIR}/result.json"
 LOG_FILE="${REQ_DIR}/status.log"
 CONF_FILE="/etc/cloudroom-selfhost/self-update.conf"
 OPT_DIR="/opt/cloudroom"
+GUI_DIR="${CLOUDROOM_GUI_DIR:-/opt/cloudroom-gui}"
+GUI_CACHE_DIR="${CLOUDROOM_GUI_CACHE_DIR:-/var/cache/cloudroom-gui-build}"
+UPSTREAM_GUI_REPO="${CLOUDROOM_UPSTREAM_REPO:-https://github.com/davidondrej/cloudroom.git}"
+GUI_PORT="${CLOUDROOM_GUI_PORT:-39886}"
 STDB_DB="${SPACETIMEDB_DB:-cloudroom}"
 ALLOWED_REPOS="PseudoMotivated/cloudroom-selfhost"
 
@@ -78,8 +84,8 @@ ref = str(d.get("ref") or "").strip()
 repo = str(d.get("repo") or "").strip()
 if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", rid):
     print("PARSE_ERR='invalid request id'")
-elif src not in ("ci", "release"):
-    print("PARSE_ERR='source must be ci or release'")
+elif src not in ("ci", "release", "gui"):
+    print("PARSE_ERR='source must be ci, release, or gui'")
 elif not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", ref) or ".." in ref:
     print("PARSE_ERR='invalid ref'")
 elif not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -128,6 +134,131 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+
+if [ "$SOURCE" = "gui" ]; then
+  GIT_BIN=$(command -v git || echo /usr/bin/git)
+  NODE_BIN=$(command -v node || echo /usr/local/bin/node)
+  [ -x "$GIT_BIN" ] || fail_update "git not found"
+  [ -x "$NODE_BIN" ] || fail_update "node not found"
+  export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+  if command -v pnpm >/dev/null 2>&1; then
+    PNPM_CMD=(pnpm)
+  elif command -v corepack >/dev/null 2>&1; then
+    PNPM_CMD=(corepack pnpm)
+  else
+    PNPM_CMD=(npx --yes pnpm@10)
+  fi
+
+  mkdir -p "$GUI_CACHE_DIR"
+  SELFHOST_CLONE="$STAGE/selfhost"
+  UPSTREAM_CLONE="$GUI_CACHE_DIR/upstream"
+
+  echo "Fetching ${REPO}@${REF}..."
+  "$GH_BIN" repo clone "$REPO" "$SELFHOST_CLONE" -- --depth=1 --branch "$REF"
+  RESOLVED_SHA=$("$GIT_BIN" -C "$SELFHOST_CLONE" rev-parse HEAD)
+
+  if [ -d "$UPSTREAM_CLONE/.git" ]; then
+    echo "Updating cached upstream checkout in $UPSTREAM_CLONE..."
+    "$GIT_BIN" -C "$UPSTREAM_CLONE" fetch --depth=1 origin main
+    "$GIT_BIN" -C "$UPSTREAM_CLONE" reset --hard FETCH_HEAD
+    "$GIT_BIN" -C "$UPSTREAM_CLONE" clean -fdx -e gui/node_modules -e gui/.turbo
+  else
+    echo "Cloning upstream Cloudroom into $UPSTREAM_CLONE..."
+    "$GIT_BIN" clone --depth=1 --branch main "$UPSTREAM_GUI_REPO" "$UPSTREAM_CLONE"
+  fi
+
+  if [ -x "$SELFHOST_CLONE/ops/ui-patches.sh" ]; then
+    echo "Applying bootstrap + UI patches via ops/ui-patches.sh..."
+    bash "$SELFHOST_CLONE/ops/ui-patches.sh" apply "$UPSTREAM_CLONE"
+  else
+    echo "Applying patches/gui-selfhost-bootstrap.patch..."
+    "$GIT_BIN" -C "$UPSTREAM_CLONE" apply --3way "$SELFHOST_CLONE/patches/gui-selfhost-bootstrap.patch"
+    shopt -s nullglob
+    ui_patches=("$SELFHOST_CLONE"/patches/ui/*.patch)
+    shopt -u nullglob
+    for p in "${ui_patches[@]}"; do
+      echo "Applying UI patch $(basename "$p")..."
+      "$GIT_BIN" -C "$UPSTREAM_CLONE" apply --3way "$p"
+    done
+  fi
+
+  echo "Building headless GUI + room-runtime..."
+  (
+    cd "$UPSTREAM_CLONE/gui"
+    "${PNPM_CMD[@]}" install --frozen-lockfile
+    "${PNPM_CMD[@]}" exec turbo run build \
+      --filter=@cloudroom/bundled-plugins \
+      --filter=@cloudroom/plugin-sdk \
+      --filter=@cloudroom/app \
+      --filter=@cloudroom/server \
+      --filter=@cloudroom/host-daemon \
+      --concurrency=2
+    "${PNPM_CMD[@]}" --filter room-runtime run build
+  )
+
+  RT_SRC="$UPSTREAM_CLONE/gui/packages/room-runtime"
+  [ -f "$RT_SRC/dist/room-runtime.js" ] || fail_update "room-runtime build output missing"
+
+  GUI_NEW="${GUI_DIR}.new"
+  GUI_PREV="${GUI_DIR}.prev"
+  rm -rf "$GUI_NEW"
+  mkdir -p "$GUI_NEW"
+  cp -a "$RT_SRC/package.json" "$RT_SRC/dist" "$RT_SRC/app" "$RT_SRC/server" "$RT_SRC/host-daemon" "$GUI_NEW/"
+  [ -f "$RT_SRC/README.md" ] && cp -a "$RT_SRC/README.md" "$GUI_NEW/"
+
+  if [ -d "$SELFHOST_CLONE/stdb-plugin" ]; then
+    cp -a "$SELFHOST_CLONE/stdb-plugin" "$GUI_NEW/stdb-plugin"
+  elif [ -d "$GUI_DIR/stdb-plugin" ]; then
+    cp -a "$GUI_DIR/stdb-plugin" "$GUI_NEW/stdb-plugin"
+  fi
+
+  # Reuse existing node_modules if runtime dependencies are unchanged; otherwise install prod deps.
+  OLD_DEPS=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("dependencies",{}), sort_keys=True))' "$GUI_DIR/package.json" 2>/dev/null || true)
+  NEW_DEPS=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("dependencies",{}), sort_keys=True))' "$GUI_NEW/package.json")
+  if [ -d "$GUI_DIR/node_modules" ] && [ "$OLD_DEPS" = "$NEW_DEPS" ]; then
+    echo "Runtime dependencies unchanged; reusing node_modules..."
+    cp -a "$GUI_DIR/node_modules" "$GUI_NEW/node_modules"
+  else
+    echo "Installing room-runtime production dependencies..."
+    (cd "$GUI_NEW" && npm install --omit=dev --no-audit --no-fund)
+  fi
+
+  chmod -R a+rX "$GUI_NEW"
+
+  rollback_gui() {
+    echo "Rolling back /opt/cloudroom-gui..."
+    rm -rf "$GUI_DIR"
+    [ -d "$GUI_PREV" ] && mv -f "$GUI_PREV" "$GUI_DIR"
+    systemctl restart cloudroom-gui.service || true
+  }
+
+  rm -rf "$GUI_PREV"
+  [ -d "$GUI_DIR" ] && mv -f "$GUI_DIR" "$GUI_PREV"
+  mv -f "$GUI_NEW" "$GUI_DIR"
+
+  echo "Restarting cloudroom-gui.service..."
+  systemctl restart cloudroom-gui.service
+
+  GUI_HEALTHY=0
+  for _ in $(seq 1 20); do
+    if curl -fsS "http://127.0.0.1:${GUI_PORT}/" >/dev/null 2>&1; then
+      GUI_HEALTHY=1
+      break
+    fi
+    sleep 1
+  done
+
+  if [ "$GUI_HEALTHY" != 1 ]; then
+    rollback_gui
+    fail_update "cloudroom-gui health check failed after update; rolled back"
+  fi
+
+  rm -rf "$GUI_PREV"
+  echo "GUI update complete (gui:${REF} @ ${RESOLVED_SHA})"
+  write_result "ok" "Updated /opt/cloudroom-gui (gui:${REF} @ ${RESOLVED_SHA})"
+  exit 0
+fi
 
 if [ "$SOURCE" = "ci" ]; then
   RUN_JSON=$("$GH_BIN" run list --repo "$REPO" --workflow ci.yml --branch "$REF" --status success --limit 1 --json databaseId,headSha)

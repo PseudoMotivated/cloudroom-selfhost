@@ -827,6 +827,42 @@ impl AutoDeletePolicy {
     }
 }
 
+/// Pure reaper decision for a tracked sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaperAction {
+    Keep,
+    Sleep,
+    Delete,
+}
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Pure lifecycle policy: evaluates retention TTL (`AutoDeletePolicy`) before idle sleep.
+/// Callers must still drain a running sandbox via Core `/v1/drain` before executing `Sleep` or `Delete`.
+#[must_use]
+pub fn decide_reaper_action(
+    desired: DesiredSandboxState,
+    is_running: bool,
+    idle_ms: i64,
+    idle_sleep_ms: Option<i64>,
+    auto_delete: AutoDeletePolicy,
+) -> ReaperAction {
+    if let Some(days) = auto_delete.days()
+        && idle_ms >= days.saturating_mul(MS_PER_DAY)
+    {
+        return ReaperAction::Delete;
+    }
+    if is_running
+        && (matches!(
+            desired,
+            DesiredSandboxState::Stopped | DesiredSandboxState::Archived
+        ) || idle_sleep_ms.is_some_and(|limit| limit > 0 && idle_ms >= limit))
+    {
+        return ReaperAction::Sleep;
+    }
+    ReaperAction::Keep
+}
+
 // ---------------------------------------------------------------------------
 // 7. Phase-2A Consolidation State Machines (SQLite -> SpacetimeDB)
 // ---------------------------------------------------------------------------

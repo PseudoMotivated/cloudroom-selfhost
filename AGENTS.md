@@ -1,20 +1,14 @@
-# Agent & Contributor Guidelines
+# cloudroom-selfhost Engineering Specification
 
-Internal engineering rules for working on `cloudroom-selfhost`. Keep these constraints here and in code structure — do not bleed them into user-facing copy, READMEs, or UI strings.
+Audience: omnimaths. State invariants, contracts, and failure modes directly; omit tutorials and filler.
 
-## Testing
+## Architecture & Invariants
 
-- **Blackbox E2E only.** Verify changes with `bash e2e/run-lxd-blackbox-e2e.sh` across LXD containers (`cr-e2e-server` and `cr-e2e-client`).
-- Do not add mock-based unit tests or smoke tests.
-
-## Runtime & Security Boundaries
-
-- **Public FOSS hygiene.** Never commit personal IPs, tailnet hostnames, emails, tokens, thread/account IDs, or host-specific environment notes to tracked files or commit messages.
-- **LXD only.** Use LXD (`lxc` CLI and the local LXD Unix socket). Do not add Docker or Incus dependencies or docs.
-- Keep SpacetimeDB bound to loopback (`127.0.0.1:3000`).
-- Keep LXD on its local Unix socket (`core.https_address` unset).
-- Expose the web UI privately over Tailscale via `tailnet-gui-proxy` (`127.0.0.1:39887` -> `127.0.0.1:39886`) and `tailscale serve --bg`, never `tailscale funnel`.
-- Run sandboxes unprivileged (`security.privileged=false`, `cloudroom-agent` without `sudo`) behind `cloudroom-sandbox-acl` (`cloudroom-br0`, `10.244.0.1/24`), with `security.acls` attached on the managed bridge.
+- **Stateless bridge (`crates/stdb-bridge`)**: zero durable local state beyond identity bootstrap. All durable control-plane state lives in SpacetimeDB (`crates/stdb-module`, bound `127.0.0.1:3000`).
+- **Explicit state machines (`crates/protocol`)**: lifecycles (`SandboxLifecycle`, `DesiredSandboxState`), policies (`AutoDeletePolicy`, `ThreadAccessLevel`), and reaper decisions (`ReaperAction`, `decide_reaper_action`) are closed Rust sum types with pure transitions.
+- **LXD only (`crates/lxc-driver`)**: local Unix socket (`core.https_address` unset). No Docker/Incus dependencies.
+- **Network boundary (`ops/setup-lxc-network.sh`)**: isolated bridge `cloudroom-br0` (`10.244.0.1/24`, IPv6 disabled) with `security.acls=cloudroom-sandbox-acl` attached on the bridge (LXD 5.21+). Blocks RFC1918, CGNAT, link-local, and lateral container traffic; permits only gateway DNS (53), DHCP (67), control-plane callback (`9860`), and public egress.
+- **Web exposure**: `tailnet-gui-proxy` (`127.0.0.1:39887 -> 127.0.0.1:39886`) via `tailscale serve --bg`. Never `tailscale funnel`.
 
 ## Identity & Metadata Anti-Leak
 
@@ -24,8 +18,6 @@ Invariant: every reachable commit object (author + committer) carries exactly:
 - `user.email`: `122965701+PseudoMotivated@users.noreply.github.com`
 
 No personal email, legal name, host identifier, local path, or credential may enter commit headers, commit messages, or tracked blobs.
-
-`gh` is transport/API only; Git writes commit metadata from local config. Server-side rejection requires enabling **Keep my email addresses private** and **Block command line pushes that expose my email** in GitHub account settings.
 
 Pre-push gate (both commands must return empty stdout):
 
@@ -37,42 +29,49 @@ git diff --cached -U0 | grep -E '^\+[^+]' \
   | grep -vE 'noreply\.github\.com$|example\.(com|org|net)$' || true
 ```
 
-On violation, amend/rewrite before pushing; do not patch forward with a second commit.
+On violation, amend/rewrite before pushing; never patch forward.
 
-## Upstream Fidelity & Auth
+## Privilege & Isolation Boundaries
 
-- **No custom OAuth flows** for GitHub or third-party agent harnesses (Antigravity, Codex, Claude). Mirror upstream Cloudroom's native login flows (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry` + `agy models`, OpenAI Device Code flow for Codex, standard OAuth/API key files for Claude).
+- **Control-plane host (`cloudroom-server`)**: `cloudroom-gui.service` runs unprivileged (`User=cloudroom`). Agents on the host never get `sudo`; root mutations happen solely through `cloudroom-selfupdate.path -> cloudroom-selfupdate.service` (`ops/self-update-apply.sh`) reading validated `spec.json` requests from `/var/lib/cloudroom-selfupdate`.
+- **Disposable sandboxes (`cloudroom-sandbox`)**: unprivileged LXD containers (`security.privileged=false`) behind `cloudroom-sandbox-acl`. The container is the security boundary, so `cloudroom-agent` gets passwordless `sudo` via `/etc/sudoers.d/cloudroom-agent` (retaining primary group only for `configure.py`), `/etc/cloudroom/storage.json` sets `"agent_sudo": true` (disabling Core's `PR_SET_NO_NEW_PRIVS`), and `cloudroom.service.d/template-guard.conf` sets `NoNewPrivileges=no` + `CapabilityBoundingSet=`.
+
+## Ephemeral Sandbox Storage & Lifecycle
+
+- **CoW storage**: use `btrfs` or `zfs` (`ops/setup-lxc-network.sh --cow-pool cloudroom-btrfs --root-size 20GiB`) so `lxc copy` is an O(1) subvolume clone storing only dirty deltas. `dir` pools duplicate the full rootfs per thread and lack quotas.
+- **Reaper (`crates/stdb-bridge/src/reaper.rs`)**: background loop (`CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS`, default `60`) + wake-time LRU eviction (`CLOUDROOM_SANDBOX_MAX_RUNNING`, default `6`):
+  1. `Running -> Stopped`: after `CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS` (default `1800`; `0` disables) or LRU eviction. Always calls Core `POST /v1/drain {"hold": true}` first; skips and refreshes `updated_at_ms` if `drained: false` (active turn/report).
+  2. `* -> Deleted`: when `idle_ms >= autoDeleteDays * 86_400_000` (from SpacetimeDB `settings.autoDeleteDays`). Drains if running, deletes LXD instance and `sandbox` row; SpacetimeDB `history_chunk` / `thread_event` remain intact for replay/re-clone.
+
+## Upstream Fidelity & Patching
+
 - Keep upstream `core/` unmodified.
-- Keep upstream `gui/` changes on `main` limited to `patches/gui-selfhost-bootstrap.patch`.
-- Put optional UI tweaks on the `ui-custom` branch under `patches/ui/` using `ops/ui-patches.sh`, and keep `ui-custom` merged with `main`.
-- Run `bash ops/upstream-check.sh` after changing any patch file.
+- On `main`, keep upstream `gui/` diff strictly in `patches/gui-selfhost-bootstrap.patch`.
+- On `ui-custom`, place modular UI patches in `patches/ui/*.patch` via `ops/ui-patches.sh`; keep `ui-custom` merged with `main`. Verify patches with `bash ops/upstream-check.sh`.
+- **No custom OAuth**: mirror upstream auth (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry`, OpenAI Device Code for Codex, standard Claude token/key files).
 
-## Domain Modeling
+## Build, Deploy, & Verification
 
-- Model control-plane lifecycles, policies, and delivery states as explicit Rust sum types with checked transitions in `crates/protocol`.
-- Keep `cloudroom-stdb-bridge` stateless; store durable state in SpacetimeDB (`crates/stdb-module`).
-
-## CI Builds & Self-Update Deployment
-
-- Prefer GitHub Actions (`gh workflow run ci.yml --ref <branch> && gh run watch <run-id>`) over compiling heavy Rust/WASM release targets inside resource-capped sandbox containers.
-- On servers configured with `ops/systemd/cloudroom-selfupdate.path`, `/usr/local/bin/cloudroom-self-update` runs on the control-plane host (e.g., from a Local thread or host shell — not from inside nested Cloud sandboxes). After a green CI run or release tag, deploy atomically with automatic `/health` rollback:
+- **Testing**: blackbox E2E via `bash e2e/run-lxd-blackbox-e2e.sh` (`cr-e2e-server` / `cr-e2e-client`). No mock-based unit or smoke tests.
+- **CI**: `gh workflow run ci.yml --ref <branch> && gh run watch <run-id>` for Rust/WASM release artifacts.
+- **Atomic self-update** (from `cloudroom-server`, no `sudo`, automatic rollback on health-check failure):
 
 ```bash
-cloudroom-self-update --ci main       # latest passing ci.yml artifact on branch
-cloudroom-self-update --release       # latest GitHub Release (verifies SHA256SUMS.txt)
-cloudroom-self-update --status        # inspect last update result and log
+cloudroom-self-update --ci main         # swap bridge + SpacetimeDB WASM from passing CI
+cloudroom-self-update --release         # swap bridge + WASM from GitHub Release (SHA256 verified)
+cloudroom-self-update --gui ui-custom   # on-server upstream + patch build -> swap /opt/cloudroom-gui
+cloudroom-self-update --status          # inspect last result.json and status.log
 ```
 
-## UI, Copy, & Documentation Rules
+## UI & Copy Anti-Smells
 
-Reference: [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) (public domain).
+Reference: [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb).
 
-Every visual choice, label, and doc sentence must orient the user, communicate state, or reduce friction. If a design choice only exists to announce how something was built, delete it.
-
-1. **No context leakage.** Never bleed internal prompt constraints, personal environment details, test methodology, build tools, or database field names into user-facing copy, READMEs, or code headers.
-2. **No monospace eyebrows or tactical furniture.** Do not stamp uppercase tracking-spaced labels (`01 // OVERVIEW — ACTIVE`) above headers or cards.
-3. **No fake telemetry or static badges.** Show status pills or dots only for exceptional or changing states (`DISCONNECTED`, `ERROR`, `SYNCING`). Never animate static states.
-4. **Restrained color and layout.** Avoid purple/indigo neon gradients, glowing backdrop blurs, and identical rounded cards nested inside cards. Use whitespace, divider rules, type scale, and high-contrast neutrals with one deliberate accent color.
-5. **No decorative emojis.** Do not prefix headers, buttons, or navigation items with emojis.
-6. **Literal, plain copy.** Avoid startup filler (*elevate, supercharge, unleash, seamless, intuitive, empower*) and sentences that repeat the button label next to them.
-7. **Match the domain.** Avoid both generic purple SaaS templates and the second-order "warm oatmeal + editorial serif + terracotta + `//` headings" template.
+Every UI element and doc sentence must orient, convey state, or cut friction; delete anything that merely announces implementation.
+1. No context leakage (internal rules, host details, test methodology, DB column names) in user-facing copy, READMEs, or headers.
+2. No monospace eyebrows or tactical furniture (`01 // OVERVIEW — ACTIVE`).
+3. No static status badges or decorative animations; reserve indicators for exceptional/changing states (`ERROR`, `DISCONNECTED`, `SYNCING`).
+4. Restrained palette/layout: whitespace, hairline rules, type scale, high-contrast neutrals, single accent; no purple/indigo gradients, glow blur, or nested cards.
+5. No decorative emojis in headers, buttons, or nav.
+6. Plain literal copy: zero startup filler (*elevate, supercharge, unleash, seamless, intuitive, empower*) and no redundant button-label descriptions.
+7. Match the domain: neither generic SaaS purple nor "warm oatmeal + editorial serif + terracotta + `//` headings".

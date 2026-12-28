@@ -3,6 +3,7 @@ pub mod config;
 pub mod core_api;
 pub mod desktop;
 pub mod outbox;
+pub mod reaper;
 pub mod stdb_client;
 pub mod stdb_sync;
 
@@ -358,6 +359,9 @@ mod tests {
             sandbox_memory_limit: "8GiB".to_owned(),
             sandbox_cpu_limit: "4".to_owned(),
             sandbox_pids_limit: "8192".to_owned(),
+            sandbox_idle_sleep_secs: 1800,
+            sandbox_max_running: 0,
+            sandbox_reaper_interval_secs: 60,
             attach_gpu_by_default: false,
             storage_pool: None,
             spacetimedb_url: "http://127.0.0.1:3000".to_owned(),

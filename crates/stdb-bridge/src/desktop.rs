@@ -773,6 +773,7 @@ async fn ensure_sandbox_awake(
     } else if let Some(mut rec) = existing.clone()
         && status == SandboxState::Stopped
     {
+        crate::reaper::enforce_max_running(state, thread).await;
         state
             .driver
             .start(&sandbox_name)
@@ -789,6 +790,7 @@ async fn ensure_sandbox_awake(
         rec.updated_at_ms = now_ms();
         (rec, WakeSource::Resume)
     } else {
+        crate::reaper::enforce_max_running(state, thread).await;
         let used_ports: Vec<u16> = state
             .store
             .list_sandboxes()

@@ -19,11 +19,12 @@ usage() {
 Usage: cloudroom-self-update [options]
 
 Options:
-  --ci [BRANCH]        Deploy latest passing CI build from BRANCH (default: main)
+  --ci [BRANCH]        Deploy latest passing CI build (bridge + WASM) from BRANCH (default: main)
   --release [TAG]      Deploy GitHub Release TAG or latest (default: latest)
+  --gui [BRANCH]       Build & deploy patched GUI (/opt/cloudroom-gui) on-server from BRANCH (default: ui-custom)
   --repo OWNER/REPO    Repository (must be allowlisted in /etc/cloudroom-selfhost/self-update.conf)
   --status             Print last update result and log
-  --timeout SECS       Max seconds to wait for completion (default: 120)
+  --timeout SECS       Max seconds to wait for completion (default: 120, or 360 for --gui)
   -h, --help           Show this help
 EOF
 }
@@ -47,6 +48,15 @@ while [ $# -gt 0 ]; do
       else
         REF="latest"; shift
       fi
+      ;;
+    --gui)
+      SOURCE="gui"
+      if [ $# -ge 2 ] && [[ "$2" != --* ]]; then
+        REF="$2"; shift 2
+      else
+        REF="ui-custom"; shift
+      fi
+      [ "$TIMEOUT_SECS" = 120 ] && TIMEOUT_SECS=360
       ;;
     --repo) REPO=${2:-}; shift 2 ;;
     --status) SHOW_STATUS=1; shift ;;
