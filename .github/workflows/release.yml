@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
@@ -32,15 +34,20 @@ jobs:
       - name: Build cloudroom-stdb-module (wasm32-unknown-unknown)
         run: cargo build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown
 
-      - name: Stage release assets & checksums
-        run: |
-          mkdir -p dist
-          cp target/release/cloudroom-stdb-bridge dist/cloudroom-stdb-bridge-linux-x86_64
-          cp target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm dist/cloudroom_stdb_module.wasm
-          cp patches/gui-selfhost-bootstrap.patch dist/gui-selfhost-bootstrap.patch
-          tar -czf dist/cloudroom-selfhost-ops.tar.gz ops/ plugin/ patches/
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.34.9"
+
+      - name: Build patched GUI and assemble the appliance release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ops/package-release.sh dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

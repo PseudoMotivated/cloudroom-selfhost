@@ -1,0 +1,22 @@
+[Unit]
+Description=Cloudroom Tailnet Caller-Proof Reverse Proxy (HTTP + WebSocket)
+After=network-online.target cloudroom-gui.service
+Wants=cloudroom-gui.service
+
+[Service]
+Type=simple
+User={{ service_user }}
+Group={{ service_user }}
+EnvironmentFile={{ env_dir }}/tailnet-proxy.env
+ExecStart=/opt/cloudroom-gui/node/bin/node /usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={{ gui_data_dir }}/caller-proofs
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

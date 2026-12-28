@@ -390,20 +390,6 @@ async fn build_core_env(
     );
     env.insert("CLOUDROOM_TOKEN".to_owned(), core_token.to_owned());
     env.insert("CLOUDROOM_LOCAL_HISTORY".to_owned(), "1".to_owned());
-    env.entry("CLOUDROOM_CODEX_BINARY".to_owned())
-        .or_insert_with(|| "/usr/local/bin/codex".to_owned());
-    env.entry("CLOUDROOM_CODEX_HOME".to_owned())
-        .or_insert_with(|| "/home/cloudroom-agent/.codex".to_owned());
-    env.entry("CLOUDROOM_CODEX_MODEL".to_owned())
-        .or_insert_with(|| "gpt-5.4".to_owned());
-    env.entry("CLOUDROOM_PI_BINARY".to_owned())
-        .or_insert_with(|| "/usr/local/bin/pi".to_owned());
-    env.entry("CLOUDROOM_PI_HOME".to_owned())
-        .or_insert_with(|| "/home/cloudroom-agent/.pi/agent".to_owned());
-    env.entry("CLOUDROOM_PI_MODEL".to_owned())
-        .or_insert_with(|| "claude-sonnet-4-6".to_owned());
-    env.entry("CLOUDROOM_PI_PROVIDER".to_owned())
-        .or_insert_with(|| "anthropic".to_owned());
     Ok(env)
 }
 
@@ -572,14 +558,14 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             vec![
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "mkdir -p /home/cloudroom-agent/.config/gh /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini/antigravity-cli /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi/agent /var/lib/cloudroom/history".to_owned(),
+                "mkdir -p /home/cloudroom-agent/.config/gh /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini/antigravity-cli /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi/agent /home/cloudroom-agent/.config/cursor /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes /home/cloudroom-agent/.kimi-code/credentials /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.a0lite/config/.a0lite /home/cloudroom-agent/.omp/agent /var/lib/cloudroom/history".to_owned(),
             ],
             ExecOptions::default(),
         )
         .await;
     let mut pushed_any = false;
     for (name, val) in logins {
-        let mut extra_file: Option<(&str, String, &str)> = None;
+        let mut files: Vec<(String, String, &str)> = Vec::new();
         let (path, content): (&str, Option<String>) = match name.as_str() {
             "github" => {
                 if let Some(parsed) = parse_github_login(&val) {
@@ -588,8 +574,8 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                         .as_deref()
                         .or(parsed.name.as_deref())
                         .unwrap_or("github-user");
-                    extra_file = Some((
-                        "/home/cloudroom-agent/.gitconfig",
+                    files.push((
+                        "/home/cloudroom-agent/.gitconfig".to_owned(),
                         format_git_config(parsed.name.as_deref(), parsed.email.as_deref()),
                         "0644",
                     ));
@@ -646,8 +632,8 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                     {
-                        extra_file = Some((
-                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models",
+                        files.push((
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-models".to_owned(),
                             format!("{}\n", cat.trim_end()),
                             "0640",
                         ));
@@ -675,42 +661,27 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     )
                 }
             }
+            "cursor" => (
+                "/home/cloudroom-agent/.config/cursor/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "hermes" | "devin" | "kimi" | "agent-zero" | "omp" | "a0lite" => {
+                files.extend(portable_login_files(&name, &val));
+                ("", None)
+            }
             _ => continue,
         };
         if let Some(text) = content.filter(|s| !s.is_empty()) {
-            match state
-                .driver
-                .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
-                .await
-            {
+            files.push((path.to_owned(), text, "0600"));
+        }
+        for (path, text, mode) in files {
+            match state.driver.push_file(sandbox_name, &path, text.into_bytes(), Some(mode), None, None).await {
                 Ok(()) => pushed_any = true,
                 Err(err) => tracing::warn!(
                     sandbox = sandbox_name,
                     path,
                     error = %err,
                     "failed to inject saved login file"
-                ),
-            }
-        }
-        if let Some((extra_path, extra_text, extra_mode)) = extra_file {
-            match state
-                .driver
-                .push_file(
-                    sandbox_name,
-                    extra_path,
-                    extra_text.into_bytes(),
-                    Some(extra_mode),
-                    None,
-                    None,
-                )
-                .await
-            {
-                Ok(()) => pushed_any = true,
-                Err(err) => tracing::warn!(
-                    sandbox = sandbox_name,
-                    path = extra_path,
-                    error = %err,
-                    "failed to inject extra login file"
                 ),
             }
         }
@@ -723,12 +694,63 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes/auth.json /home/cloudroom-agent/.hermes/.env /home/cloudroom-agent/.hermes/config.yaml /home/cloudroom-agent/.kimi-code /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.a0lite/config /home/cloudroom-agent/.omp/agent 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
                 ],
                 ExecOptions::default(),
             )
             .await;
     }
+}
+
+// Match the portable file payloads in upstream gui's cloudroom/sandboxes.ts.
+fn portable_login_files(name: &str, value: &Value) -> Vec<(String, String, &'static str)> {
+    let decoded: Option<Value> = value.as_str().and_then(|raw| serde_json::from_str(raw).ok());
+    let payload = decoded.as_ref().unwrap_or(value);
+    let mut files = Vec::new();
+    let mut add = |path: &str, content: &str| {
+        if !content.trim().is_empty() {
+            files.push((format!("/home/cloudroom-agent/{path}"), content.to_owned(), "0600"));
+        }
+    };
+    let fields: &[(&str, &str)] = match name {
+        "hermes" => &[
+            ("auth", ".hermes/auth.json"),
+            ("env", ".hermes/.env"),
+            ("config", ".hermes/config.yaml"),
+        ],
+        "devin" => &[("credentials", ".local/share/devin/credentials.toml")],
+        "kimi" => &[("config", ".kimi-code/config.toml")],
+        "omp" => &[("config", ".omp/agent/config.yml"), ("models", ".omp/agent/models.yml")],
+        "a0lite" => &[
+            ("config", ".a0lite/config/.a0lite/config.json"),
+            ("env", ".a0lite/config/.a0lite/.env"),
+        ],
+        _ => &[],
+    };
+    for (field, path) in fields {
+        if let Some(content) = payload[field].as_str() {
+            add(path, content);
+        }
+    }
+    if name == "kimi" && let Some(tokens) = payload["credentials"].as_object() {
+        for (file, token) in tokens {
+            if file.starts_with("kimi-code") && file.ends_with(".json")
+                && crate::core_api::sanitize_segment(file).is_some()
+                && let Some(token) = token.as_str()
+            {
+                add(&format!(".kimi-code/credentials/{file}"), token);
+            }
+        }
+    }
+    if name == "agent-zero" && let Some(host) = payload["host"].as_str()
+        && !host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '#' | '\\' | '`' | '$'))
+    {
+        add(".agent-zero/.env", &format!("AGENT_ZERO_HOST={host}\n"));
+        if let Some(cookies) = payload["cookies"].as_array() {
+            add(".agent-zero/session_cookies.json", &json!({"hosts": {(host): cookies}}).to_string());
+        }
+    }
+    files
 }
 
 async fn wake_lock_for(state: &AppState, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -840,12 +862,19 @@ async fn ensure_sandbox_awake(
         labels.insert("thread".to_owned(), thread.to_owned());
         labels.insert("store".to_owned(), store_id.clone());
 
+        let template_path = state.config.template_state_path.clone();
+        let template_lock = tokio::task::spawn_blocking(move || {
+            crate::state_cli::lock_template_directory(&template_path, false)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let active_template = state.config.resolve_active_sandbox_template()?;
         let (created_name, created_port) = state
             .driver
             .create(
                 &sandbox_name,
                 CreateSandboxOptions {
-                    template: state.config.sandbox_template.clone(),
+                    template: active_template,
                     core_port,
                     callback_port: Some(state.config.listen_port),
                     core_env,
@@ -860,6 +889,7 @@ async fn ensure_sandbox_awake(
             )
             .await
             .map_err(|e| e.to_string())?;
+        drop(template_lock);
         let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
 
         if safe_status(state, &created_name).await != SandboxState::Running {

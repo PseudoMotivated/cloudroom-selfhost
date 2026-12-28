@@ -17,6 +17,7 @@ CPU_LIMIT="4"
 PIDS_LIMIT="8192"
 BACKEND="lxd"
 DRY_RUN=0
+ACL_CONFIG=0
 
 usage() {
   cat <<'EOF'
@@ -35,6 +36,7 @@ Options:
   --memory LIMIT             Profile memory limit (default: 8GiB)
   --cpu LIMIT                Profile CPU limit (default: 4)
   --pids LIMIT               Profile process limit (default: 8192)
+  --acl-config              Print the desired ACL as YAML
   --dry-run                  Print commands without changing state
   -h, --help                 Show this help
 EOF
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
     --memory) MEMORY_LIMIT=${2:-}; shift 2 ;;
     --cpu) CPU_LIMIT=${2:-}; shift 2 ;;
     --pids) PIDS_LIMIT=${2:-}; shift 2 ;;
+    --acl-config) ACL_CONFIG=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown option: $1" ;;
@@ -80,8 +83,6 @@ detect_cli() {
     *) fail "invalid --backend: $BACKEND (expected auto, incus, or lxd)" ;;
   esac
 }
-
-CLI=$(detect_cli)
 
 run() {
   if [ "$DRY_RUN" = 1 ]; then
@@ -152,6 +153,78 @@ print(f"{gw}|{net}|{','.join(str(c) for c in blocked)}|{tcp_block}|{udp_block}")
 PY
 )
 
+ACL_YAML=$(cat <<EOF
+name: ${ACL}
+description: Cloudroom sandbox isolation (blocks lateral, RFC1918, and non-callback host ports)
+config: {}
+egress:
+  - action: reject
+    destination: ${BLOCKED_CIDRS}
+    state: enabled
+    description: Block container-to-container, RFC1918, link-local, and Tailscale CGNAT ranges
+  - action: reject
+    destination: ${GW_IP}/32
+    protocol: tcp
+    destination_port: "${BLOCKED_TCP_PORTS}"
+    state: enabled
+    description: Block host gateway TCP ports except DNS (53) and control-plane (${CALLBACK_PORT})
+  - action: reject
+    destination: ${GW_IP}/32
+    protocol: udp
+    destination_port: "${BLOCKED_UDP_PORTS}"
+    state: enabled
+    description: Block host gateway UDP ports except DNS (53) and DHCP (67)
+  - action: reject
+    destination: ${GW_IP}/32
+    protocol: icmp4
+    state: enabled
+    description: Block ICMP probing to host gateway
+  - action: allow
+    destination: ${GW_IP}/32
+    protocol: tcp
+    destination_port: "${CALLBACK_PORT}"
+    state: enabled
+    description: Allow Core callbacks to control plane on bridge gateway
+  - action: allow
+    destination: ${GW_IP}/32
+    protocol: udp
+    destination_port: "53"
+    state: enabled
+    description: Allow DNS queries to bridge dnsmasq
+  - action: allow
+    destination: ${GW_IP}/32
+    protocol: udp
+    destination_port: "67"
+    state: enabled
+    description: Allow DHCP lease renewal to bridge dnsmasq
+  - action: allow
+    destination: ${GW_IP}/32
+    protocol: tcp
+    destination_port: "53"
+    state: enabled
+    description: Allow TCP DNS queries to bridge dnsmasq
+  - action: allow
+    state: enabled
+    description: Allow outbound internet egress
+ingress:
+  - action: reject
+    source: ${BRIDGE_CIDR}
+    state: enabled
+    description: Block inbound container-to-container traffic
+  - action: allow
+    source: ${GW_IP}/32
+    state: enabled
+    description: Allow inbound traffic from host gateway/proxy
+EOF
+)
+
+if [ "$ACL_CONFIG" = 1 ]; then
+  printf '%s\n' "$ACL_YAML"
+  exit 0
+fi
+
+CLI=$(detect_cli)
+
 if [ -n "$COW_POOL" ]; then
   POOL="$COW_POOL"
   if [ "$DRY_RUN" = 0 ] && ! $CLI storage show "$POOL" >/dev/null 2>&1; then
@@ -218,70 +291,6 @@ elif [ "$DRY_RUN" = 1 ]; then
   run "$CLI" network acl create "$ACL"
 fi
 
-ACL_YAML=$(cat <<EOF
-name: ${ACL}
-description: Cloudroom sandbox isolation (blocks lateral, RFC1918, and non-callback host ports)
-config: {}
-egress:
-  - action: reject
-    destination: ${BLOCKED_CIDRS}
-    state: enabled
-    description: Block container-to-container, RFC1918, link-local, and Tailscale CGNAT ranges
-  - action: reject
-    destination: ${GW_IP}/32
-    protocol: tcp
-    destination_port: "${BLOCKED_TCP_PORTS}"
-    state: enabled
-    description: Block host gateway TCP ports except DNS (53) and control-plane (${CALLBACK_PORT})
-  - action: reject
-    destination: ${GW_IP}/32
-    protocol: udp
-    destination_port: "${BLOCKED_UDP_PORTS}"
-    state: enabled
-    description: Block host gateway UDP ports except DNS (53) and DHCP (67)
-  - action: reject
-    destination: ${GW_IP}/32
-    protocol: icmp4
-    state: enabled
-    description: Block ICMP probing to host gateway
-  - action: allow
-    destination: ${GW_IP}/32
-    protocol: tcp
-    destination_port: "${CALLBACK_PORT}"
-    state: enabled
-    description: Allow Core callbacks to control plane on bridge gateway
-  - action: allow
-    destination: ${GW_IP}/32
-    protocol: udp
-    destination_port: "53"
-    state: enabled
-    description: Allow DNS queries to bridge dnsmasq
-  - action: allow
-    destination: ${GW_IP}/32
-    protocol: udp
-    destination_port: "67"
-    state: enabled
-    description: Allow DHCP lease renewal to bridge dnsmasq
-  - action: allow
-    destination: ${GW_IP}/32
-    protocol: tcp
-    destination_port: "53"
-    state: enabled
-    description: Allow TCP DNS queries to bridge dnsmasq
-  - action: allow
-    state: enabled
-    description: Allow outbound internet egress
-ingress:
-  - action: reject
-    source: ${BRIDGE_CIDR}
-    state: enabled
-    description: Block inbound container-to-container traffic
-  - action: allow
-    source: ${GW_IP}/32
-    state: enabled
-    description: Allow inbound traffic from host gateway/proxy
-EOF
-)
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "[dry-run] $CLI network acl edit $ACL <<EOF"

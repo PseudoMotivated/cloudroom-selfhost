@@ -17,6 +17,12 @@ Both processes share `crates/protocol`, which defines the domain types and state
 
 ---
 
+## Deployment
+
+The outer LXD instance mounts a persistent `cloudroom-data` volume. Ansible converges the instance and its durable services from one release bundle. SpacetimeDB state, its publishing identity, credentials, and GUI data live on the mounted volume. A replacement appliance rebuilds its sandbox template and resumes from the volume.
+
+A template update clones an ephemeral canary and verifies Core, its callback route, and agent sudo before committing the template registry with an atomic rename. The updater retains the active and previous generation. New sandbox creation holds a shared registry lock through the LXD copy, so pruning cannot delete a template in use.
+
 ## Components
 
 ### `crates/protocol`
@@ -30,6 +36,7 @@ Shared Rust library (with an optional `stdb` feature enabling `SpacetimeType` de
 - **`LoopMode`** — `Active { interval_secs: NonZeroU64 }` or `Paused { interval_secs }`. An active loop with a zero interval cannot be constructed.
 - **`LoopRunState`** — `Pending` → `Dispatched(DispatchedLoopRun) | Skipped(String) | Failed(String)`; `Dispatched` → `Done | Failed(String)`.
 - **`EnvironmentLifecycle`**, **`QueuedMessageState`**, **`InteractionState`**, **`CloudCommandState`**, **`ThreadLifecycleState`** — typed domain states used for consolidated workspace tables.
+- **`UpdateSpec`**, **`TemplatePointer`**, **`TemplatePromotionPhase`**, **`TemplateRegistryState`**, **`UpdateResult`** (`crates/protocol/src/update.rs`) — closed algebraic types governing self-update requests, immutable template generations (`Managed | Legacy`), `N-1` retention, and stage-checked canary promotion (`Idle → Building → VerifyingCanary → CanaryVerified → Promoted, with failure transitions`).
 
 ### `crates/stdb-module`
 
@@ -48,7 +55,7 @@ When `loop_schedule` fires, `run_scheduled_loop` appends a `Pending` row to `loo
 
 HTTP/1.1 client over the local LXD Unix domain socket (`/var/snap/lxd/common/lxd/unix.socket` or `CLOUDROOM_LXC_SOCKET`). It implements the `SandboxDriver` trait:
 
-- `create` — clones the stopped `cloudroom-sandbox` template via copy-on-write, sets mandatory container limits (`security.privileged=false`, `security.nesting=true`, CPU/memory/PID caps), attaches two proxy devices (`core-api` forwarding host `127.0.0.1:<port>` to container `127.0.0.1:9840`, and `ctrl-api` with `bind=instance` forwarding container `127.0.0.1:9860` to host `127.0.0.1:9860`), writes `/etc/cloudroom/core.env` (mode `0640`), and starts the container. If setup fails after cloning, it deletes the partial container before returning the error.
+- `create` — clones the active stopped sandbox template (resolved atomically from `/var/lib/cloudroom-selfupdate/template-state.json`, using `CLOUDROOM_SANDBOX_TEMPLATE` before the first promotion) via copy-on-write, sets mandatory container limits (`security.privileged=false`, `security.nesting=true`, CPU/memory/PID caps), attaches two proxy devices (`core-api` forwarding host `127.0.0.1:<port>` to container `127.0.0.1:9840`, and `ctrl-api` with `bind=instance` forwarding container `127.0.0.1:9860` to host `127.0.0.1:9860`), writes `/etc/cloudroom/core.env` (mode `0640`), and starts the container. If setup fails after cloning, it deletes the partial container before returning the error.
 - `start` / `stop` / `delete` / `status` / `list` — lifecycle management with asynchronous LXD operation polling (`/1.0/operations/<id>/wait`).
 - `push_file` / `pull_file` / `exec` — file injection (credentials, environment) and command execution with stdout/stderr log cleanup.
 - `allocate_port` — picks an unused TCP port in `20000..=29999` on `127.0.0.1`.
@@ -96,7 +103,7 @@ When the GUI posts `{ "action": "wake", "thread": "<id>" }` to `/api/desktop/san
 2. The bridge checks SpacetimeDB and LXD:
    - **Running container exists:** returns its `origin` (`http://127.0.0.1:<port>`) and `core_token`.
    - **Stopped container exists:** refreshes injected credentials/env, starts the container, waits for Core to listen, updates SpacetimeDB to `Running`, and returns `origin` + `core_token`.
-   - **No container exists:** allocates a loopback port (`20000..=29999`), mints a 64-hex `core_token` and `store_id`, clones `cloudroom-sandbox`, pushes `core.env` and saved harness logins, starts the container, writes the `sandbox` row, and returns `origin` + `core_token`.
+   - **No container exists:** allocates a loopback port (`20000..=29999`), mints a 64-hex `core_token` and `store_id`, clones the active sandbox template (resolved from `template-state.json` or `CLOUDROOM_SANDBOX_TEMPLATE`), pushes `core.env` and saved harness logins, starts the container, writes the `sandbox` row, and returns `origin` + `core_token`.
 3. `stop` / `archive` stops the LXD container and updates `desired_state` and `lifecycle` in SpacetimeDB. `delete` force-stops and removes the container and deletes the row.
 
 ### 3. History Persistence

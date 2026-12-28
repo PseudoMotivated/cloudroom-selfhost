@@ -2,6 +2,7 @@ use cloudroom_lxc_driver::{LxcSandboxDriver, SandboxDriver};
 use cloudroom_stdb_bridge::config::BridgeConfig;
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
 use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
+use cloudroom_stdb_bridge::state_cli::run_state_cli;
 use cloudroom_stdb_bridge::stdb_client::SpacetimeStore;
 use cloudroom_stdb_bridge::{AppState, build_router};
 use std::sync::Arc;
@@ -10,8 +11,25 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first()
+        && first == "state"
+    {
+        if let Err(err) = run_state_cli(&args[1..]) {
+            eprintln!("cloudroom-stdb-bridge state error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_server())
+}
+
+async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -46,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stdb_db = %config.spacetimedb_db,
         data_dir = %config.data_dir.display(),
         account_id = %config.account_id,
-        template = %config.sandbox_template,
+        template_state_path = %config.template_state_path.display(),
         config_path = %config_path.display(),
         "cloudroom-stdb-bridge listening"
     );

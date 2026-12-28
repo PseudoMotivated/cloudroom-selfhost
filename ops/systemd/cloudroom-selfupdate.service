@@ -1,5 +1,5 @@
 [Unit]
-Description=Apply atomic Cloudroom self-update (bridge + SpacetimeDB WASM + GUI)
+Description=Apply atomic Cloudroom self-update (bridge, WASM, GUI, sandbox template, infra)
 After=network-online.target spacetimedb.service
 
 [Service]
@@ -7,4 +7,9 @@ Type=oneshot
 Environment=HOME=/root
 Environment=GH_CONFIG_DIR=/root/.config/gh
 ExecStart=/usr/local/lib/cloudroom-selfhost/apply-update.sh
-TimeoutStartSec=600
+TimeoutStartSec=1200
+Restart=on-abnormal
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

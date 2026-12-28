@@ -1,0 +1,223 @@
+---
+# Outer host playbook: verifies host prerequisites, ensures the persistent
+# `cloudroom-data` LXD volume, and launches/converges the `cloudroom-server`
+# appliance container with nesting enabled.
+#
+# Run:
+#   ansible-playbook -i localhost, -c local infra/host.yml --check --diff
+#   ansible-playbook -i localhost, -c local infra/host.yml
+- name: Provision outer cloudroom-server LXD appliance boundary
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - release-manifest.yml
+  vars:
+    local_override_file: "/etc/cloudroom-selfhost/host-local.yml"
+    require_unix_socket_only: true
+  tasks:
+    - name: Check for optional host override file
+      ansible.builtin.stat:
+        path: "{{ local_override_file }}"
+      register: host_override_stat
+
+    - name: Load optional host overrides
+      ansible.builtin.include_vars:
+        file: "{{ local_override_file }}"
+      when: host_override_stat.stat.exists
+
+    - name: Preflight — locate LXD CLI
+      ansible.builtin.command: which lxc
+      register: lxc_which
+      check_mode: false
+      changed_when: false
+
+    - name: Preflight — inspect LXD server version and listen config
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, subprocess
+            info = subprocess.check_output(["lxc", "query", "/1.0"], text=True)
+            d = json.loads(info)
+            ver = d.get("environment", {}).get("server_version", "")
+            https_addr = d.get("config", {}).get("core.https_address", "")
+            print(json.dumps({"server_version": ver, "https_address": https_addr}))
+      register: lxd_info_raw
+      check_mode: false
+      changed_when: false
+
+    - name: Parse LXD preflight info
+      ansible.builtin.set_fact:
+        lxd_info: "{{ lxd_info_raw.stdout | from_json }}"
+
+    - name: Preflight — enforce Unix-socket-only LXD (core.https_address unset)
+      ansible.builtin.assert:
+        that:
+          - (lxd_info.https_address | default('')) == ''
+        fail_msg: >-
+          LXD core.https_address is set to '{{ lxd_info.https_address }}'.
+          Unset it (`lxc config unset core.https_address`) before proceeding,
+          or pass -e require_unix_socket_only=false for a shared outer host.
+      when: require_unix_socket_only | bool
+
+    - name: Preflight — verify LXD >= {{ min_lxd_version }}
+      ansible.builtin.assert:
+        that:
+          - lxd_info.server_version is version(min_lxd_version, '>=')
+        fail_msg: >-
+          LXD {{ min_lxd_version }}+ is required for bridge security.acls;
+          observed {{ lxd_info.server_version }}.
+
+    - name: Preflight — verify unprivileged UID/GID mapping support (snap LXD or /etc/subuid)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os, pathlib, sys
+            if os.path.exists("/var/snap/lxd/common/lxd/unix.socket"):
+                sys.exit(0)
+            for p in ("/etc/subuid", "/etc/subgid"):
+                text = pathlib.Path(p).read_text(encoding="utf-8")
+                if not any(line.startswith(("root:", "lxd:")) for line in text.splitlines()):
+                    sys.exit(f"missing root/lxd subordinate ID range in {p} (non-snap LXD)")
+      check_mode: false
+      changed_when: false
+
+    - name: Preflight — select CoW storage pool (prefer btrfs/zfs)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import csv, io, json, os, subprocess, sys
+            want = os.environ.get("HOST_POOL", "").strip()
+            out = subprocess.check_output(["lxc", "storage", "list", "--format=csv"], text=True)
+            rows = [r for r in csv.reader(io.StringIO(out)) if len(r) >= 2]
+            if want:
+                matches = [r for r in rows if r[0] == want]
+                if not matches:
+                    sys.exit(f"requested storage pool '{want}' not found")
+                chosen = matches[0]
+            else:
+                cow = [r for r in rows if r[1] in ("btrfs", "zfs")]
+                chosen = cow[0] if cow else (rows[0] if rows else None)
+            if not chosen:
+                sys.exit("no LXD storage pools configured; run lxd init first")
+            print(json.dumps({"pool": chosen[0], "driver": chosen[1]}))
+      environment:
+        HOST_POOL: "{{ host_storage_pool | default('') }}"
+      register: host_pool_raw
+      check_mode: false
+      changed_when: false
+
+    - name: Parse selected storage pool
+      ansible.builtin.set_fact:
+        host_pool: "{{ host_pool_raw.stdout | from_json }}"
+
+    - name: Preflight — require CoW storage pool unless allow_dir_pool=true
+      ansible.builtin.assert:
+        that:
+          - host_pool.driver in ['btrfs', 'zfs'] or (allow_dir_pool | bool)
+        fail_msg: >-
+          Selected pool '{{ host_pool.pool }}' uses '{{ host_pool.driver }}' (no CoW deltas).
+          Configure a btrfs/zfs pool or pass -e allow_dir_pool=true explicitly.
+
+    - name: Check persistent durable data volume '{{ data_volume_name }}'
+      ansible.builtin.command: >-
+        lxc storage volume show {{ host_pool.pool }} {{ data_volume_name }}
+      register: data_vol_check
+      check_mode: false
+      failed_when: false
+      changed_when: false
+
+    - name: Create persistent durable data volume '{{ data_volume_name }}'
+      ansible.builtin.command: >-
+        lxc storage volume create {{ host_pool.pool }} {{ data_volume_name }}
+      when: data_vol_check.rc != 0
+      changed_when: true
+
+    - name: Check server container '{{ server_container_name }}'
+      ansible.builtin.command: lxc info {{ server_container_name }}
+      register: server_ct_check
+      check_mode: false
+      failed_when: false
+      changed_when: false
+
+    - name: Initialize the pinned server container
+      ansible.builtin.command:
+        argv: [lxc, init, "{{ server_base_image }}", "{{ server_container_name }}", -s, "{{ host_pool.pool }}"]
+      when: server_ct_check.rc != 0
+      changed_when: true
+
+    - name: Inspect server configuration
+      ansible.builtin.command: "lxc query /1.0/instances/{{ server_container_name }}"
+      register: server_instance
+      when: server_ct_check.rc == 0 or not ansible_check_mode
+      check_mode: false
+      changed_when: false
+
+    - name: Declare the required server configuration and volume attachment
+      ansible.builtin.set_fact:
+        server_observed: "{{ server_instance.stdout | default('{}') | from_json }}"
+        server_config:
+          security.privileged: "false"
+          security.nesting: "true"
+          limits.memory: "{{ server_memory_limit }}"
+          limits.cpu: "{{ server_cpu_limit }}"
+        server_disk:
+          type: disk
+          pool: "{{ host_pool.pool }}"
+          source: "{{ data_volume_name }}"
+          path: "{{ data_mount_path }}"
+
+    - name: Refuse to replace an existing data volume attachment
+      ansible.builtin.assert:
+        that: server_observed.devices[data_volume_name] == server_disk
+        fail_msg: Detach the existing data volume explicitly before changing the attachment.
+      when: data_volume_name in (server_observed.devices | default({}))
+
+    - name: Converge server instance configuration
+      ansible.builtin.command:
+        argv:
+          - lxc
+          - config
+          - set
+          - "{{ server_container_name }}"
+          - security.privileged=false
+          - security.nesting=true
+          - "limits.memory={{ server_memory_limit }}"
+          - "limits.cpu={{ server_cpu_limit }}"
+      when: (server_observed.config | default({}) | dict2items | selectattr('key', 'in', server_config.keys()) | items2dict) != server_config
+      changed_when: true
+
+    - name: Attach the durable data volume
+      ansible.builtin.command:
+        argv: [lxc, config, device, add, "{{ server_container_name }}", "{{ data_volume_name }}", disk, "pool={{ host_pool.pool }}", "source={{ data_volume_name }}", "path={{ data_mount_path }}"]
+      when: data_volume_name not in (server_observed.devices | default({}))
+      changed_when: true
+
+    - name: Preview the selected appliance configuration
+      ansible.builtin.debug:
+        msg:
+          instance: "{{ server_container_name }}"
+          create_instance: "{{ server_ct_check.rc != 0 }}"
+          create_volume: "{{ data_vol_check.rc != 0 }}"
+          current_config: "{{ server_observed.config | default({}) | dict2items | selectattr('key', 'in', server_config.keys()) | items2dict }}"
+          desired_config: "{{ server_config }}"
+          attach_volume: "{{ data_volume_name not in (server_observed.devices | default({})) }}"
+          start: "{{ server_observed.status | default('Stopped') != 'Running' }}"
+      when: ansible_check_mode
+      changed_when: >-
+        server_ct_check.rc != 0 or data_vol_check.rc != 0 or
+        (server_observed.config | default({}) | dict2items | selectattr('key', 'in', server_config.keys()) | items2dict) != server_config or
+        data_volume_name not in (server_observed.devices | default({})) or
+        server_observed.status | default('Stopped') != 'Running'
+
+    - name: Start the server with its durable volume attached
+      ansible.builtin.command:
+        argv: [lxc, start, "{{ server_container_name }}"]
+      when: server_observed.status | default('Stopped') != 'Running'
+      changed_when: true

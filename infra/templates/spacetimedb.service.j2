@@ -1,0 +1,39 @@
+[Unit]
+Description=SpacetimeDB Standalone Server (Cloudroom Control Plane State)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ service_user }}
+Group={{ service_user }}
+WorkingDirectory=/var/lib/cloudroom-stdb
+Environment=HOME=/var/lib/cloudroom-stdb
+Environment=XDG_DATA_HOME=/var/lib/cloudroom-stdb/data
+# Strictly loopback-only: never expose SpacetimeDB on LAN, WAN, tailnet, or cloudroom-br0.
+ExecStart=/opt/cloudroom/spacetimedb/spacetimedb-standalone start --listen-addr 127.0.0.1:3000 --data-dir /var/lib/cloudroom-stdb --jwt-key-dir /var/lib/cloudroom-stdb
+
+# Hardening (MemoryDenyWriteExecute omitted intentionally for Wasmtime JIT)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/cloudroom-stdb
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+LimitNOFILE=65536
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

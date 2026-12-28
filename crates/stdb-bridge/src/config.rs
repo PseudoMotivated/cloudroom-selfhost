@@ -12,6 +12,7 @@ pub const DEFAULT_LISTEN_PORT: u16 = 9860;
 pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
 pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
+pub const DEFAULT_TEMPLATE_STATE_FILE: &str = "/var/lib/cloudroom-selfupdate/template-state.json";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
 pub const DEFAULT_SANDBOX_PIDS_LIMIT: &str = "8192";
@@ -75,6 +76,7 @@ pub struct BridgeConfig {
     pub desktop_token: String,
     pub bootstrap_auth: BootstrapAuthPolicy,
     pub sandbox_template: String,
+    pub template_state_path: PathBuf,
     pub sandbox_profiles: Vec<String>,
     pub sandbox_memory_limit: String,
     pub sandbox_cpu_limit: String,
@@ -136,6 +138,9 @@ impl BridgeConfig {
             BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN"));
         let sandbox_template = non_empty("CLOUDROOM_SANDBOX_TEMPLATE")
             .unwrap_or_else(|| DEFAULT_SANDBOX_TEMPLATE.to_owned());
+        let template_state_path = non_empty("CLOUDROOM_TEMPLATE_STATE_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_TEMPLATE_STATE_FILE));
         let sandbox_profiles = parse_list(
             non_empty("CLOUDROOM_SANDBOX_PROFILES").as_deref(),
             &[DEFAULT_SANDBOX_TEMPLATE],
@@ -180,6 +185,7 @@ impl BridgeConfig {
             desktop_token,
             bootstrap_auth,
             sandbox_template,
+            template_state_path,
             sandbox_profiles,
             sandbox_memory_limit,
             sandbox_cpu_limit,
@@ -198,6 +204,13 @@ impl BridgeConfig {
     pub fn config_path(&self) -> PathBuf {
         self.data_dir.join("control-plane.json")
     }
+
+    pub fn resolve_active_sandbox_template(&self) -> Result<String, String> {
+        Ok(crate::state_cli::read_template_state(&self.template_state_path)?
+            .map(|registry| registry.active_template_name().as_str().to_owned())
+            .unwrap_or_else(|| self.sandbox_template.clone()))
+    }
+
 }
 
 pub fn random_hex_32() -> Result<String, ConfigError> {

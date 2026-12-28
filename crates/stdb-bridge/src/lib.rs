@@ -4,6 +4,7 @@ pub mod core_api;
 pub mod desktop;
 pub mod outbox;
 pub mod reaper;
+pub mod state_cli;
 pub mod stdb_client;
 pub mod stdb_sync;
 
@@ -110,6 +111,16 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => {
             degraded = true;
             body.insert("lxcError".to_owned(), json!(err.to_string()));
+        }
+    }
+
+    match state.config.resolve_active_sandbox_template() {
+        Ok(template) => {
+            body.insert("activeTemplate".to_owned(), json!(template));
+        }
+        Err(err) => {
+            degraded = true;
+            body.insert("templateStateError".to_owned(), json!(err));
         }
     }
 
@@ -355,6 +366,7 @@ mod tests {
             desktop_token: "a".repeat(64),
             bootstrap_auth: BootstrapAuthPolicy::from_env(bootstrap_token.map(ToOwned::to_owned)),
             sandbox_template: "cloudroom-sandbox".to_owned(),
+            template_state_path: PathBuf::from("/nonexistent/template-state.json"),
             sandbox_profiles: vec!["cloudroom-sandbox".to_owned()],
             sandbox_memory_limit: "8GiB".to_owned(),
             sandbox_cpu_limit: "4".to_owned(),

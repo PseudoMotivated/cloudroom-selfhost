@@ -56,7 +56,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Syntax check bash, Python, and Node scripts
+      - name: Install Ansible Core
+        run: sudo apt-get update -qq && sudo apt-get install -y ansible-core
+
+      - name: Syntax check bash, Python, Node, and Ansible playbooks
         run: |
           for f in ops/*.sh e2e/*.sh; do
             echo "bash -n $f"
@@ -65,6 +68,7 @@ jobs:
           python3 -m py_compile e2e/blackbox-e2e.py ops/migrate-merge-sqlite.py
           node --check ops/tailnet-gui-proxy.mjs
           node --check ops/migrate-pull-remote.mjs
+          ANSIBLE_CONFIG=infra/ansible.cfg ansible-playbook -i localhost, --syntax-check infra/host.yml infra/server.yml
 
       - name: ShellCheck ops and E2E scripts (errors only)
         run: shellcheck -S error ops/*.sh e2e/*.sh
