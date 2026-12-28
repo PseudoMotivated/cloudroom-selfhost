@@ -11,7 +11,7 @@ PROFILE="cloudroom-sandbox"
 CALLBACK_PORT="9860"
 POOL=""
 COW_POOL=""
-ROOT_SIZE="20GiB"
+ROOT_SIZE=""
 MEMORY_LIMIT="8GiB"
 CPU_LIMIT="4"
 PIDS_LIMIT="8192"
@@ -31,7 +31,7 @@ Options:
   --callback-port PORT       Host control-plane port allowed on gateway (default: 9860)
   --pool NAME                Storage pool for profile root disk (default: prefer btrfs/zfs, else first pool)
   --cow-pool NAME            Create/use a btrfs CoW storage pool (default source: /var/lib/cloudroom-lxd-btrfs)
-  --root-size SIZE           Per-sandbox rootfs quota on CoW pools (default: 20GiB; empty to disable)
+  --root-size SIZE           Per-sandbox rootfs quota on host CoW pools (optional; requires btrfs qgroups)
   --memory LIMIT             Profile memory limit (default: 8GiB)
   --cpu LIMIT                Profile CPU limit (default: 4)
   --pids LIMIT               Profile process limit (default: 8192)

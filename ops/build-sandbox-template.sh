@@ -8,7 +8,7 @@ set -euo pipefail
 BACKEND="lxd"
 NAME="cloudroom-sandbox"
 PROFILE="cloudroom-sandbox"
-IMAGE="images:ubuntu/24.04"
+IMAGE="ubuntu:24.04"
 CORE_BIN=""
 CORE_VERSION=""
 INSTALL_GPU=0
@@ -25,7 +25,7 @@ Options:
   --backend lxd              Container runtime CLI (default: lxd)
   --name NAME                Golden template container name (default: cloudroom-sandbox)
   --profile NAME             LXC profile to attach (default: cloudroom-sandbox)
-  --image REF                Base image reference (default: images:ubuntu/24.04)
+  --image REF                Base image reference (default: ubuntu:24.04)
   --core-bin PATH            Path to prebuilt cloudroom Core binary (default: release download)
   --core-version X.Y.Z       Pin Core release version when downloading from GitHub
   --gpu                      Install CUDA userspace libraries (NVIDIA GPU passthrough)
