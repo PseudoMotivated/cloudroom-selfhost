@@ -558,13 +558,21 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
             vec![
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "mkdir -p /home/cloudroom-agent/.config/gh /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini/antigravity-cli /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi/agent /home/cloudroom-agent/.config/cursor /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes /home/cloudroom-agent/.kimi-code/credentials /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.a0lite/config/.a0lite /home/cloudroom-agent/.omp/agent /var/lib/cloudroom/history".to_owned(),
+                "cd /home/cloudroom-agent && \
+                 install -d -m 0700 -o cloudroom-agent -g cloudroom-agent \
+                   .config .config/gh .config/cursor .codex .claude .gemini .gemini/antigravity-cli \
+                   .local .local/share .local/share/opencode .local/share/devin .pi .pi/agent \
+                   .hermes .kimi-code .kimi-code/credentials .agent-zero \
+                   .a0lite .a0lite/config .a0lite/config/.a0lite .omp .omp/agent && \
+                 install -d -m 0700 -o cloudroom -g cloudroom /var/lib/cloudroom/history".to_owned(),
             ],
             ExecOptions::default(),
         )
         .await;
     let mut pushed_any = false;
     for (name, val) in logins {
+        let decoded: Option<Value> = val.as_str().and_then(|raw| serde_json::from_str(raw).ok());
+        let payload = decoded.as_ref().unwrap_or(&val);
         let mut files: Vec<(String, String, &str)> = Vec::new();
         let (path, content): (&str, Option<String>) = match name.as_str() {
             "github" => {
@@ -592,7 +600,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
             "claude" => {
-                if let Some(obj) = val.as_object() {
+                if let Some(obj) = payload.as_object() {
                     if let Some(tok) = obj.get("token").and_then(Value::as_str) {
                         let plan = obj.get("plan").and_then(Value::as_str).unwrap_or("");
                         (
@@ -607,7 +615,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     } else {
                         (
                             "/home/cloudroom-agent/.claude/.credentials.json",
-                            serde_json::to_string(&val).ok(),
+                            serde_json::to_string(payload).ok(),
                         )
                     }
                 } else {
@@ -626,7 +634,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
             "antigravity" => {
-                if let Some(obj) = val.as_object() {
+                if let Some(obj) = payload.as_object() {
                     if let Some(cat) = obj
                         .get("catalog")
                         .and_then(Value::as_str)
@@ -651,7 +659,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                     } else {
                         (
                             "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
-                            serde_json::to_string(&val).ok(),
+                            serde_json::to_string(payload).ok(),
                         )
                     }
                 } else {
@@ -666,7 +674,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
             "hermes" | "devin" | "kimi" | "agent-zero" | "omp" | "a0lite" => {
-                files.extend(portable_login_files(&name, &val));
+                files.extend(portable_login_files(&name, payload));
                 ("", None)
             }
             _ => continue,
@@ -703,9 +711,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
 }
 
 // Match the portable file payloads in upstream gui's cloudroom/sandboxes.ts.
-fn portable_login_files(name: &str, value: &Value) -> Vec<(String, String, &'static str)> {
-    let decoded: Option<Value> = value.as_str().and_then(|raw| serde_json::from_str(raw).ok());
-    let payload = decoded.as_ref().unwrap_or(value);
+fn portable_login_files(name: &str, payload: &Value) -> Vec<(String, String, &'static str)> {
     let mut files = Vec::new();
     let mut add = |path: &str, content: &str| {
         if !content.trim().is_empty() {
