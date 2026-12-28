@@ -16,6 +16,29 @@ Internal engineering rules for working on `cloudroom-selfhost`. Keep these const
 - Expose the web UI privately over Tailscale via `tailnet-gui-proxy` (`127.0.0.1:39887` -> `127.0.0.1:39886`) and `tailscale serve --bg`, never `tailscale funnel`.
 - Run sandboxes unprivileged (`security.privileged=false`, `cloudroom-agent` without `sudo`) behind `cloudroom-sandbox-acl` (`cloudroom-br0`, `10.244.0.1/24`), with `security.acls` attached on the managed bridge.
 
+## Identity & Metadata Anti-Leak
+
+Invariant: every reachable commit object (author + committer) carries exactly:
+
+- `user.name`: `PseudoMotivated`
+- `user.email`: `122965701+PseudoMotivated@users.noreply.github.com`
+
+No personal email, legal name, host identifier, local path, or credential may enter commit headers, commit messages, or tracked blobs.
+
+`gh` is transport/API only; Git writes commit metadata from local config. Server-side rejection requires enabling **Keep my email addresses private** and **Block command line pushes that expose my email** in GitHub account settings.
+
+Pre-push gate (both commands must return empty stdout):
+
+```bash
+git log --format="%an <%ae> | %cn <%ce>" origin/main..HEAD \
+  | grep -vE '^PseudoMotivated <122965701\+PseudoMotivated@users\.noreply\.github\.com> \| PseudoMotivated <122965701\+PseudoMotivated@users\.noreply\.github\.com>$' || true
+git diff --cached -U0 | grep -E '^\+[^+]' \
+  | grep -Eo '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
+  | grep -vE 'noreply\.github\.com$|example\.(com|org|net)$' || true
+```
+
+On violation, amend/rewrite before pushing; do not patch forward with a second commit.
+
 ## Upstream Fidelity & Auth
 
 - **No custom OAuth flows** for GitHub or third-party agent harnesses (Antigravity, Codex, Claude). Mirror upstream Cloudroom's native login flows (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry` + `agy models`, OpenAI Device Code flow for Codex, standard OAuth/API key files for Claude).
