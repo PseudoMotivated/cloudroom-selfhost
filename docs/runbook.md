@@ -8,7 +8,7 @@ Runbook for provisioning an Ubuntu 24.04 host (or dedicated unprivileged LXD ser
 Tailnet (HTTPS via tailscale serve)
   └── cloudroom-tailnet-proxy (127.0.0.1:39887, caller-proof HTTP/WS proxy)
         └── cloudroom-gui.service (127.0.0.1:39886, upstream Cloudroom GUI)
-              └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge)
+              └── cloudroom-bridge.service (/opt/cloudroom/cloudroom-stdb-bridge)
                     ├── SpacetimeDB (127.0.0.1:3000, db=cloudroom, loopback only)
                     ├── LXD Unix socket (core.https_address unset)
                     └── CoW Sandboxes on cloudroom-br0 (10.244.0.1/24, ACL-isolated)
@@ -93,56 +93,6 @@ A standalone installation can keep its current layout and run `infra/server.yml`
 
 ---
 
-## Provisioning Steps (Manual / Standalone Host)
-
-### 1. Create isolated LXD bridge, ACL, and profile
-
-```bash
-sudo bash ops/setup-lxc-network.sh
-```
-
-Dry-run first with `--dry-run`. Defaults:
-- Bridge: `cloudroom-br0` (`10.244.0.1/24`, IPv4 NAT, IPv6 disabled)
-- ACL: `cloudroom-sandbox-acl`
-- Profile: `cloudroom-sandbox` (`security.privileged=false`, `security.nesting=true`, `limits.memory=8GiB`, `limits.cpu=4`, `limits.processes=8192`)
-
-### 2. Build the golden template container
-
-```bash
-# Downloads latest upstream davidondrej/cloudroom core-v release with SHA-256 verification:
-sudo bash ops/build-sandbox-template.sh
-
-# Optional NVIDIA GPU CUDA userspace passthrough:
-sudo bash ops/build-sandbox-template.sh --gpu
-```
-
-### 3. Build or download control-plane artifacts & configure host services
-
-```bash
-# Build locally (requires rustc >= 1.97 + wasm32-unknown-unknown target):
-bash ops/build-all.sh
-
-# Provision systemd services + publish SpacetimeDB module:
-sudo bash ops/setup-host.sh --publish-stdb
-```
-
-To upgrade an existing `cloudroom-server` LXD container directly from a GitHub Release without compiling Rust locally:
-
-```bash
-bash ops/deploy-server.sh --from-release latest
-```
-
-### 4. Apply minimal bootstrap patch to upstream Cloudroom GUI (optional web UI)
-
-```bash
-git clone https://github.com/davidondrej/cloudroom.git /opt/cloudroom-upstream
-git -C /opt/cloudroom-upstream apply /path/to/cloudroom-selfhost/patches/gui-selfhost-bootstrap.patch
-```
-
-Only 4 files (`+134/-4` lines) are touched in `gui/`; `core/` has **0 diff** against upstream.
-
----
-
 ## Read-Only Migration From Existing Cloudroom Machines
 
 Copy all threads, projects, environments, and events from your existing online Cloudroom machines without modifying or deleting anything at the source:
@@ -162,10 +112,14 @@ bash ops/consolidate-to-stdb.sh --db /var/lib/cloudroom-gui/cloudroom.db --batch
 
 ## End-to-End Verification
 
-Run the LXD end-to-end test suite across two LXD containers (`cr-e2e-server` and `cr-e2e-client`):
+Run the control-plane and template-promotion suite across two LXD containers (`cr-e2e-server` and `cr-e2e-client`):
 
 ```bash
 bash e2e/run-lxd-blackbox-e2e.sh
 ```
 
-Covers bootstrap auth, CoW LXD sandbox wake/resume/archive/delete, real `cloudroom-core` session execution, cross-sandbox relay, SpacetimeDB scheduled loops, Phase-2A SQLite consolidation, and in-place WASM republish + restart durability.
+Run the full appliance first-boot, release convergence, and volume-restore suite against a packaged release directory and outer CoW pool:
+
+```bash
+bash e2e/run-appliance-blackbox-e2e.sh ./dist <outer-lxd-pool>
+```

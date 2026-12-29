@@ -13,7 +13,7 @@ Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudro
 - **`patches/gui-selfhost-bootstrap.patch`** — Small patch for upstream `davidondrej/cloudroom` `gui/` enabling local self-hosted bootstrap and headless Codex device-code login.
 - **`plugin/`** — Optional Cloudroom plugin that mirrors local projects, threads, and events into SpacetimeDB.
 - **`infra/`** — Declarative Ansible playbooks (`host.yml`, `server.yml`, `release-manifest.yml`) for outer `cloudroom-server` container + persistent volume bootstrap and day-2 server convergence.
-- **`ops/`** — Host bootstrap wrapper, LXD bridge/ACL setup, sandbox template builder, atomic self-update (`--template`, `--plan`, `--apply`), Tailscale proxy, read-only migration scripts, and release deployment.
+- **`ops/`** — Host bootstrap wrapper, LXD bridge/ACL setup, sandbox template builder, atomic self-update (`--template`, `--plan`, `--apply`), Tailscale proxy, read-only migration scripts, and release packaging.
 - **`e2e/`** — End-to-end test suite across two LXD containers.
 
 For component details, state machines, API flows, and network boundaries, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -46,6 +46,10 @@ git checkout ui-custom
 bash ops/ui-patches.sh apply /path/to/cloudroom
 bash ops/ui-patches.sh export /path/to/cloudroom 01-my-change
 ```
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local verification and pull request guidelines, and [SECURITY.md](SECURITY.md) for trust boundaries and vulnerability reporting.
 
 ## License
 

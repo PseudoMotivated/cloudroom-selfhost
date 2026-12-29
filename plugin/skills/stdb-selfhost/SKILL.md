@@ -5,10 +5,10 @@ description: Inspect and sync the self-hosted SpacetimeDB control plane and LXC 
 
 # Self-Hosted SpacetimeDB Control Plane
 
-Use `room-cli stdb` to inspect or reconcile the local SpacetimeDB + Incus/LXD control plane (`cloudroom-stdb-bridge`):
+Use `room-cli stdb` to inspect or reconcile the local SpacetimeDB + LXD control plane (`cloudroom-stdb-bridge`):
 
 ```sh
-room-cli stdb status --json     # bridge, SpacetimeDB, and Incus/LXD health + counts
+room-cli stdb status --json     # bridge, SpacetimeDB, and LXD health + counts
 room-cli stdb sync --json       # force full project, thread, and event mirror to SpacetimeDB
 room-cli stdb sandboxes --json  # list LXC sandboxes tracked in SpacetimeDB
 room-cli stdb loops --json      # list SpacetimeDB-scheduled loops

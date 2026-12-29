@@ -86,15 +86,8 @@ fi
 
 detect_cli() {
   case "$BACKEND" in
-    incus) command -v incus >/dev/null || fail "incus CLI not found"; echo incus ;;
-    lxd)   command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
-    auto)
-      if command -v incus >/dev/null; then echo incus
-      elif command -v lxc >/dev/null; then echo lxc
-      else fail "neither incus nor lxc (LXD) CLI found"
-      fi
-      ;;
-    *) fail "invalid --backend: $BACKEND (expected auto, incus, or lxd)" ;;
+    lxd) command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
+    *) fail "invalid --backend: $BACKEND (only lxd is supported)" ;;
   esac
 }
 

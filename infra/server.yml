@@ -222,7 +222,7 @@
 
     - name: Install the updater watcher units
       ansible.builtin.copy:
-        src: "{{ cloudroom_repo_root }}/ops/systemd/{{ item }}"
+        src: "{{ cloudroom_repo_root }}/infra/systemd/{{ item }}"
         dest: "/etc/systemd/system/{{ item }}"
         owner: root
         group: root
