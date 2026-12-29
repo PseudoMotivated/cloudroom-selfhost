@@ -11,7 +11,7 @@
 
 - name: Validate the requested sandbox storage driver
   ansible.builtin.assert:
-    that: lxd_storage_driver == 'btrfs' or (lxd_storage_driver == 'dir' and allow_dir_pool | bool)
+    that: lxd_storage_driver in ['btrfs', 'zfs']
 
 - name: Preview creating the sandbox storage pool
   ansible.builtin.debug:
@@ -27,7 +27,7 @@
 
 - name: Validate the existing sandbox storage driver
   ansible.builtin.assert:
-    that: item.driver in ['btrfs', 'zfs'] or allow_dir_pool | bool
+    that: item.driver in ['btrfs', 'zfs']
   loop: "{{ storage_pools.stdout | from_json | selectattr('name', 'equalto', sandbox_pool) | list }}"
 
 - name: Render the sandbox isolation policy

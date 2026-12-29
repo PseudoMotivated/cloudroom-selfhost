@@ -39,6 +39,11 @@ tar -C "$REPO_ROOT" -cf - ops infra | lxc exec "$SERVER_CT" -- tar -C /var/tmp/e
 
 lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+  if ! lxc storage show cloudroom-btrfs >/dev/null 2>&1 && [ "$(stat -f -c %T /var/snap/lxd/common)" != "btrfs" ]; then
+    echo "E2E requires the cloudroom-btrfs storage pool or a btrfs filesystem at /var/snap/lxd/common" >&2
+    exit 1
+  fi
+
   if ! command -v ansible-playbook >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y -qq ansible-core >/dev/null
@@ -60,42 +65,46 @@ lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   git commit -q -am "e2e: remove DeepSeek Harness from the candidate"
   git checkout -q main
 
-  if ! lxc info cloudroom-sandbox >/dev/null 2>&1; then
-    active=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
-    lxc copy "$active" cloudroom-sandbox --instance-only
+  template_state=/var/lib/cloudroom-selfupdate/template-state.json
+  fixture_meta=$(lxc file pull cloudroom-sandbox/etc/cloudroom/template-meta.json -)
+  fixture_state=$(mktemp "${template_state}.XXXXXX")
+  trap "rm -f -- \"$fixture_state\"" EXIT
+  python3 - "$fixture_meta" > "$fixture_state" <<PY
+import json, sys
+
+meta = json.loads(sys.argv[1])
+active = {key: meta[key] for key in ("name", "builderSha", "coreVersion", "coreSha256", "gpu")}
+active["promotedAt"] = meta["builtAt"]
+print(json.dumps({"schemaVersion": 1, "pointer": {"active": active}}))
+PY
+  fixture_name=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state "$fixture_state")
+  if [ "$fixture_name" != "cloudroom-sandbox" ]; then
+    echo "Expected fixture template metadata to name cloudroom-sandbox, got: $fixture_name" >&2
+    exit 1
   fi
   systemctl stop cloudroom-selfupdate.path
-  rm -f /var/lib/cloudroom-selfupdate/template-state.json /var/lib/cloudroom-selfupdate/spec.json /var/lib/cloudroom-selfupdate/inbox/spec.json /var/lib/cloudroom-selfupdate/result.json
+  chmod 644 "$fixture_state"
+  mv -f "$fixture_state" "$template_state"
+  rm -f /var/lib/cloudroom-selfupdate/spec.json /var/lib/cloudroom-selfupdate/inbox/spec.json /var/lib/cloudroom-selfupdate/result.json
   for inst in $(lxc list --format=csv -c n | grep -E "^(cloudroom-sandbox-|room-canary-|room-thr-e2e-)" || true); do
     lxc delete --force "$inst" || true
   done
 
-  if lxc storage show cloudroom-btrfs >/dev/null 2>&1 || [ "$(stat -f -c %T /var/snap/lxd/common)" = "btrfs" ]; then
-    POOL_EXTRA="{\"allow_dir_pool\":false,\"lxd_cow_pool\":\"cloudroom-btrfs\"}"
-    LOCAL_YML="allow_dir_pool: false
-lxd_cow_pool: cloudroom-btrfs"
-  else
-    POOL_EXTRA="{\"allow_dir_pool\":true,\"lxd_cow_pool\":\"default\"}"
-    LOCAL_YML="allow_dir_pool: true
-lxd_cow_pool: default"
-  fi
-
   ANSIBLE_CONFIG=/var/tmp/e2e-selfhost-repo/infra/ansible.cfg \
     ansible-playbook -i localhost, -c local /var/tmp/e2e-selfhost-repo/infra/server.yml \
     -e cloudroom_repo_root=/var/tmp/e2e-selfhost-repo \
-    -e "$POOL_EXTRA"
+    -e lxd_cow_pool=cloudroom-btrfs
 
   cat > /etc/cloudroom-selfhost/self-update.conf <<EOF
 ALLOWED_REPOS="PseudoMotivated/cloudroom-selfhost"
 LOCAL_SELFHOST_REPO="/var/tmp/e2e-selfhost-repo"
 SANDBOX_PROFILE="cloudroom-sandbox"
-LEGACY_TEMPLATE_NAME="cloudroom-sandbox"
 TEMPLATE_BASE_IMAGE="ubuntu2404"
 TEMPLATE_CORE_BIN="/opt/cloudroom/cloudroom"
 TEMPLATE_CORE_INSTALL_DIR="/opt/cloudroom/install"
 STDB_DB="cloudroom"
 EOF
-  printf "%s\n" "$LOCAL_YML" > /etc/cloudroom-selfhost/local.yml
+  printf "%s\n" "lxd_cow_pool: cloudroom-btrfs" > /etc/cloudroom-selfhost/local.yml
   chmod 600 /etc/cloudroom-selfhost/self-update.conf
 
   /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom

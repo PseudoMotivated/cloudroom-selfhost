@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   StdbBridgeClient,
@@ -58,35 +57,31 @@ const DEFAULT_BRIDGE_URL = "http://127.0.0.1:9860";
 const RECONCILE_INTERVAL_MS = 60_000;
 const EVENT_BATCH_LIMIT = 100;
 
-function readPersistedDesktopToken(): string | null {
-  const envToken = process.env.CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN?.trim();
-  if (envToken) return envToken;
-  const candidates = [
-    process.env.CLOUDROOM_CONTROL_PLANE_DATA_DIR
-      ? join(process.env.CLOUDROOM_CONTROL_PLANE_DATA_DIR, "control-plane.json")
-      : "",
-    "/var/lib/cloudroom-selfhost/control-plane.json",
-    join(homedir(), ".local", "share", "cloudroom-selfhost", "control-plane.json"),
-    "/etc/cloudroom/control-plane.json",
-  ].filter(Boolean);
+function readPersistedDesktopToken(): string {
+  const path = join(
+    process.env.CLOUDROOM_CONTROL_PLANE_DATA_DIR || "/var/lib/cloudroom-selfhost",
+    "control-plane.json",
+  );
+  let contents: string;
+  try {
+    contents = readFileSync(path, "utf8");
+  } catch (cause) {
+    throw new Error(`Cannot read control-plane config at ${path}`, { cause });
+  }
 
-  for (const path of candidates) {
-    try {
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as { desktopToken?: string };
-      if (typeof parsed.desktopToken === "string" && parsed.desktopToken.trim().length >= 32) {
-        return parsed.desktopToken.trim();
-      }
-    } catch (error) {
-      const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
-      if (code === "ENOENT") continue;
-      console.warn("Failed to read or parse the control-plane config", {
-        path,
-        code,
-        error: error instanceof Error ? error.name : "Unknown error",
-      });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    throw new Error(`Malformed JSON in control-plane config at ${path}`);
+  }
+
+  if (parsed && typeof parsed === "object" && "desktopToken" in parsed) {
+    if (typeof parsed.desktopToken === "string" && parsed.desktopToken.trim().length >= 32) {
+      return parsed.desktopToken.trim();
     }
   }
-  return null;
+  throw new Error(`Control-plane config at ${path} requires a desktopToken of at least 32 characters`);
 }
 
 function extractArray(value: unknown, keys: string[]): Record<string, unknown>[] {
@@ -135,11 +130,11 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
       typeof cfg.bridgeUrl === "string" && cfg.bridgeUrl.trim()
         ? cfg.bridgeUrl.trim()
         : process.env.CLOUDROOM_WEBSITE_URL?.trim() || DEFAULT_BRIDGE_URL;
-    const token =
-      typeof cfg.desktopToken === "string" && cfg.desktopToken.trim()
-        ? cfg.desktopToken.trim()
-        : readPersistedDesktopToken();
-    return new StdbBridgeClient({ bridgeUrl, token: token ?? "" });
+    const configuredToken = typeof cfg.desktopToken === "string" ? cfg.desktopToken.trim() : "";
+    const token = configuredToken ||
+      process.env.CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN?.trim() ||
+      readPersistedDesktopToken();
+    return new StdbBridgeClient({ bridgeUrl, token });
   }
 
   async function syncThreadEvents(client: StdbBridgeClient, threadId: string): Promise<number> {
@@ -299,11 +294,11 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
     async run(argv: string[]) {
       const sub = argv[0] ?? "status";
       const asJson = argv.includes("--json");
-      const client = await getClient();
-      if (!client) {
-        return { exitCode: 1, stderr: "SpacetimeDB sync plugin is disabled in settings.\n" };
-      }
       try {
+        const client = await getClient();
+        if (!client) {
+          return { exitCode: 1, stderr: "SpacetimeDB sync plugin is disabled in settings.\n" };
+        }
         if (sub === "sync" || sub === "consolidate") {
           const stats = await reconcileAll();
           const out = asJson

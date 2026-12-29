@@ -27,7 +27,7 @@ Options:
   --acl NAME                 Network ACL name (default: cloudroom-sandbox-acl)
   --profile NAME             Sandbox profile name (default: cloudroom-sandbox)
   --callback-port PORT       Host control-plane port allowed on gateway (default: 9860)
-  --pool NAME                Storage pool for profile root disk (default: prefer btrfs/zfs, else first pool)
+  --pool NAME                CoW storage pool for profile root disk (default: first btrfs/zfs pool)
   --cow-pool NAME            Create/use a btrfs CoW storage pool (default source: /var/lib/cloudroom-lxd-btrfs)
   --root-size SIZE           Per-sandbox rootfs quota on host CoW pools (optional; requires btrfs qgroups)
   --memory LIMIT             Profile memory limit (default: 8GiB)
@@ -213,39 +213,31 @@ CLI=$(detect_cli)
 
 if [ -n "$COW_POOL" ]; then
   POOL="$COW_POOL"
-  if [ "$DRY_RUN" = 0 ] && ! $CLI storage show "$POOL" >/dev/null 2>&1; then
-    BTRFS_SRC="/var/lib/cloudroom-lxd-btrfs"
-    FS_TYPE=$(df -T /var/lib 2>/dev/null | awk 'NR==2 {print $2}')
-    if [ "$FS_TYPE" = "btrfs" ]; then
-      run mkdir -p "$BTRFS_SRC"
-      run "$CLI" storage create "$POOL" btrfs source="$BTRFS_SRC"
-    else
-      run "$CLI" storage create "$POOL" btrfs
-    fi
-  elif [ "$DRY_RUN" = 1 ]; then
-    run "$CLI" storage create "$POOL" btrfs source=/var/lib/cloudroom-lxd-btrfs
-  fi
 fi
 
+STORAGE_POOLS=$("$CLI" storage list --format=csv) || fail "could not list LXD storage pools"
 if [ -z "$POOL" ]; then
-  if [ "$DRY_RUN" = 1 ]; then
-    POOL="default"
+  POOL=$(awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' <<< "$STORAGE_POOLS")
+  [ -n "$POOL" ] || fail "no btrfs/zfs CoW storage pool found; pass --cow-pool cloudroom-btrfs"
+fi
+
+POOL_DRIVER=$(awk -F, -v pool="$POOL" '$1==pool {print $2; exit}' <<< "$STORAGE_POOLS")
+if [ -n "$COW_POOL" ] && [ -z "$POOL_DRIVER" ]; then
+  BTRFS_SRC="/var/lib/cloudroom-lxd-btrfs"
+  FS_TYPE=$(df -T /var/lib | awk 'NR==2 {print $2}')
+  if [ "$FS_TYPE" = "btrfs" ]; then
+    run mkdir -p "$BTRFS_SRC"
+    run "$CLI" storage create "$POOL" btrfs source="$BTRFS_SRC"
   else
-    POOL=$($CLI storage list --format=csv | awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' || true)
-    [ -n "$POOL" ] || POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
-    [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
+    run "$CLI" storage create "$POOL" btrfs
   fi
+  POOL_DRIVER=btrfs
+fi
+if [[ "$POOL_DRIVER" != "btrfs" && "$POOL_DRIVER" != "zfs" ]]; then
+  fail "storage pool '$POOL' uses '$POOL_DRIVER'; CoW btrfs or zfs is required"
 fi
 
-POOL_DRIVER=""
-if [ "$DRY_RUN" = 0 ]; then
-  POOL_DRIVER=$($CLI storage list --format=csv | awk -F, -v p="$POOL" '$1==p {print $2; exit}' || true)
-  if [ "$POOL_DRIVER" = "dir" ]; then
-    echo "WARN: storage pool '$POOL' uses 'dir' (full copies, no CoW deltas). Re-run with --cow-pool cloudroom-btrfs on btrfs." >&2
-  fi
-fi
-
-echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=${POOL_DRIVER:-unknown})"
+echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=$POOL_DRIVER)"
 
 if [ "$DRY_RUN" = 0 ] && $CLI network show "$BRIDGE" >/dev/null 2>&1; then
   echo "Bridge $BRIDGE already exists; reconciling key settings..."
@@ -298,7 +290,7 @@ if [ "$DRY_RUN" = 0 ] && $CLI profile device show "$PROFILE" | grep -q '^root:';
 else
   run "$CLI" profile device add "$PROFILE" root disk path=/ pool="$POOL"
 fi
-if [ -n "$ROOT_SIZE" ] && [[ "$POOL_DRIVER" == "btrfs" || "$POOL_DRIVER" == "zfs" || "$DRY_RUN" = 1 ]]; then
+if [ -n "$ROOT_SIZE" ]; then
   run "$CLI" profile device set "$PROFILE" root size="$ROOT_SIZE"
 fi
 
