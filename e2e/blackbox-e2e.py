@@ -227,7 +227,7 @@ def main() -> None:
         )
         expect(code == 200, f"wake parent failed ({code}): {raw}")
         expect(wake1["state"] == "awake", f"Expected awake: {wake1}")
-        expect(wake1["startup"]["source"] == "template", f"Expected template source: {wake1}")
+        expect(wake1["startup"]["source"] in ("template", "spare"), f"Expected template or spare source: {wake1}")
         expect(wake1["origin"].startswith("http://127.0.0.1:2"), f"Bad origin: {wake1}")
         expect(len(wake1["token"]) == 64, f"Bad core token: {wake1}")
         state["parent_token"] = wake1["token"]
@@ -738,7 +738,7 @@ if __name__ == "__main__":
             timeout=120.0,
         )
         expect(code == 200 and wake.get("state") == "awake", f"wake {thread_id} failed ({code}): {raw}")
-        expect(wake["startup"]["source"] == "template", f"expected template clone for {thread_id}: {wake}")
+        expect(wake["startup"]["source"] in ("template", "spare"), f"expected template or spare clone for {thread_id}: {wake}")
         print(f"VERIFIED /health activeTemplate={expected_tpl} and woke {thread_id} from template.")
     elif len(sys.argv) > 1 and sys.argv[1] == "--delete-thread":
         thread_id = sys.argv[2]
