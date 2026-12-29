@@ -12,7 +12,8 @@ use tokio::net::TcpListener;
 use crate::client::{LxcClient, LxcRequestOptions, RequestBody, encode_uri_component};
 use crate::error::LxcError;
 use crate::types::{
-    CreateMachineOptions, CreateSandboxOptions, SandboxBootstrap, SandboxState, SandboxSummary,
+    CreateCanaryOptions, CreateMachineOptions, CreateSandboxOptions, InstanceConfig,
+    SandboxBootstrap, SandboxState, SandboxSummary,
 };
 
 use self::env::{LxcInstance, extract_core_port, has_gpu_device, is_cloudroom_sandbox, map_state};
@@ -41,6 +42,21 @@ fn is_graceful_stop_timeout(err: &LxcError) -> bool {
         }
         _ => false,
     }
+}
+
+fn validate_instance_name(name: &str) -> Result<(), LxcError> {
+    if name.len() > 63
+        || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(LxcError::InvalidInput(format!(
+            "Invalid LXD instance name: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn sandbox_config(
@@ -149,7 +165,7 @@ impl LxcSandboxDriver {
     }
 
     async fn inspect(&self, name: &str) -> Result<Option<LxcInstance>, LxcError> {
-        validate_sandbox_name(name)?;
+        validate_instance_name(name)?;
         let path = format!("/1.0/instances/{}", encode_uri_component(name));
         match self
             .client
@@ -224,6 +240,21 @@ impl LxcSandboxDriver {
         Ok(out)
     }
 
+    pub async fn list_with_config(&self) -> Result<Vec<InstanceConfig>, LxcError> {
+        self.client
+            .sync(
+                Method::GET,
+                "/1.0/instances?recursion=1",
+                LxcRequestOptions::default(),
+            )
+            .await?
+            .ok_or_else(|| LxcError::Api {
+                message: "Instance list response did not contain metadata".to_owned(),
+                status: 200,
+                error_code: None,
+            })
+    }
+
     pub async fn status(&self, name: &str) -> Result<SandboxState, LxcError> {
         Ok(match self.inspect(name).await? {
             Some(instance) => map_state(instance.status.as_deref()),
@@ -232,6 +263,7 @@ impl LxcSandboxDriver {
     }
 
     pub async fn get_core_port(&self, name: &str) -> Result<Option<u16>, LxcError> {
+        validate_sandbox_name(name)?;
         Ok(self
             .inspect(name)
             .await?
@@ -284,8 +316,15 @@ impl LxcSandboxDriver {
         if let Some(cb_port) = options.callback_port.filter(|&p| p > 0) {
             devices.insert("core-callback".to_owned(), instance_proxy(cb_port));
         }
-        self.clone_template(name, options.template, options.profiles, config, devices)
-            .await?;
+        self.clone_template(
+            name,
+            options.template,
+            options.profiles,
+            config,
+            devices,
+            false,
+        )
+        .await?;
 
         let init_result = async {
             if let Some(env) = serialized_env {
@@ -349,8 +388,15 @@ impl LxcSandboxDriver {
         );
         devices.insert("core-api".to_owned(), json!({ "type": "none" }));
 
-        self.clone_template(name, options.template, options.profiles, config, devices)
-            .await?;
+        self.clone_template(
+            name,
+            options.template,
+            options.profiles,
+            config,
+            devices,
+            false,
+        )
+        .await?;
 
         let init_result = async {
             match self.pull_file(name, CORE_ENV_PATH).await {
@@ -365,6 +411,53 @@ impl LxcSandboxDriver {
         Ok(name.to_owned())
     }
 
+    pub async fn create_canary(
+        &self,
+        name: &str,
+        opts: CreateCanaryOptions,
+    ) -> Result<(), LxcError> {
+        validate_sandbox_name(name)?;
+        validate_instance_name(&opts.template)?;
+        if opts.profile.trim().is_empty() || opts.callback_port == 0 {
+            return Err(LxcError::InvalidInput(
+                "Canary requires a profile and a nonzero callback port".to_owned(),
+            ));
+        }
+
+        let config = Map::from_iter([
+            ("security.privileged".to_owned(), json!("false")),
+            ("security.nesting".to_owned(), json!("true")),
+            ("user.cloudroom.canary".to_owned(), json!("true")),
+        ]);
+        let devices = Map::from_iter([(
+            "core-callback".to_owned(),
+            instance_proxy(opts.callback_port),
+        )]);
+        self.clone_template(
+            name,
+            opts.template,
+            vec![opts.profile],
+            config,
+            devices,
+            true,
+        )
+        .await?;
+        let init_result = async {
+            self.push_file(
+                name,
+                CORE_ENV_PATH,
+                opts.core_env,
+                Some(CORE_ENV_MODE),
+                Some(0),
+                Some(0),
+            )
+            .await?;
+            self.start(name).await
+        }
+        .await;
+        self.finish_create(name, init_result).await
+    }
+
     async fn clone_template(
         &self,
         name: &str,
@@ -372,6 +465,7 @@ impl LxcSandboxDriver {
         profiles: Vec<String>,
         config: Map<String, Value>,
         devices: Map<String, Value>,
+        ephemeral: bool,
     ) -> Result<(), LxcError> {
         let mut body = Map::new();
         body.insert("name".to_owned(), Value::String(name.to_owned()));
@@ -384,6 +478,7 @@ impl LxcSandboxDriver {
                 "instance_only": true,
             }),
         );
+        body.insert("ephemeral".to_owned(), Value::Bool(ephemeral));
         body.insert("config".to_owned(), Value::Object(config));
         body.insert("devices".to_owned(), Value::Object(devices));
         if !profiles.is_empty() {
@@ -462,38 +557,30 @@ impl LxcSandboxDriver {
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), LxcError> {
-        validate_sandbox_name(name)?;
         if self.status(name).await? == SandboxState::Missing {
             return Ok(());
         }
-        self.stop(name, true).await?;
         let path = format!("/1.0/instances/{}", encode_uri_component(name));
-        match self
-            .client
-            .async_operation::<Value>(Method::DELETE, &path, LxcRequestOptions::default(), None)
-            .await
+        let state_path = format!("{path}/state");
+        self.send_stop_state(&state_path, true).await?;
+        let delete = || {
+            self.client.async_operation::<Value>(
+                Method::DELETE,
+                &path,
+                LxcRequestOptions::default(),
+                None,
+            )
+        };
+        let mut result = delete().await;
+        if matches!(&result, Err(LxcError::Api { message, .. })
+            if message.to_ascii_lowercase().contains("instance is running"))
         {
+            self.send_stop_state(&state_path, true).await?;
+            result = delete().await;
+        }
+        match result {
             Ok(_) => Ok(()),
             Err(err) if err.is_not_found() => Ok(()),
-            Err(LxcError::Api { ref message, .. })
-                if message.to_ascii_lowercase().contains("instance is running") =>
-            {
-                self.stop(name, true).await?;
-                match self
-                    .client
-                    .async_operation::<Value>(
-                        Method::DELETE,
-                        &path,
-                        LxcRequestOptions::default(),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    Err(err) if err.is_not_found() => Ok(()),
-                    Err(err) => Err(err),
-                }
-            }
             Err(err) => Err(err),
         }
     }

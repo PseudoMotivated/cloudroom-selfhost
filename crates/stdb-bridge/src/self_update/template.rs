@@ -1,24 +1,26 @@
-use super::runner::{env_path, executable, port};
+use super::runner::{env_path, port};
 use super::{ApplyResult, Update};
-use crate::state_cli::read_template_state;
+use crate::state_cli::{lxd_runtime, now_template_stamp, read_template_state};
+use cloudroom_lxc_driver::{CreateCanaryOptions, InstanceConfig, LxcSandboxDriver, SandboxState};
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureStage, CandidateOutcome, SemVer, Sha256Hex, TemplateName, UpdateOperation,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{self, Stdio};
+use std::path::Path;
+use std::process;
+use tokio::runtime::Runtime;
 
 pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
     if let Some(state) = read_template_state(&update.paths.template_state)?
         && let Some(CandidateOutcome::Promoted { request_id, .. }) = state.last_candidate
         && request_id == update.spec.id
     {
-        prune_interrupted(update, &lxc_path(update)?)?;
+        let (runtime, driver) = lxd_runtime(None)?;
+        runtime.block_on(prune_interrupted(update, &driver))?;
         return Ok("Sandbox template was already promoted by this request".to_owned());
     }
     let source = update.stage.join("selfhost");
@@ -43,7 +45,7 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
 }
 
 pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
-    let lxc = lxc_path(update)?;
+    let (runtime, driver) = lxd_runtime(None)?;
     let state = read_template_state(&update.paths.template_state)?
         .ok_or_else(|| "no template-state.json exists to roll back".to_owned())?;
     if let Some(CandidateOutcome::RolledBack {
@@ -62,9 +64,10 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
         .previous()
         .ok_or_else(|| "no previous template generation recorded for rollback".to_owned())?;
     let name = previous.name.as_str();
-    if !update
-        .runner
-        .quiet(update.runner.command(&lxc).args(["info", name]))
+    if runtime
+        .block_on(driver.status(name))
+        .map_err(|error| error.to_string())?
+        == SandboxState::Missing
     {
         return Err(format!(
             "previous template container '{name}' no longer exists in LXD"
@@ -83,8 +86,8 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
 
 pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResult<String> {
     let port = port("CLOUDROOM_BRIDGE_PORT", 9860)?;
-    let lxc = lxc_path(update)?;
-    prune_interrupted(update, &lxc)?;
+    let (runtime, driver) = lxd_runtime(None)?;
+    runtime.block_on(prune_interrupted(update, &driver))?;
     let inputs = TemplateInputs::load(update)?;
     if inputs.pinned
         && let Some(state) = read_template_state(&update.paths.template_state)?
@@ -102,17 +105,12 @@ pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResu
     }
 
     let short = &update.resolved_sha[..8];
-    let stamp = update
-        .runner
-        .capture(update.runner.command("date").args(["-u", "+%Y%m%d%H%M%S"]))?;
+    let stamp = now_template_stamp();
     let candidate = Candidate {
         update,
-        lxc: &lxc,
-        name: format!(
-            "cloudroom-sandbox-{short}-{}-{}",
-            stamp.trim(),
-            process::id()
-        ),
+        runtime: &runtime,
+        driver: &driver,
+        name: format!("cloudroom-sandbox-{short}-{stamp}-{}", process::id()),
         canary: format!("room-canary-{short}-{}", process::id()),
     };
     if let Err(error) = candidate.build_and_verify(source, &inputs, port) {
@@ -122,37 +120,13 @@ pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResu
     Ok(inputs.core_version)
 }
 
-fn lxc_path(update: &Update<'_>) -> ApplyResult<PathBuf> {
-    let path = update
-        .runner
-        .find("lxc")
-        .unwrap_or_else(|| PathBuf::from("/snap/bin/lxc"));
-    if !executable(&path) {
-        return Err("lxc (LXD) CLI not found".to_owned());
-    }
-    Ok(path)
-}
-
-#[derive(Deserialize)]
-struct Instance {
-    name: String,
-    config: BTreeMap<String, String>,
-}
-
-fn prune_interrupted(update: &Update<'_>, lxc: &Path) -> ApplyResult<()> {
-    let raw = update
-        .runner
-        .capture(
-            update
-                .runner
-                .command(lxc)
-                .args(["query", "/1.0/instances?recursion=1"]),
-        )
-        .map_err(|_| "could not identify interrupted template builds".to_owned())?;
-    let instances: Vec<Instance> = serde_json::from_str(&raw)
+async fn prune_interrupted(update: &Update<'_>, driver: &LxcSandboxDriver) -> ApplyResult<()> {
+    let instances = driver
+        .list_with_config()
+        .await
         .map_err(|error| format!("could not identify interrupted template builds: {error}"))?;
     let state = read_template_state(&update.paths.template_state)?;
-    for Instance { name, config } in instances {
+    for InstanceConfig { name, config } in instances {
         let name = name.as_str();
         let candidate = name.starts_with("cloudroom-sandbox-")
             && config
@@ -171,10 +145,9 @@ fn prune_interrupted(update: &Update<'_>, lxc: &Path) -> ApplyResult<()> {
         });
         if (candidate || canary) && !keep {
             TemplateName::new(name).map_err(|error| error.to_string())?;
-            update
-                .runner
-                .run(update.runner.command(lxc).args(["delete", "--force", name]))
-                .map_err(|_| format!("could not remove interrupted template instance {name}"))?;
+            driver.delete(name).await.map_err(|error| {
+                format!("could not remove interrupted template instance {name}: {error}")
+            })?;
         }
     }
     Ok(())
@@ -257,7 +230,8 @@ struct Metadata {
 
 struct Candidate<'a, 'update> {
     update: &'a Update<'update>,
-    lxc: &'a Path,
+    runtime: &'a Runtime,
+    driver: &'a LxcSandboxDriver,
     name: String,
     canary: String,
 }
@@ -299,6 +273,7 @@ impl Candidate<'_, '_> {
         let meta_file = update.stage.join("template-meta.json");
         let mut build = runner.command("bash");
         build
+            .env("LXD_SOCKET", self.driver.socket_path())
             .arg(builder)
             .args([
                 "--backend",
@@ -342,9 +317,8 @@ impl Candidate<'_, '_> {
             fail_build("template metadata missing coreVersion/coreSha256".to_owned())
         })?;
 
-        let port = port.to_string();
         let env_file = update.stage.join("canary-core.env");
-        self.launch(&env_file, &port).map_err(|error| {
+        self.launch(&env_file, port).map_err(|error| {
             self.record_failure(
                 CandidateFailureStage::CanaryLaunch,
                 error,
@@ -368,10 +342,10 @@ impl Candidate<'_, '_> {
                 "--canary-name",
                 &self.canary,
                 "--callback-port",
-                &port,
+                &port.to_string(),
             ])
-            .arg("--lxc")
-            .arg(self.lxc)
+            .arg("--lxc-socket")
+            .arg(self.driver.socket_path())
             .arg("--token-file")
             .arg(env_file);
         if inputs.gpu {
@@ -395,55 +369,12 @@ impl Candidate<'_, '_> {
         Ok(())
     }
 
-    fn launch(&self, env_file: &Path, port: &str) -> ApplyResult<()> {
+    fn launch(&self, env_file: &Path, port: u16) -> ApplyResult<()> {
         let runner = &self.update.runner;
         runner.log(format_args!(
             "Launching ephemeral canary '{}' from '{}'...",
             self.canary, self.name
         ));
-        runner
-            .run(runner.command(self.lxc).args([
-                "copy",
-                &self.name,
-                &self.canary,
-                "--instance-only",
-                "--ephemeral",
-                "--profile",
-                &self.update.conf.sandbox_profile,
-                "-c",
-                "user.cloudroom.canary=true",
-            ]))
-            .map_err(|_| format!("failed to clone canary from {}", self.name))?;
-        runner
-            .run(runner.command(self.lxc).args([
-                "config",
-                "set",
-                &self.canary,
-                "security.privileged=false",
-                "security.nesting=true",
-                "user.cloudroom.canary=true",
-            ]))
-            .map_err(|_| "failed to configure canary container".to_owned())?;
-        let callback = format!("tcp:127.0.0.1:{port}");
-        let mut proxy = runner.command(self.lxc);
-        proxy
-            .args([
-                "config",
-                "device",
-                "add",
-                &self.canary,
-                "core-callback",
-                "proxy",
-                "bind=instance",
-                &format!("listen={callback}"),
-                &format!("connect={callback}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(runner.output()?);
-        if !proxy.status().is_ok_and(|status| status.success()) {
-            return Err("failed to attach the Core callback proxy".to_owned());
-        }
-
         let mut token = [0; 32];
         SystemRandom::new()
             .fill(&mut token)
@@ -456,30 +387,22 @@ impl Candidate<'_, '_> {
             .mode(0o600)
             .open(env_file)
             .map_err(|error| format!("creating canary core.env: {error}"))?;
-        writeln!(
-            file,
-            "CLOUDROOM_TOKEN={token}\nCLOUDROOM_LISTEN=127.0.0.1:9840\nCLOUDROOM_STORE=canary_{short}\nCLOUDROOM_STATE_DIR=/var/lib/cloudroom/history\nCLOUDROOM_ACCOUNT_HOME=/home/cloudroom-agent\nCLOUDROOM_API_URL=http://127.0.0.1:{port}/api/core\nCLOUDROOM_LOCAL_HISTORY=1"
-        ).map_err(|error| format!("writing canary core.env: {error}"))?;
-        runner
-            .run(
-                runner
-                    .command(self.lxc)
-                    .args(["file", "push"])
-                    .arg(env_file)
-                    .args([
-                        &format!("{}/etc/cloudroom/core.env", self.canary),
-                        "--mode",
-                        "0640",
-                        "--uid",
-                        "0",
-                        "--gid",
-                        "0",
-                    ]),
-            )
-            .map_err(|_| "failed to push core.env into canary".to_owned())?;
-        runner
-            .run(runner.command(self.lxc).args(["start", &self.canary]))
-            .map_err(|_| "failed to start canary container".to_owned())
+        let core_env = format!(
+            "CLOUDROOM_TOKEN={token}\nCLOUDROOM_LISTEN=127.0.0.1:9840\nCLOUDROOM_STORE=canary_{short}\nCLOUDROOM_STATE_DIR=/var/lib/cloudroom/history\nCLOUDROOM_ACCOUNT_HOME=/home/cloudroom-agent\nCLOUDROOM_API_URL=http://127.0.0.1:{port}/api/core\nCLOUDROOM_LOCAL_HISTORY=1\n"
+        ).into_bytes();
+        file.write_all(&core_env)
+            .map_err(|error| format!("writing canary core.env: {error}"))?;
+        self.runtime
+            .block_on(self.driver.create_canary(
+                &self.canary,
+                CreateCanaryOptions {
+                    template: self.name.clone(),
+                    profile: self.update.conf.sandbox_profile.clone(),
+                    callback_port: port,
+                    core_env,
+                },
+            ))
+            .map_err(|error| format!("failed to launch canary: {error}"))
     }
 
     fn record_failure(
@@ -521,16 +444,15 @@ impl Candidate<'_, '_> {
     fn clean_up(&self) {
         let update = self.update;
         let delete = |name| {
-            update.runner.quiet(
+            if let Err(error) = self.runtime.block_on(self.driver.delete(name)) {
                 update
                     .runner
-                    .command(self.lxc)
-                    .args(["delete", "--force", name]),
-            )
+                    .log(format_args!("could not remove {name}: {error}"));
+            }
         };
         delete(&self.canary);
         if let Ok(state) = read_template_state(&update.paths.template_state)
-            && !state.is_some_and(|state| state.active_template_name().as_str() == self.name)
+            && state.is_none_or(|state| state.active_template_name().as_str() != self.name)
         {
             delete(&self.name);
         }

@@ -16,10 +16,7 @@ use crate::error::LxcError;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub const DEFAULT_SOCKET_CANDIDATES: &[&str] = &[
-    "/var/snap/lxd/common/lxd/unix.socket",
-    "/var/lib/lxd/unix.socket",
-];
+pub const DEFAULT_LXD_SOCKET: &str = "/var/snap/lxd/common/lxd/unix.socket";
 
 #[derive(Debug, Deserialize)]
 pub struct LxcApiEnvelope<T = serde_json::Value> {
@@ -149,42 +146,7 @@ fn is_unix_socket(path: &str) -> bool {
 }
 
 pub fn detect_socket() -> Result<String, LxcError> {
-    let read_env = |key| match std::env::var(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(LxcError::Config(format!("{key} must contain UTF-8 text")))
-        }
-    };
-    let env_socket = read_env("CLOUDROOM_LXC_SOCKET")?;
-    let env_backend = read_env("CLOUDROOM_LXC_BACKEND")?;
-
-    if let Some(raw) = non_empty_trimmed(env_backend.as_deref())
-        && !raw.eq_ignore_ascii_case("lxd")
-    {
-        return Err(LxcError::Config(format!(
-            "Invalid CLOUDROOM_LXC_BACKEND value {raw:?}: expected \"lxd\"."
-        )));
-    }
-
-    if let Some(socket) = non_empty_trimmed(env_socket.as_deref()) {
-        if is_unix_socket(socket) {
-            return Ok(socket.to_owned());
-        }
-        return Err(LxcError::NoSocket {
-            checked: socket.to_owned(),
-        });
-    }
-
-    for &cand_path in DEFAULT_SOCKET_CANDIDATES {
-        if is_unix_socket(cand_path) {
-            return Ok(cand_path.to_owned());
-        }
-    }
-
-    Err(LxcError::NoSocket {
-        checked: DEFAULT_SOCKET_CANDIDATES.join(", "),
-    })
+    LxcClient::resolve_socket(None)
 }
 
 fn extract_operation_id(operation_ref: &str) -> Result<String, LxcError> {
@@ -233,6 +195,40 @@ impl LxcClient {
             socket_path: socket_path.into(),
             default_timeout: DEFAULT_TIMEOUT,
         }
+    }
+
+    pub fn resolve_socket(override_path: Option<&str>) -> Result<String, LxcError> {
+        let read_env = |key| match std::env::var(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(LxcError::Config(format!("{key} must contain UTF-8 text")))
+            }
+        };
+        let env_backend = read_env("CLOUDROOM_LXC_BACKEND")?;
+
+        if let Some(raw) = non_empty_trimmed(env_backend.as_deref())
+            && !raw.eq_ignore_ascii_case("lxd")
+        {
+            return Err(LxcError::Config(format!(
+                "Invalid CLOUDROOM_LXC_BACKEND value {raw:?}: expected \"lxd\"."
+            )));
+        }
+
+        let env_socket = if override_path.is_none() {
+            read_env("CLOUDROOM_LXC_SOCKET")?
+        } else {
+            None
+        };
+        let socket = override_path
+            .or(env_socket.as_deref())
+            .unwrap_or(DEFAULT_LXD_SOCKET);
+        if !is_unix_socket(socket) {
+            return Err(LxcError::NoSocket {
+                checked: socket.to_owned(),
+            });
+        }
+        Ok(socket.to_owned())
     }
 
     pub fn auto() -> Result<Self, LxcError> {

@@ -1,6 +1,7 @@
 mod canary;
 
 use crate::stdb_client::{now_ms, unix_ms_to_iso8601};
+use cloudroom_lxc_driver::{LxcClient, LxcSandboxDriver};
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureRecord, CandidateFailureStage, GitRef, GitRepo, GitSha, NonEmptyText,
     RequestId, SemVer, TemplateName, TemplateRegistryState, UpdateOperation, UpdateOperationKind,
@@ -86,6 +87,25 @@ pub fn read_template_state(path: &Path) -> Result<Option<TemplateRegistryState>,
     let parsed: TemplateRegistryState = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid template state in {}: {e}", path.display()))?;
     Ok(Some(parsed))
+}
+
+pub(crate) fn lxd_runtime(
+    socket: Option<&str>,
+) -> Result<(tokio::runtime::Runtime, LxcSandboxDriver), String> {
+    let socket = LxcClient::resolve_socket(socket).map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not initialize LXD runtime: {error}"))?;
+    Ok((runtime, LxcSandboxDriver::new(socket)))
+}
+
+pub(crate) fn now_template_stamp() -> String {
+    unix_ms_to_iso8601(now_ms())
+        .split_once('.')
+        .expect("ISO8601 timestamp includes milliseconds")
+        .0
+        .replace(['-', 'T', ':'], "")
 }
 
 fn now_iso8601() -> NonEmptyText {
