@@ -4,6 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+MemoryMax={{ stdb_memory_max }}
+TasksMax={{ stdb_tasks_max }}
 Type=simple
 User={{ service_user }}
 Group={{ service_user }}

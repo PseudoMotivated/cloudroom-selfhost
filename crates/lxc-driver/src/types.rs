@@ -18,6 +18,12 @@ pub struct SandboxSummary {
     pub gpu_attached: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstanceConfig {
+    pub name: String,
+    pub config: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HostHealth {
     pub ok: bool,
@@ -53,6 +59,14 @@ pub struct CreateSandboxOptions {
     pub attach_gpu: bool,
     pub storage_pool: Option<String>,
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateCanaryOptions {
+    pub template: String,
+    pub profile: String,
+    pub callback_port: u16,
+    pub core_env: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]

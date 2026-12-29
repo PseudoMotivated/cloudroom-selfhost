@@ -1,6 +1,8 @@
 use super::{
-    lock_template_directory, now_iso8601, read_template_state, req_flag, write_json_atomic,
+    lock_template_directory, lxd_runtime, now_iso8601, read_template_state, req_flag,
+    write_json_atomic,
 };
+use cloudroom_lxc_driver::{ExecOptions, LxcSandboxDriver};
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureRecord, CandidateFailureStage, GitSha, NonEmptyText, RequestId, SemVer,
     Sha256Hex, TemplateGeneration, TemplateName, TemplatePromotionPhase,
@@ -9,8 +11,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 pub(super) fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), String> {
     let state_path = PathBuf::from(req_flag(kv, "state")?);
@@ -29,7 +31,9 @@ pub(super) fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Re
     if !canary_name.as_str().starts_with("room-canary-") {
         return Err("expected a disposable room-canary-* instance".to_owned());
     }
-    let lxc = req_flag(kv, "lxc")?;
+    if kv.contains_key("lxc") {
+        return Err("unsupported option --lxc; use --lxc-socket".to_owned());
+    }
     let token_file = req_flag(kv, "token-file")?;
     let callback_port = req_flag(kv, "callback-port")?
         .parse::<u16>()
@@ -51,24 +55,25 @@ pub(super) fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Re
         .begin_canary(generation, canary_name.clone())
         .map_err(|e| e.to_string())?;
 
+    let (runtime, driver) = lxd_runtime(kv.get("lxc-socket").map(String::as_str))?;
+    let canary = canary_name.as_str();
     if let Err((stage, reason)) =
-        verify_canary(lxc, canary_name.as_str(), token_file, callback_port)
+        runtime.block_on(verify_canary(&driver, canary, token_file, callback_port))
     {
-        if let Ok(journal) = Command::new(lxc)
-            .args([
-                "exec",
-                canary_name.as_str(),
-                "--",
-                "journalctl",
-                "-u",
-                "cloudroom.service",
-                "-n",
-                "40",
-                "--no-pager",
-            ])
-            .output()
-        {
-            eprintln!("{}", String::from_utf8_lossy(&journal.stdout));
+        let journal = [
+            "journalctl",
+            "-u",
+            "cloudroom.service",
+            "-n",
+            "40",
+            "--no-pager",
+        ];
+        if let Ok(output) = runtime.block_on(driver.exec(
+            canary,
+            journal.map(str::to_owned).to_vec(),
+            ExecOptions::default(),
+        )) {
+            eprintln!("{}", output.stdout());
         }
         let _template_lock = lock_template_directory(&state_path, true)?;
         if let TemplatePromotionPhase::Failed {
@@ -106,30 +111,15 @@ pub(super) fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Re
         .promote(read_template_state(&state_path)?, now_iso8601())
         .map_err(|e| e.to_string())?;
 
-    let deleted = Command::new(lxc)
-        .args(["delete", "--force", canary_name.as_str()])
-        .output()
-        .map_err(|err| err.to_string())?;
-    if !deleted.status.success() {
-        return Err(format!(
-            "could not delete canary {canary_name}: {}",
-            String::from_utf8_lossy(&deleted.stderr)
-        ));
-    }
+    runtime
+        .block_on(driver.delete(canary))
+        .map_err(|error| format!("could not delete canary {canary_name}: {error}"))?;
 
     write_json_atomic(&state_path, &next_state, 0o644)?;
-    if let Some(name) = &evicted {
-        match Command::new(lxc)
-            .args(["delete", "--force", name.as_str()])
-            .output()
-        {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => eprintln!(
-                "could not prune {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-            Err(err) => eprintln!("could not prune {name}: {err}"),
-        }
+    if let Some(name) = &evicted
+        && let Err(error) = runtime.block_on(driver.delete(name.as_str()))
+    {
+        eprintln!("could not prune {name}: {error}");
     }
 
     println!(
@@ -143,8 +133,8 @@ pub(super) fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Re
     Ok(())
 }
 
-fn verify_canary(
-    lxc: &str,
+async fn verify_canary(
+    driver: &LxcSandboxDriver,
     name: &str,
     token_file: &str,
     callback_port: u16,
@@ -154,18 +144,28 @@ fn verify_canary(
     };
 
     let exec = |args: &[&str]| {
-        Command::new(lxc)
-            .args(["exec", name, "--"])
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())
+        driver.exec(
+            name,
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ExecOptions::default(),
+        )
+    };
+    let systemd_timeout = || {
+        (
+            CanarySystemd,
+            "cloudroom.service did not become active in the canary".to_owned(),
+        )
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let output = exec(&["systemctl", "is-active", "cloudroom.service"])
-            .map_err(|e| (CanarySystemd, e))?;
-        let status = String::from_utf8_lossy(&output.stdout);
-        match status.trim() {
+        let output = timeout_at(
+            deadline,
+            exec(&["systemctl", "is-active", "cloudroom.service"]),
+        )
+        .await
+        .map_err(|_| systemd_timeout())?
+        .map_err(|error| (CanarySystemd, error.to_string()))?;
+        match output.stdout().trim() {
             "active" => break,
             "failed" => {
                 return Err((
@@ -173,13 +173,8 @@ fn verify_canary(
                     "cloudroom.service failed in the canary".to_owned(),
                 ));
             }
-            _ if Instant::now() >= deadline => {
-                return Err((
-                    CanarySystemd,
-                    "cloudroom.service did not become active in the canary".to_owned(),
-                ));
-            }
-            _ => std::thread::sleep(Duration::from_secs(1)),
+            _ if output.timed_out() || Instant::now() >= deadline => return Err(systemd_timeout()),
+            _ => sleep_until(deadline.min(Instant::now() + Duration::from_secs(1))).await,
         }
     }
 
@@ -189,31 +184,39 @@ fn verify_canary(
         .find_map(|line| line.strip_prefix("CLOUDROOM_TOKEN="))
         .ok_or_else(|| (CanaryCoreHealth, "canary token is missing".to_owned()))?;
     let auth = format!("Authorization: Bearer {token}");
+    let core_health_timeout = || {
+        (
+            CanaryCoreHealth,
+            "Core /v1/health did not report ready in the canary".to_owned(),
+        )
+    };
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
-        let output = exec(&[
-            "curl",
-            "-fsS",
-            "--max-time",
-            "3",
-            "-H",
-            &auth,
-            "http://127.0.0.1:9840/v1/health",
-        ])
-        .map_err(|e| (CanaryCoreHealth, e))?;
-        if output.status.success()
-            && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        let output = timeout_at(
+            deadline,
+            exec(&[
+                "curl",
+                "-fsS",
+                "--max-time",
+                "3",
+                "-H",
+                &auth,
+                "http://127.0.0.1:9840/v1/health",
+            ]),
+        )
+        .await
+        .map_err(|_| core_health_timeout())?
+        .map_err(|error| (CanaryCoreHealth, error.to_string()))?;
+        if output.exit_code() == Some(0)
+            && let Ok(body) = serde_json::from_str::<serde_json::Value>(output.stdout())
             && body.get("status").and_then(serde_json::Value::as_str) == Some("ready")
         {
             break;
         }
         if Instant::now() >= deadline {
-            return Err((
-                CanaryCoreHealth,
-                "Core /v1/health did not report ready in the canary".to_owned(),
-            ));
+            return Err(core_health_timeout());
         }
-        std::thread::sleep(Duration::from_secs(1));
+        sleep_until(deadline.min(Instant::now() + Duration::from_secs(1))).await;
     }
 
     let output = exec(&[
@@ -225,10 +228,11 @@ fn verify_canary(
         &auth,
         "http://127.0.0.1:9840/v1/capabilities?harness=codex",
     ])
-    .map_err(|e| (CanaryHarness, e))?;
-    let capabilities = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+    .await
+    .map_err(|error| (CanaryHarness, error.to_string()))?;
+    let capabilities = serde_json::from_str::<serde_json::Value>(output.stdout())
         .ok()
-        .filter(|_| output.status.success());
+        .filter(|_| output.exit_code() == Some(0));
     let harnesses = capabilities
         .as_ref()
         .and_then(|body| body["harnesses"].as_array())
@@ -278,17 +282,18 @@ fn verify_canary(
     }
 
     let url = format!("http://127.0.0.1:{callback_port}/health");
-    if !exec(&["curl", "-fsS", "--max-time", "5", &url])
-        .map_err(|e| (CanaryCallback, e))?
-        .status
-        .success()
+    if exec(&["curl", "-fsS", "--max-time", "5", &url])
+        .await
+        .map_err(|error| (CanaryCallback, error.to_string()))?
+        .exit_code()
+        != Some(0)
     {
         return Err((
             CanaryCallback,
             "control-plane callback did not respond in the canary".to_owned(),
         ));
     }
-    if !exec(&[
+    if exec(&[
         "runuser",
         "-u",
         "cloudroom-agent",
@@ -297,9 +302,10 @@ fn verify_canary(
         "-n",
         "true",
     ])
-    .map_err(|e| (CanaryAgentSudo, e))?
-    .status
-    .success()
+    .await
+    .map_err(|error| (CanaryAgentSudo, error.to_string()))?
+    .exit_code()
+        != Some(0)
     {
         return Err((
             CanaryAgentSudo,

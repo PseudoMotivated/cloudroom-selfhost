@@ -4,6 +4,8 @@ After=network-online.target cloudroom-bridge.service
 Wants=cloudroom-bridge.service
 
 [Service]
+MemoryMax={{ gui_memory_max }}
+TasksMax={{ gui_tasks_max }}
 User={{ service_user }}
 Group={{ service_user }}
 WorkingDirectory=/opt/cloudroom-gui
