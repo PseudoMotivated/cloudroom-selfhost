@@ -4,6 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import { unlink, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const LISTEN_HOST = (process.env.TAILNET_PROXY_LISTEN_HOST || "127.0.0.1").trim();
 const LISTEN_PORT = Number.parseInt(process.env.TAILNET_PROXY_LISTEN_PORT || "39887", 10);
@@ -21,6 +22,8 @@ const MAX_RETRY_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
+const shutdown = new AbortController();
+
 let cachedToken = null;
 let cachedAt = 0;
 let inFlightProof = null;
@@ -37,6 +40,7 @@ function checkTailscaleGate(headers) {
 }
 
 async function acquireCallerToken(forceRefresh = false) {
+  shutdown.signal.throwIfAborted();
   const now = Date.now();
   if (!forceRefresh && cachedToken && now - cachedAt < TOKEN_TTL_MS) {
     return cachedToken;
@@ -52,7 +56,7 @@ async function acquireCallerToken(forceRefresh = false) {
         host: UPSTREAM_URL.host,
       },
       body: "{}",
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
     });
     if (!startRes.ok) {
       throw new Error(`caller-proof start failed: HTTP ${startRes.status}`);
@@ -81,7 +85,7 @@ async function acquireCallerToken(forceRefresh = false) {
           host: UPSTREAM_URL.host,
         },
         body: JSON.stringify({ claim }),
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
       });
       if (!finishRes.ok) {
         throw new Error(`caller-proof finish failed: HTTP ${finishRes.status}`);
@@ -333,18 +337,41 @@ server.on("upgrade", async (req, clientSocket, head) => {
   }
 });
 
+async function acquireInitialCallerToken() {
+  const maxAttempts = 10;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await acquireCallerToken(false);
+      return;
+    } catch (err) {
+      if (shutdown.signal.aborted) return;
+      if (attempt === maxAttempts) {
+        console.warn(`[tailnet-gui-proxy] initial caller-proof deferred: ${err.message}`);
+        return;
+      }
+    }
+    await delay(1_000, undefined, { signal: shutdown.signal });
+  }
+}
+
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {
   console.log(
     `[tailnet-gui-proxy] listening on http://${LISTEN_HOST}:${LISTEN_PORT} -> ${UPSTREAM_RAW} (requireTsUser=${REQUIRE_TS_USER})`,
   );
-  acquireCallerToken(false).catch((err) => {
-    console.warn(`[tailnet-gui-proxy] initial caller-proof deferred: ${err.message}`);
+  acquireInitialCallerToken().catch((err) => {
+    if (!shutdown.signal.aborted) {
+      console.warn(`[tailnet-gui-proxy] initial caller-proof deferred: ${err.message}`);
+    }
   });
 });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
-    server.close(() => process.exit(0));
+    shutdown.abort();
+    server.close(async () => {
+      await inFlightProof?.catch(() => {});
+      process.exit(0);
+    });
     server.closeAllConnections?.();
     setTimeout(() => process.exit(0), 500).unref();
   });

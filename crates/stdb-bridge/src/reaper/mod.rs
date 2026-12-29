@@ -3,15 +3,16 @@ mod machines;
 pub use self::machines::{enforce_max_running_machines, reap_machines_once};
 
 use crate::AppState;
-use crate::stdb_client::{SandboxRecord, now_ms};
+use crate::stdb_client::{SandboxMachineRecord, SandboxRecord, now_ms};
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
     AutoDeletePolicy, DrainOutcome, ReaperAction, SandboxLifecycle, decide_reaper_action,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -183,12 +184,7 @@ pub async fn reap_sandboxes_once(state: &AppState) -> (usize, usize) {
 
         let now = now_ms();
         for rec in sandboxes {
-            let lock = {
-                let mut map = state.wake_locks.lock().await;
-                map.entry(rec.thread_id.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                    .clone()
-            };
+            let lock = wake_lock(state, rec.thread_id.clone()).await;
             let Ok(_guard) = lock.try_lock() else {
                 continue;
             };
@@ -223,58 +219,132 @@ pub async fn reap_sandboxes_once(state: &AppState) -> (usize, usize) {
     }
 
     let (mach_slept, mach_deleted) = reap_machines_once(state, idle_sleep_ms, auto_delete).await;
+    state
+        .wake_locks
+        .lock()
+        .await
+        .retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
     (slept + mach_slept, deleted + mach_deleted)
 }
 
+async fn wake_lock(state: &AppState, key: String) -> Arc<Mutex<()>> {
+    let mut map = state.wake_locks.lock().await;
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+enum WakeTarget<'a> {
+    Core(&'a str),
+    Machine(&'a str),
+}
+
+struct RunningSandboxes {
+    core: Vec<SandboxRecord>,
+    machines: Vec<SandboxMachineRecord>,
+}
+
+impl RunningSandboxes {
+    async fn load(state: &AppState) -> Result<Self, String> {
+        let core = state
+            .store
+            .list_sandboxes()
+            .await
+            .map_err(|e| e.to_string())?;
+        let machines = state
+            .store
+            .list_sandbox_machines()
+            .await
+            .map_err(|e| e.to_string())?;
+        let running: HashSet<_> = state
+            .driver
+            .list(None)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|instance| instance.status == SandboxState::Running)
+            .map(|instance| instance.name)
+            .collect();
+
+        Ok(Self {
+            core: core
+                .into_iter()
+                .filter(|rec| running.contains(&rec.sandbox_name))
+                .collect(),
+            machines: machines
+                .into_iter()
+                .filter(|rec| running.contains(&rec.sandbox_name))
+                .collect(),
+        })
+    }
+}
+
 pub async fn enforce_max_running(state: &AppState, exclude_thread: &str) {
+    enforce_running_limit(state, WakeTarget::Core(exclude_thread)).await;
+}
+
+async fn enforce_running_limit(state: &AppState, target: WakeTarget<'_>) {
     let max_running = state.config.sandbox_max_running;
     if max_running == 0 {
         return;
     }
 
-    let Ok(sandboxes) = state.store.list_sandboxes().await else {
-        return;
+    let RunningSandboxes {
+        mut core,
+        mut machines,
+    } = match RunningSandboxes::load(state).await {
+        Ok(running) => running,
+        Err(error) => {
+            warn!(%error, "reaper could not count running sandboxes and machines");
+            return;
+        }
     };
-
-    let mut running: Vec<SandboxRecord> = Vec::new();
-    for rec in sandboxes {
-        if rec.thread_id == exclude_thread {
-            continue;
-        }
-        if state
-            .driver
-            .status(&rec.sandbox_name)
-            .await
-            .unwrap_or(SandboxState::Missing)
-            == SandboxState::Running
-        {
-            running.push(rec);
-        }
-    }
-
-    if running.len() < max_running {
+    let mut remaining = core.len() + machines.len();
+    if remaining < max_running {
         return;
     }
 
-    running.sort_by_key(|r| r.updated_at_ms);
-    let mut remaining = running.len();
+    match target {
+        WakeTarget::Core(thread) => {
+            core.retain(|rec| rec.thread_id != thread);
+            evict_core(state, core, &mut remaining).await;
+            machines::evict_machines(state, machines, &mut remaining).await;
+        }
+        WakeTarget::Machine(key) => {
+            machines.retain(|rec| rec.launch_key != key);
+            machines::evict_machines(state, machines, &mut remaining).await;
+            evict_core(state, core, &mut remaining).await;
+        }
+    }
+}
+
+async fn evict_core(state: &AppState, mut running: Vec<SandboxRecord>, remaining: &mut usize) {
+    let max_running = state.config.sandbox_max_running;
+    running.sort_by_key(|rec| rec.updated_at_ms);
     for victim in running {
-        if remaining < max_running {
+        if *remaining < max_running {
             break;
         }
-        let lock = {
-            let mut map = state.wake_locks.lock().await;
-            map.entry(victim.thread_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let lock = wake_lock(state, victim.thread_id.clone()).await;
         let Ok(_guard) = lock.try_lock() else {
             continue;
         };
-        if try_sleep_sandbox(state, &victim).await {
-            remaining -= 1;
+        let Ok(Some(current)) = state.store.get_sandbox(&victim.thread_id).await else {
+            continue;
+        };
+        if current.sandbox_name != victim.sandbox_name
+            || current.updated_at_ms != victim.updated_at_ms
+            || !matches!(
+                state.driver.status(&current.sandbox_name).await,
+                Ok(SandboxState::Running)
+            )
+        {
+            continue;
+        }
+        if try_sleep_sandbox(state, &current).await {
+            *remaining -= 1;
             info!(
-                evicted_thread = %victim.thread_id,
+                evicted_thread = %current.thread_id,
                 max_running,
                 "LRU-slept idle sandbox to satisfy max_running cap"
             );

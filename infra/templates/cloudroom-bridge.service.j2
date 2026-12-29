@@ -4,6 +4,8 @@ After=network-online.target spacetimedb.service
 Wants=network-online.target spacetimedb.service
 
 [Service]
+MemoryMax={{ bridge_memory_max }}
+TasksMax={{ bridge_tasks_max }}
 Type=simple
 User={{ service_user }}
 Group={{ service_user }}
