@@ -1,0 +1,159 @@
+use cloudroom_selfhost_protocol::{LoopMode, LoopRunState};
+use spacetimedb::{ReducerContext, ScheduleAt, Table, TimeDuration, Timestamp};
+
+use super::{map_err, timestamp_to_ms, validate_non_empty};
+use crate::tables::{
+    AutomationLoop, LoopRunOutbox, LoopSchedule, automation_loop, loop_run_outbox, loop_schedule,
+};
+
+pub fn next_schedule_at(now: Timestamp, interval_secs: u64) -> Result<ScheduleAt, String> {
+    if interval_secs == 0 {
+        return Err("interval_secs must be greater than 0 to schedule a loop".into());
+    }
+    let micros = interval_secs
+        .checked_mul(1_000_000)
+        .and_then(|m| i64::try_from(m).ok())
+        .ok_or_else(|| format!("interval_secs overflow: {interval_secs}"))?;
+    let duration = TimeDuration::from_micros(micros);
+    let next_ts = now
+        .checked_add(duration)
+        .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
+    Ok(ScheduleAt::Time(next_ts))
+}
+
+fn clear_loop_schedules(ctx: &ReducerContext, loop_id: &str) {
+    let ids: Vec<u64> = ctx
+        .db
+        .loop_schedule()
+        .loop_id()
+        .filter(&loop_id.to_string())
+        .map(|row| row.scheduled_id)
+        .collect();
+    for scheduled_id in ids {
+        ctx.db.loop_schedule().scheduled_id().delete(&scheduled_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[spacetimedb::reducer]
+pub fn upsert_loop(
+    ctx: &ReducerContext,
+    loop_id: String,
+    project_id: String,
+    name: String,
+    schedule_json: String,
+    payload_json: String,
+    mode: LoopMode,
+) -> Result<(), String> {
+    validate_non_empty("loop_id", &loop_id).map_err(map_err)?;
+    validate_non_empty("project_id", &project_id).map_err(map_err)?;
+    validate_non_empty("name", &name).map_err(map_err)?;
+    let mode = mode.validate().map_err(map_err)?;
+
+    let next_schedule = match mode.active_interval_secs() {
+        Some(secs) => Some(next_schedule_at(ctx.timestamp, secs)?),
+        None => None,
+    };
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.automation_loop().loop_id().find(&loop_id) {
+        ctx.db.automation_loop().loop_id().update(AutomationLoop {
+            loop_id: loop_id.clone(),
+            project_id,
+            name,
+            schedule_json,
+            payload_json,
+            mode,
+            last_run_at_ms: existing.last_run_at_ms,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        });
+    } else {
+        ctx.db.automation_loop().insert(AutomationLoop {
+            loop_id: loop_id.clone(),
+            project_id,
+            name,
+            schedule_json,
+            payload_json,
+            mode,
+            last_run_at_ms: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+    }
+
+    clear_loop_schedules(ctx, &loop_id);
+    if let Some(scheduled_at) = next_schedule {
+        ctx.db.loop_schedule().insert(LoopSchedule {
+            scheduled_id: 0,
+            scheduled_at,
+            loop_id,
+        });
+    }
+    Ok(())
+}
+
+#[spacetimedb::reducer]
+pub fn delete_loop(ctx: &ReducerContext, loop_id: String) -> Result<(), String> {
+    validate_non_empty("loop_id", &loop_id).map_err(map_err)?;
+    clear_loop_schedules(ctx, &loop_id);
+    ctx.db.automation_loop().loop_id().delete(&loop_id);
+    Ok(())
+}
+
+#[spacetimedb::reducer]
+pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
+    let Some(loop_row) = ctx.db.automation_loop().loop_id().find(&arg.loop_id) else {
+        return;
+    };
+    let Some(interval_secs) = loop_row.mode.active_interval_secs() else {
+        return;
+    };
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    ctx.db.loop_run_outbox().insert(LoopRunOutbox {
+        id: 0,
+        loop_id: arg.loop_id.clone(),
+        fired_at_ms: now_ms,
+        state: LoopRunState::Pending,
+    });
+
+    ctx.db.automation_loop().loop_id().update(AutomationLoop {
+        last_run_at_ms: Some(now_ms),
+        updated_at_ms: now_ms,
+        ..loop_row
+    });
+
+    match next_schedule_at(ctx.timestamp, interval_secs) {
+        Ok(scheduled_at) => {
+            ctx.db.loop_schedule().insert(LoopSchedule {
+                scheduled_id: 0,
+                scheduled_at,
+                loop_id: arg.loop_id,
+            });
+        }
+        Err(err) => {
+            log::error!("failed to reschedule loop {}: {err}", arg.loop_id);
+        }
+    }
+}
+
+#[spacetimedb::reducer]
+pub fn ack_loop_run(
+    ctx: &ReducerContext,
+    id: u64,
+    next_state: LoopRunState,
+) -> Result<(), String> {
+    let existing = ctx
+        .db
+        .loop_run_outbox()
+        .id()
+        .find(&id)
+        .ok_or_else(|| "loop_run_not_found".to_string())?;
+    let transitioned = existing.state.transition(next_state).map_err(map_err)?;
+    ctx.db.loop_run_outbox().id().update(LoopRunOutbox {
+        state: transitioned,
+        ..existing
+    });
+    Ok(())
+}
