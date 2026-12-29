@@ -723,4 +723,52 @@ mod tests {
         let port = driver.allocate_port(&[20_001]).await.expect("allocate port");
         assert!(port >= 20_003);
     }
+
+    #[tokio::test]
+    async fn graceful_stop_timeout_falls_back_to_force_stop() {
+        let server = spawn_mock_server("stop-fallback", |req| match (req.method.as_str(), req.target.as_str()) {
+            ("PUT", "/1.0/instances/room-stuck/state") => {
+                let body: Value = serde_json::from_slice(&req.body).expect("stop json");
+                let op = if body["force"] == true {
+                    "/1.0/operations/op-force"
+                } else {
+                    "/1.0/operations/op-graceful"
+                };
+                MockResponse::json(202, json!({ "type": "async", "operation": op }))
+            }
+            ("GET", t) if t.starts_with("/1.0/operations/op-graceful/wait") => MockResponse::json(
+                200,
+                json!({
+                    "type": "sync",
+                    "metadata": {
+                        "id": "op-graceful",
+                        "status_code": 400,
+                        "err": "Failed shutting down instance, status is \"Running\": context deadline exceeded"
+                    }
+                }),
+            ),
+            ("GET", t) if t.starts_with("/1.0/operations/op-force/wait") => MockResponse::json(
+                200,
+                json!({ "type": "sync", "metadata": { "id": "op-force", "status_code": 200 } }),
+            ),
+            _ => MockResponse::json(404, json!({ "type": "error", "error": "not found", "error_code": 404 })),
+        })
+        .await;
+
+        let driver = LxcSandboxDriver::new(server.socket_path.to_string_lossy(), LxcBackendKind::Lxd);
+        driver
+            .stop("room-stuck", false)
+            .await
+            .expect("graceful timeout should fall back to force stop");
+
+        let recorded = server.requests.lock().await;
+        let stop_bodies: Vec<Value> = recorded
+            .iter()
+            .filter(|r| r.method == "PUT" && r.target == "/1.0/instances/room-stuck/state")
+            .map(|r| serde_json::from_slice(&r.body).expect("stop json"))
+            .collect();
+        assert_eq!(stop_bodies.len(), 2);
+        assert_eq!(stop_bodies[0]["force"], false);
+        assert_eq!(stop_bodies[1]["force"], true);
+    }
 }

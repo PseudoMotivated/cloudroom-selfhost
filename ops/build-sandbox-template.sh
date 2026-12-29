@@ -356,6 +356,8 @@ CapabilityBoundingSet=~
 EOF
   systemctl daemon-reload
   systemctl enable cloudroom.service
+  # Mask desktop removable-disk daemon that can stall headless container shutdown for 25-90s.
+  systemctl mask udisks2.service >/dev/null 2>&1 || true
 '
 
 if [ "$INSTALL_GPU" = 1 ]; then
