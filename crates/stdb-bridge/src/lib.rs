@@ -4,6 +4,7 @@ pub mod core_api;
 pub mod desktop;
 pub mod outbox;
 pub mod reaper;
+pub mod self_update;
 pub mod spare;
 pub mod state_cli;
 pub mod stdb_client;

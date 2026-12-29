@@ -2,6 +2,7 @@ use cloudroom_lxc_driver::{LxcSandboxDriver, SandboxDriver};
 use cloudroom_stdb_bridge::config::BridgeConfig;
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
 use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
+use cloudroom_stdb_bridge::self_update::run_self_update_apply;
 use cloudroom_stdb_bridge::state_cli::run_state_cli;
 use cloudroom_stdb_bridge::stdb_client::SpacetimeStore;
 use cloudroom_stdb_bridge::{AppState, build_router};
@@ -19,6 +20,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(err) = run_state_cli(&args[1..]) {
             eprintln!("cloudroom-stdb-bridge state error: {err}");
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(first) = args.first()
+        && first == "self-update-apply"
+    {
+        if let Err(err) = run_self_update_apply(&args[1..]) {
+            eprintln!("ERROR: {err}");
+            let code = err
+                .strip_prefix("self-update failed (exit ")
+                .and_then(|message| message.split_once(')'))
+                .and_then(|(code, _)| code.parse::<i32>().ok())
+                .unwrap_or(1);
+            std::process::exit(code);
         }
         return Ok(());
     }
