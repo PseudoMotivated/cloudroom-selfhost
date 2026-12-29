@@ -70,10 +70,20 @@ lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
     lxc delete --force "$inst" || true
   done
 
+  if lxc storage show cloudroom-btrfs >/dev/null 2>&1 || [ "$(stat -f -c %T /var/snap/lxd/common)" = "btrfs" ]; then
+    POOL_EXTRA="{\"allow_dir_pool\":false,\"lxd_cow_pool\":\"cloudroom-btrfs\"}"
+    LOCAL_YML="allow_dir_pool: false
+lxd_cow_pool: cloudroom-btrfs"
+  else
+    POOL_EXTRA="{\"allow_dir_pool\":true,\"lxd_cow_pool\":\"default\"}"
+    LOCAL_YML="allow_dir_pool: true
+lxd_cow_pool: default"
+  fi
+
   ANSIBLE_CONFIG=/var/tmp/e2e-selfhost-repo/infra/ansible.cfg \
     ansible-playbook -i localhost, -c local /var/tmp/e2e-selfhost-repo/infra/server.yml \
     -e cloudroom_repo_root=/var/tmp/e2e-selfhost-repo \
-    -e "{\"allow_dir_pool\":true,\"lxd_cow_pool\":\"default\"}"
+    -e "$POOL_EXTRA"
 
   cat > /etc/cloudroom-selfhost/self-update.conf <<EOF
 ALLOWED_REPOS="PseudoMotivated/cloudroom-selfhost"
@@ -85,10 +95,7 @@ TEMPLATE_CORE_BIN="/opt/cloudroom/cloudroom"
 TEMPLATE_CORE_INSTALL_DIR="/opt/cloudroom/install"
 STDB_DB="cloudroom"
 EOF
-  cat > /etc/cloudroom-selfhost/local.yml <<EOF
-allow_dir_pool: true
-lxd_cow_pool: default
-EOF
+  printf "%s\n" "$LOCAL_YML" > /etc/cloudroom-selfhost/local.yml
   chmod 600 /etc/cloudroom-selfhost/self-update.conf
 
   /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom
