@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 BOOTSTRAP_PATCH="$REPO_ROOT/patches/gui-selfhost-bootstrap.patch"
 UI_DIR="$REPO_ROOT/patches/ui"
 
@@ -44,7 +44,7 @@ case "$CMD" in
 
   check)
     REF=${1:-HEAD}
-    exec bash "$REPO_ROOT/ops/upstream-check.sh" --upstream-dir "$UP_DIR" --ref "$REF"
+    exec bash "$REPO_ROOT/ops/release/upstream-check.sh" --upstream-dir "$UP_DIR" --ref "$REF"
     ;;
 
   export)
