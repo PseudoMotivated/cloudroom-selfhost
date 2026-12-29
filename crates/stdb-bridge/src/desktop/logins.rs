@@ -149,7 +149,7 @@ pub(super) async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                  install -d -m 0700 -o cloudroom-agent -g cloudroom-agent \
                    .config .config/gh .config/cursor .codex .claude .gemini .gemini/antigravity-cli \
                    .local .local/share .local/share/opencode .local/share/devin .pi .pi/agent \
-                   .hermes .kimi-code .kimi-code/credentials .agent-zero \
+                   .hermes .kimi-code .kimi-code/credentials .agent-zero .openclaw \
                    .a0lite .a0lite/config .a0lite/config/.a0lite .omp .omp/agent && \
                  install -d -m 0700 -o cloudroom -g cloudroom /var/lib/cloudroom/history".to_owned(),
             ],
@@ -264,6 +264,10 @@ pub(super) async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 files.extend(portable_login_files(&name, payload));
                 ("", None)
             }
+            "openclaw" => {
+                files.extend(openclaw_login_files(payload, &val));
+                ("", None)
+            }
             _ => continue,
         };
         if let Some(text) = content.filter(|s| !s.is_empty()) {
@@ -289,12 +293,67 @@ pub(super) async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes/auth.json /home/cloudroom-agent/.hermes/.env /home/cloudroom-agent/.hermes/config.yaml /home/cloudroom-agent/.kimi-code /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.a0lite/config /home/cloudroom-agent/.omp/agent 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi /home/cloudroom-agent/.config /home/cloudroom-agent/.gitconfig /home/cloudroom-agent/.local/share/devin /home/cloudroom-agent/.hermes/auth.json /home/cloudroom-agent/.hermes/.env /home/cloudroom-agent/.hermes/config.yaml /home/cloudroom-agent/.kimi-code /home/cloudroom-agent/.agent-zero /home/cloudroom-agent/.openclaw /home/cloudroom-agent/.a0lite/config /home/cloudroom-agent/.omp/agent 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
                 ],
                 ExecOptions::default(),
             )
             .await;
     }
+}
+
+fn openclaw_login_files(payload: &Value, raw: &Value) -> Vec<(String, String, &'static str)> {
+    let mut files = Vec::new();
+    let mut add = |path: &str, content: String| {
+        if !content.trim().is_empty() {
+            files.push((
+                format!("/home/cloudroom-agent/.openclaw/{path}"),
+                content,
+                "0600",
+            ));
+        }
+    };
+    if let Some(text) = payload.as_str() {
+        let trimmed = text.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            && parsed.is_object()
+        {
+            return openclaw_login_files(&parsed, raw);
+        }
+        add("openclaw.json", text.to_owned());
+        return files;
+    }
+    if let Some(obj) = payload.as_object() {
+        let mut wrote = false;
+        for (field, path) in [
+            ("openclaw", "openclaw.json"),
+            ("config", "openclaw.json"),
+            ("openclaw.json", "openclaw.json"),
+            ("auth", "auth.json"),
+            ("auth.json", "auth.json"),
+            ("env", ".env"),
+            (".env", ".env"),
+        ] {
+            if let Some(value) = obj.get(field) {
+                let content = match value {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Object(_) | Value::Array(_) => serde_json::to_string(value).ok(),
+                    _ => None,
+                };
+                if let Some(content) = content {
+                    add(path, content);
+                    wrote = true;
+                }
+            }
+        }
+        if !wrote && let Ok(content) = serde_json::to_string(payload) {
+            add("openclaw.json", content);
+        }
+        return files;
+    }
+    if let Some(text) = raw.as_str() {
+        add("openclaw.json", text.to_owned());
+    }
+    files
 }
 
 fn portable_login_files(name: &str, payload: &Value) -> Vec<(String, String, &'static str)> {
