@@ -191,21 +191,17 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         sandbox.core_url.trim_end_matches('/'),
         percent_encode_segment(session_id)
     );
-    let text = prompt_text.trim().to_owned();
-    let body = if is_wake {
-        json!({
-            "request_id": request_id,
-            "action": "tell",
-            "kind": "wake",
-            "text": text
-        })
+    let trimmed = prompt_text.trim();
+    let text = if is_wake {
+        format!("[Wake: {}]\n{trimmed}", loop_rec.name)
     } else {
-        json!({
-            "request_id": request_id,
-            "action": "tell",
-            "text": text
-        })
+        trimmed.to_owned()
     };
+    let body = json!({
+        "request_id": request_id,
+        "action": "tell",
+        "text": text
+    });
 
     let max_attempts = if woke {
         state.wake_retry_count.max(1)

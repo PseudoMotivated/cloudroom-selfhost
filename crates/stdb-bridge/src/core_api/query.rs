@@ -271,11 +271,30 @@ pub(super) async fn handle_chat(
     let limit = limit.clamp(1, 10_000);
     let mut records: Vec<Value> = Vec::new();
     let mut more = false;
-    if let Some(rec) = &sandbox
-        && let Some(session) = rec.session_id().filter(|s| !s.is_empty())
-        && let Some(safe_session) = sanitize_segment(session)
-    {
-        match state.store.list_history_chunks(&rec.store_id, safe_session).await {
+    if let Some(rec) = &sandbox {
+        let explicit_session = query
+            .get("session")
+            .map(String::as_str)
+            .and_then(sanitize_segment);
+        let chunks = if let Some(safe_session) = explicit_session {
+            state
+                .store
+                .list_history_chunks(&rec.store_id, safe_session)
+                .await
+        } else if let Some(safe_session) = rec.session_id().and_then(sanitize_segment) {
+            match state
+                .store
+                .list_history_chunks(&rec.store_id, safe_session)
+                .await
+            {
+                Ok(found) if !found.is_empty() => Ok(found),
+                Ok(_) => state.store.list_history_chunks_by_store(&rec.store_id).await,
+                Err(err) => Err(err),
+            }
+        } else {
+            state.store.list_history_chunks_by_store(&rec.store_id).await
+        };
+        match chunks {
             Ok(chunks) => match super::history::decode_records(chunks, after, limit) {
                 Ok((decoded, has_more)) => {
                     records = decoded;

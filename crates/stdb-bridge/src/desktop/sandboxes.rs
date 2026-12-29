@@ -499,15 +499,16 @@ pub(super) async fn handle_sandboxes(
                     .await
                     .map_err(|e| e.to_string())?,
             };
-            let Some(sandbox) = sandbox else {
-                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Sandbox not found." })));
+            let store_id = match &sandbox {
+                Some(rec) => rec.store_id.clone(),
+                None => non_empty_str(body.get("store"))
+                    .unwrap_or_else(|| make_store_id(&thread_ref)),
             };
-            let session = non_empty_str(body.get("session"))
-                .or_else(|| sandbox.session_id().map(ToOwned::to_owned))
+            let explicit_session = non_empty_str(body.get("session"));
+            let session = explicit_session
+                .clone()
+                .or_else(|| sandbox.as_ref().and_then(|s| s.session_id().map(ToOwned::to_owned)))
                 .unwrap_or_default();
-            if session.is_empty() {
-                return Ok((StatusCode::OK, json!({ "records": [], "more": false })));
-            }
             let after = body
                 .get("after")
                 .and_then(Value::as_u64)
@@ -518,12 +519,28 @@ pub(super) async fn handle_sandboxes(
                 .and_then(Value::as_u64)
                 .or_else(|| body.get("limit").and_then(Value::as_str).and_then(|s| s.parse().ok()))
                 .unwrap_or(1000) as usize;
-            let store_id = sandbox.store_id.clone();
-            let chunks = state
-                .store
-                .list_history_chunks(&store_id, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            let chunks = if !session.is_empty() {
+                let found = state
+                    .store
+                    .list_history_chunks(&store_id, &session)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if found.is_empty() && explicit_session.is_none() {
+                    state
+                        .store
+                        .list_history_chunks_by_store(&store_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    found
+                }
+            } else {
+                state
+                    .store
+                    .list_history_chunks_by_store(&store_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
             match crate::core_api::history::decode_records(chunks, after, limit) {
                 Ok((records, more)) => Ok((StatusCode::OK, json!({ "records": records, "more": more }))),
                 Err(err) => Ok((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": err }))),

@@ -89,6 +89,18 @@ impl SpacetimeStore {
         rows.iter().map(row_to_chunk).collect()
     }
 
+    pub async fn list_history_chunks_by_store(
+        &self,
+        store_id: &str,
+    ) -> Result<Vec<HistoryChunk>, StoreError> {
+        let query = format!(
+            "SELECT * FROM history_chunk WHERE store_id = {}",
+            sql_quote(store_id)
+        );
+        let rows = self.sql(&query).await?;
+        rows.iter().map(row_to_chunk).collect()
+    }
+
     pub async fn list_loops(&self) -> Result<Vec<LoopRecord>, StoreError> {
         let rows = self.sql("SELECT * FROM automation_loop").await?;
         rows.iter().map(row_to_loop).collect()

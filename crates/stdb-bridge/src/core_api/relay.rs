@@ -102,13 +102,13 @@ async fn relay_access_allowed(
     };
     let settings: Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(_) => return true,
+        Err(_) => return false,
     };
     let Some(level_raw) = settings.get("threadAccessLevel") else {
         return true;
     };
     let Some(level_str) = level_raw.as_str() else {
-        return true;
+        return false;
     };
     let lowered = level_str.trim().to_ascii_lowercase();
     match lowered.as_str() {
@@ -138,7 +138,7 @@ async fn relay_access_allowed(
             Ok(ThreadAccessLevel::Full) => true,
             Ok(ThreadAccessLevel::Off) => false,
             Ok(ThreadAccessLevel::Read) => parent_child || !relay_is_write(action),
-            Err(_) => true,
+            Err(_) => false,
         },
     }
 }

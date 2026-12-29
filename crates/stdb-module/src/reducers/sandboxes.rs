@@ -189,7 +189,7 @@ pub fn ack_relay(
         .db
         .relay_message()
         .id()
-        .find(&id)
+        .find(id)
         .ok_or_else(|| "relay_not_found".to_string())?;
     let next = existing.delivery.transition(delivery).map_err(map_err)?;
     ctx.db.relay_message().id().update(RelayMessage {
