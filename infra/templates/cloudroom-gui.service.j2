@@ -8,6 +8,7 @@ User={{ service_user }}
 Group={{ service_user }}
 WorkingDirectory=/opt/cloudroom-gui
 EnvironmentFile={{ env_dir }}/gui.env
+Environment=HOME={{ gui_data_dir }}
 Environment=PATH=/opt/cloudroom-gui/node/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/opt/cloudroom-gui/node/bin/node /opt/cloudroom-gui/dist/room-runtime.js
 NoNewPrivileges=yes

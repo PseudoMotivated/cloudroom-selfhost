@@ -118,7 +118,7 @@ print("REAL_GUI_GATE_OK")
 PYTHON
 
   if lxc exec "$1" -- systemctl is-active --quiet cloudroom-gui.service; then
-    lxc exec "$1" -- runuser -u cloudroom-ctrl -- /opt/cloudroom-gui/node/bin/node --input-type=module <<'NODE'
+    lxc exec "$1" -- runuser -u cloudroom-ctrl -- /opt/cloudroom-gui/node/bin/node --input-type=module - "$2" <<'NODE'
 import { createGuiClient, requireOk } from "/usr/local/lib/cloudroom-selfhost/gui-caller-proof.mjs";
 const req = await createGuiClient();
 const pluginsRes = await req("/api/v1/plugins");
@@ -139,7 +139,44 @@ const cfgText = await cfgRes.text();
 if (!cfgText.includes("lxd-sandbox")) {
   throw new Error(`lxd-sandbox provider missing from /api/v1/system/config: ${cfgText.slice(0, 300)}`);
 }
-console.log("Verified real Cloudroom GUI loaded selfhost-stdb plugin (running) with lxd-sandbox provider and stdb CLI.");
+if (process.argv[2] === "verify") {
+  const createRes = await req("/api/v1/hosts", {
+    method: "POST",
+    body: { machineProviderId: "lxd-sandbox", inputs: null },
+    timeoutMs: 30_000,
+  });
+  requireOk(createRes, "create lxd-sandbox machine");
+  const { id: hostId } = await createRes.json();
+  const waitFor = async (label, pred, timeoutMs = 180_000) => {
+    const deadline = Date.now() + timeoutMs;
+    let last = null;
+    while (Date.now() < deadline) {
+      const r = await req(`/api/v1/hosts/${hostId}`);
+      if (r.ok) {
+        last = await r.json();
+        if (pred(last)) return last;
+        if (last.lifecycle?.phase === "failed") {
+          throw new Error(`${label} failed: ${last.lifecycle?.message}`);
+        }
+      }
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+    throw new Error(`Timed out waiting for ${label}: ${JSON.stringify(last)}`);
+  };
+  try {
+    const connected = await waitFor("connected", (h) => h.status === "connected" && h.lifecycle?.phase === "active");
+    if (connected.connectMachineId !== hostId) {
+      throw new Error(`unexpected connectMachineId: ${JSON.stringify(connected)}`);
+    }
+    requireOk(await req(`/api/v1/hosts/${hostId}/suspend`, { method: "POST", body: {} }), "suspend host");
+    await waitFor("suspended", (h) => h.lifecycle?.phase === "suspended", 60_000);
+    requireOk(await req(`/api/v1/hosts/${hostId}/resume`, { method: "POST", body: {} }), "resume host");
+    await waitFor("resumed", (h) => h.status === "connected" && h.lifecycle?.phase === "active", 90_000);
+  } finally {
+    requireOk(await req(`/api/v1/hosts/${hostId}`, { method: "DELETE" }), "delete host");
+  }
+}
+console.log("Verified real Cloudroom GUI loaded selfhost-stdb plugin (running) with lxd-sandbox provider, stdb CLI, and live machine lifecycle.");
 NODE
   fi
 }
