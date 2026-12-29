@@ -3,13 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Mirrors Cloudroom projects, threads, and events into SpacetimeDB via cloudroom-stdb-bridge.",
+  "description": "Mirrors Cloudroom state into SpacetimeDB and registers the native LXD sandbox machine and server-access providers for any ACP agent.",
   "engines": {
     "room": ">=0.0"
   },
   "room": {
-    "name": "Self-Hosted SpacetimeDB Sync",
-    "description": "Mirrors Cloudroom GUI projects, threads, and events into SpacetimeDB and adds room-cli stdb commands.",
+    "name": "Self-Hosted LXD & SpacetimeDB",
+    "description": "Mirrors Cloudroom state into SpacetimeDB, adds room-cli stdb commands, and runs any built-in or custom ACP agent in isolated LXD sandboxes.",
     "branding": {
       "icon": "Database"
     },

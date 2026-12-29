@@ -510,7 +510,11 @@ impl Candidate<'_, '_> {
         if !core_version.is_empty() {
             command.args(["--core-version", core_version]);
         }
-        let _ = update.runner.run(&mut command);
+        if let Err(err) = update.runner.run(&mut command) {
+            update.runner.log(format_args!(
+                "WARNING: failed to persist template failure state: {err}"
+            ));
+        }
         format!("template update failed at {}: {reason}", stage.as_str())
     }
 

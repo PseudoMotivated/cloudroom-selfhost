@@ -12,7 +12,7 @@ struct CachedProof {
     acquired_at: Instant,
 }
 
-pub(super) struct CallerProofClient {
+pub(crate) struct CallerProofClient {
     gui_url: String,
     proof_dir: PathBuf,
     http: reqwest::Client,
@@ -20,7 +20,7 @@ pub(super) struct CallerProofClient {
 }
 
 impl CallerProofClient {
-    pub(super) fn new(gui_url: String, gui_data_dir: &Path, http: reqwest::Client) -> Self {
+    pub(crate) fn new(gui_url: String, gui_data_dir: &Path, http: reqwest::Client) -> Self {
         Self {
             gui_url,
             proof_dir: gui_data_dir.join("caller-proofs"),
@@ -29,14 +29,14 @@ impl CallerProofClient {
         }
     }
 
-    pub(super) async fn invalidate(&self, token: &str) {
+    pub(crate) async fn invalidate(&self, token: &str) {
         let mut guard = self.cache.lock().await;
         if guard.as_ref().is_some_and(|cached| cached.token == token) {
             *guard = None;
         }
     }
 
-    pub(super) async fn acquire(&self, force_refresh: bool) -> Result<String, String> {
+    pub(crate) async fn acquire(&self, force_refresh: bool) -> Result<String, String> {
         let mut guard = self.cache.lock().await;
         if !force_refresh
             && let Some(cached) = guard.as_ref()

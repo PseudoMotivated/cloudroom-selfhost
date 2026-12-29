@@ -35,7 +35,7 @@ fi
 echo "==> Preparing declarative infra & template-update fixture repository inside ${SERVER_CT}..."
 lxc exec "$SERVER_CT" -- rm -rf /var/tmp/e2e-selfhost-repo
 lxc exec "$SERVER_CT" -- mkdir -p /var/tmp/e2e-selfhost-repo
-tar -C "$REPO_ROOT" -cf - ops infra | lxc exec "$SERVER_CT" -- tar -C /var/tmp/e2e-selfhost-repo -xf -
+tar -C "$REPO_ROOT" -cf - ops infra plugin | lxc exec "$SERVER_CT" -- tar -C /var/tmp/e2e-selfhost-repo -xf -
 
 lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
@@ -53,7 +53,7 @@ lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   git init -q -b main
   git config user.name "PseudoMotivated"
   git config user.email "122965701+PseudoMotivated@users.noreply.github.com"
-  git add ops infra
+  git add ops infra plugin
   git commit -q -m "e2e: good builder and ansible infra"
 
   git checkout -q -b broken-core-test
