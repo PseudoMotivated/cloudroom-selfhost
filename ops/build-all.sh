@@ -35,7 +35,18 @@ done
 
 run_build() {
   if [ -n "${BUILD_WRAPPER:-}" ]; then
-    $BUILD_WRAPPER "$@"
+    python3 -c '
+import os
+import shlex
+import sys
+
+try:
+    wrapper = shlex.split(os.environ["BUILD_WRAPPER"])
+    argv = wrapper + sys.argv[1:]
+    os.execvp(argv[0], argv)
+except (ValueError, OSError) as exc:
+    sys.exit(f"build-all failed: BUILD_WRAPPER: {exc}")
+' "$@"
   else
     "$@"
   fi
