@@ -334,11 +334,10 @@ pub struct LxcSandboxDriver {
 }
 
 impl LxcSandboxDriver {
-    #[must_use]
-    pub fn auto() -> Self {
-        Self {
-            client: LxcClient::auto(),
-        }
+    pub fn auto() -> Result<Self, LxcError> {
+        Ok(Self {
+            client: LxcClient::auto()?,
+        })
     }
 
     #[must_use]

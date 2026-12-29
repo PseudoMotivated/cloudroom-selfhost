@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OPS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+OPS_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 BRIDGE_URL="${CLOUDROOM_WEBSITE_URL:-http://127.0.0.1:9860}"
 BRIDGE_URL="${BRIDGE_URL%/}"
@@ -236,11 +236,14 @@ case "$CMD" in
     ;;
 
   consolidate)
-    exec bash "$OPS_DIR/consolidate-to-stdb.sh" --bridge-url "$BRIDGE_URL" ${DESKTOP_TOKEN:+--token "$DESKTOP_TOKEN"} "$@"
+    if [ -f "$OPS_ROOT/migrate/consolidate-to-stdb.sh" ]; then
+      exec bash "$OPS_ROOT/migrate/consolidate-to-stdb.sh" --bridge-url "$BRIDGE_URL" ${DESKTOP_TOKEN:+--token "$DESKTOP_TOKEN"} "$@"
+    fi
+    exec cloudroom-consolidate --bridge-url "$BRIDGE_URL" ${DESKTOP_TOKEN:+--token "$DESKTOP_TOKEN"} "$@"
     ;;
 
   upstream-check)
-    exec bash "$OPS_DIR/upstream-check.sh" "$@"
+    exec bash "$OPS_ROOT/release/upstream-check.sh" "$@"
     ;;
 
   *)

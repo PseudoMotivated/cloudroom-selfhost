@@ -7,7 +7,6 @@
     - release-manifest.yml
   vars:
     local_override_file: "/etc/cloudroom-selfhost/host-local.yml"
-    require_unix_socket_only: true
   tasks:
     - name: Check for optional host override file
       ansible.builtin.stat:
@@ -48,12 +47,10 @@
     - name: Preflight — enforce Unix-socket-only LXD (core.https_address unset)
       ansible.builtin.assert:
         that:
-          - (lxd_info.https_address | default('')) == ''
+          - lxd_info.https_address == ''
         fail_msg: >-
           LXD core.https_address is set to '{{ lxd_info.https_address }}'.
-          Unset it (`lxc config unset core.https_address`) before proceeding,
-          or pass -e require_unix_socket_only=false for a shared outer host.
-      when: require_unix_socket_only | bool
+          Unset it (`lxc config unset core.https_address`) before proceeding.
 
     - name: Preflight — verify LXD >= {{ min_lxd_version }}
       ansible.builtin.assert:
@@ -79,7 +76,7 @@
       check_mode: false
       changed_when: false
 
-    - name: Preflight — select CoW storage pool (prefer btrfs/zfs)
+    - name: Preflight — select a btrfs or zfs storage pool
       ansible.builtin.command:
         argv:
           - python3
@@ -96,9 +93,9 @@
                 chosen = matches[0]
             else:
                 cow = [r for r in rows if r[1] in ("btrfs", "zfs")]
-                chosen = cow[0] if cow else (rows[0] if rows else None)
-            if not chosen:
-                sys.exit("no LXD storage pools configured; run lxd init first")
+                if not cow:
+                    sys.exit("no LXD btrfs or zfs storage pool found")
+                chosen = cow[0]
             print(json.dumps({"pool": chosen[0], "driver": chosen[1]}))
       environment:
         HOST_POOL: "{{ host_storage_pool | default('') }}"
@@ -110,13 +107,13 @@
       ansible.builtin.set_fact:
         host_pool: "{{ host_pool_raw.stdout | from_json }}"
 
-    - name: Preflight — require CoW storage pool unless allow_dir_pool=true
+    - name: Preflight — require a CoW storage pool
       ansible.builtin.assert:
         that:
-          - host_pool.driver in ['btrfs', 'zfs'] or (allow_dir_pool | bool)
+          - host_pool.driver in ['btrfs', 'zfs']
         fail_msg: >-
           Selected pool '{{ host_pool.pool }}' uses '{{ host_pool.driver }}' (no CoW deltas).
-          Configure a btrfs/zfs pool or pass -e allow_dir_pool=true explicitly.
+          Configure a btrfs or zfs pool.
 
     - name: Check persistent durable data volume '{{ data_volume_name }}'
       ansible.builtin.command: >-

@@ -198,7 +198,6 @@
         content: |
           ALLOWED_REPOS="{{ allowed_selfupdate_repos }}"
           SANDBOX_PROFILE="{{ lxd_profile }}"
-          LEGACY_TEMPLATE_NAME="{{ legacy_sandbox_template }}"
           STDB_DB="{{ stdb_db }}"
           CORE_VERSION_DEFAULT="{{ sandbox_template_core_version }}"
           TEMPLATE_BASE_IMAGE="{{ server_base_image }}"
@@ -211,13 +210,13 @@
         group: root
         mode: "0755"
       loop:
-        - { src: cloudroom-self-update.sh, dest: /usr/local/bin/cloudroom-self-update }
-        - { src: self-update-apply.sh, dest: "{{ lib_dir }}/apply-update.sh" }
-        - { src: stage-release.sh, dest: "{{ lib_dir }}/stage-release.sh" }
-        - { src: action-graph.sh, dest: /usr/local/bin/cloudroom-action-graph }
-        - { src: consolidate-to-stdb.sh, dest: /usr/local/bin/cloudroom-consolidate }
-        - { src: tailnet-gui-proxy.mjs, dest: "{{ lib_dir }}/tailnet-gui-proxy.mjs" }
-        - { src: tailscale-auto-serve.sh, dest: "{{ lib_dir }}/tailscale-auto-serve.sh" }
+        - { src: host/cloudroom-self-update.sh, dest: /usr/local/bin/cloudroom-self-update }
+        - { src: host/self-update-apply.sh, dest: "{{ lib_dir }}/apply-update.sh" }
+        - { src: release/stage-release.sh, dest: "{{ lib_dir }}/stage-release.sh" }
+        - { src: host/action-graph.sh, dest: /usr/local/bin/cloudroom-action-graph }
+        - { src: migrate/consolidate-to-stdb.sh, dest: /usr/local/bin/cloudroom-consolidate }
+        - { src: host/tailnet-gui-proxy.mjs, dest: "{{ lib_dir }}/tailnet-gui-proxy.mjs" }
+        - { src: host/tailscale-auto-serve.sh, dest: "{{ lib_dir }}/tailscale-auto-serve.sh" }
       diff: false
 
     - name: Install the updater watcher units

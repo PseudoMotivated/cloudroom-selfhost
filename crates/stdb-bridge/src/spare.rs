@@ -72,10 +72,7 @@ async fn refill(state: &AppState) -> Result<(), String> {
     let Some(registry) = crate::state_cli::read_template_state(&state.config.template_state_path)? else {
         return Ok(());
     };
-    let cloudroom_selfhost_protocol::update::TemplateSlot::Managed { generation } = registry.pointer.active() else {
-        return Ok(());
-    };
-    let template = generation.name.as_str().to_owned();
+    let template = registry.pointer.active().name.as_str().to_owned();
     if let Some(spare) = slot.as_ref() {
         let power = state.driver.status(&spare.name).await.map_err(|e| e.to_string())?;
         if spare.template == template && power == SandboxState::Running {

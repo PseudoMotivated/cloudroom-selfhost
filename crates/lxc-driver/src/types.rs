@@ -11,7 +11,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LxcBackendKind {
-    Incus,
     Lxd,
 }
 
@@ -19,7 +18,6 @@ impl LxcBackendKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Incus => "incus",
             Self::Lxd => "lxd",
         }
     }

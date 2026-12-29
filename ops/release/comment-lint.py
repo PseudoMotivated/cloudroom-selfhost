@@ -382,9 +382,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.strict_ratchet:
             for msg in ratchet_downs:
                 print(f"comment-lint RATCHET: {msg}", file=sys.stderr)
-            print("Run `python3 ops/comment-lint.py --update` to lower .comment-ratchet.json.", file=sys.stderr)
+            print("Run `python3 ops/release/comment-lint.py --update` to lower .comment-ratchet.json.", file=sys.stderr)
             return 1
-        print(f"comment-lint: {len(ratchet_downs)} file(s) below ratchet; run `python3 ops/comment-lint.py --update` to tighten.")
+        print(f"comment-lint: {len(ratchet_downs)} file(s) below ratchet; run `python3 ops/release/comment-lint.py --update` to tighten.")
 
     print(f"comment-lint OK: {total}/{max_total} comment lines across {len(files)} files.")
     return 0

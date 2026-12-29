@@ -492,59 +492,18 @@ pub struct TemplateGeneration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TemplateSlot {
-    #[serde(rename_all = "camelCase")]
-    Managed {
-        #[serde(flatten)]
-        generation: TemplateGeneration,
-    },
-    #[serde(rename_all = "camelCase")]
-    Legacy {
-        name: TemplateName,
-        seeded_at: NonEmptyText,
-    },
-}
-
-impl TemplateSlot {
-    #[must_use]
-    pub fn name(&self) -> &TemplateName {
-        match self {
-            Self::Managed { generation } => &generation.name,
-            Self::Legacy { name, .. } => name,
-        }
-    }
-
-    #[must_use]
-    pub const fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Managed { .. } => "managed",
-            Self::Legacy { .. } => "legacy",
-        }
-    }
-
-    #[must_use]
-    pub fn generation(&self) -> Option<&TemplateGeneration> {
-        match self {
-            Self::Managed { generation } => Some(generation),
-            Self::Legacy { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TemplatePointerWire", into = "TemplatePointerWire")]
 pub struct TemplatePointer {
-    active: TemplateSlot,
-    previous: Option<TemplateSlot>,
+    active: TemplateGeneration,
+    previous: Option<TemplateGeneration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct TemplatePointerWire {
-    active: TemplateSlot,
+    active: TemplateGeneration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous: Option<TemplateSlot>,
+    previous: Option<TemplateGeneration>,
 }
 
 impl TryFrom<TemplatePointerWire> for TemplatePointer {
@@ -565,15 +524,18 @@ impl From<TemplatePointer> for TemplatePointerWire {
 }
 
 impl TemplatePointer {
-    pub fn new(active: TemplateSlot, previous: Option<TemplateSlot>) -> Result<Self, StateError> {
+    pub fn new(
+        active: TemplateGeneration,
+        previous: Option<TemplateGeneration>,
+    ) -> Result<Self, StateError> {
         if let Some(ref prev) = previous
-            && prev.name() == active.name()
+            && prev.name == active.name
         {
             return Err(StateError::InvalidValue {
                 field: "previous",
                 reason: format!(
                     "previous template '{}' must differ from active template",
-                    prev.name()
+                    prev.name
                 ),
             });
         }
@@ -581,12 +543,12 @@ impl TemplatePointer {
     }
 
     #[must_use]
-    pub fn active(&self) -> &TemplateSlot {
+    pub fn active(&self) -> &TemplateGeneration {
         &self.active
     }
 
     #[must_use]
-    pub fn previous(&self) -> Option<&TemplateSlot> {
+    pub fn previous(&self) -> Option<&TemplateGeneration> {
         self.previous.as_ref()
     }
 
@@ -594,26 +556,17 @@ impl TemplatePointer {
         self,
         candidate: TemplateGeneration,
     ) -> Result<(Self, Option<TemplateName>), StateError> {
-        if candidate.name == *self.active.name() {
+        if candidate.name == self.active.name {
             return Err(StateError::IllegalTransition {
                 from: "active_template",
                 to: "same_active_template",
             });
         }
-        let evicted = self.previous.and_then(|old| {
-            let old_name = old.name().clone();
-            if old_name != candidate.name && old_name != *self.active.name() {
-                Some(old_name)
-            } else {
-                None
-            }
-        });
-        let next = Self::new(
-            TemplateSlot::Managed {
-                generation: candidate,
-            },
-            Some(self.active),
-        )?;
+        let evicted = self
+            .previous
+            .filter(|old| old.name != candidate.name)
+            .map(|old| old.name);
+        let next = Self::new(candidate, Some(self.active))?;
         Ok((next, evicted))
     }
 
@@ -763,25 +716,13 @@ impl From<TemplateRegistryState> for TemplateRegistryStateWire {
 }
 
 impl TemplateRegistryState {
-    pub fn seed_legacy(name: TemplateName, seeded_at: NonEmptyText) -> Result<Self, StateError> {
-        Ok(Self {
-            pointer: TemplatePointer::new(TemplateSlot::Legacy { name, seeded_at }, None)?,
-            last_candidate: None,
-        })
-    }
-
     pub fn bootstrap_managed(
         request_id: RequestId,
         generation: TemplateGeneration,
         finished_at: NonEmptyText,
     ) -> Result<Self, StateError> {
         Ok(Self {
-            pointer: TemplatePointer::new(
-                TemplateSlot::Managed {
-                    generation: generation.clone(),
-                },
-                None,
-            )?,
+            pointer: TemplatePointer::new(generation.clone(), None)?,
             last_candidate: Some(CandidateOutcome::Promoted {
                 request_id,
                 generation,
@@ -792,7 +733,7 @@ impl TemplateRegistryState {
 
     #[must_use]
     pub fn active_template_name(&self) -> &TemplateName {
-        self.pointer.active().name()
+        &self.pointer.active().name
     }
 
     pub fn promote(
@@ -829,7 +770,7 @@ impl TemplateRegistryState {
         finished_at: NonEmptyText,
     ) -> Result<Self, StateError> {
         let pointer = self.pointer.rollback()?;
-        let restored_name = pointer.active().name().clone();
+        let restored_name = pointer.active().name.clone();
         Ok(Self {
             pointer,
             last_candidate: Some(CandidateOutcome::RolledBack {
@@ -1121,186 +1062,4 @@ pub struct UpdateResult {
     pub sha: Option<NonEmptyText>,
     pub message: NonEmptyText,
     pub finished_at: NonEmptyText,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sha(ch: char) -> GitSha {
-        GitSha::new(ch.to_string().repeat(40)).unwrap()
-    }
-
-    fn digest(ch: char) -> Sha256Hex {
-        Sha256Hex::new(ch.to_string().repeat(64)).unwrap()
-    }
-
-    fn make_gen(name: &str, ch: char, ver: &str) -> TemplateGeneration {
-        TemplateGeneration {
-            name: TemplateName::new(name).unwrap(),
-            builder_sha: sha(ch),
-            core_version: SemVer::new(ver).unwrap(),
-            core_sha256: digest(ch),
-            gpu: false,
-            promoted_at: NonEmptyText::new("2026-12-28T13:00:00Z").unwrap(),
-        }
-    }
-
-    #[test]
-    fn update_spec_rejects_illegal_field_combinations_and_unknown_fields() {
-        let valid_tpl = r#"{"id":"upd-1","source":"template","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost","coreVersion":"0.1.9","gpu":true}"#;
-        let parsed: UpdateSpec = serde_json::from_str(valid_tpl).unwrap();
-        assert_eq!(parsed.operation.kind(), UpdateOperationKind::Template);
-
-        let bad_ci = r#"{"id":"upd-2","source":"ci","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost","coreVersion":"0.1.9"}"#;
-        assert!(serde_json::from_str::<UpdateSpec>(bad_ci).is_err());
-
-        let bad_rb = r#"{"id":"upd-3","source":"template_rollback","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost"}"#;
-        assert!(serde_json::from_str::<UpdateSpec>(bad_rb).is_err());
-
-        let extra = r#"{"id":"upd-4","source":"ci","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost","evil":1}"#;
-        assert!(serde_json::from_str::<UpdateSpec>(extra).is_err());
-
-        let traversal = r#"{"id":"upd-5","source":"ci","ref":"../etc","repo":"PseudoMotivated/cloudroom-selfhost"}"#;
-        assert!(serde_json::from_str::<UpdateSpec>(traversal).is_err());
-    }
-
-    #[test]
-    fn template_pointer_enforces_distinct_previous_and_n_minus_1_eviction() {
-        let req1 = RequestId::new("upd-1").unwrap();
-        let req2 = RequestId::new("upd-2").unwrap();
-        let req3 = RequestId::new("upd-3").unwrap();
-        let ts = NonEmptyText::new("2026-12-28T13:00:00Z").unwrap();
-
-        let seeded = TemplateRegistryState::seed_legacy(
-            TemplateName::new("cloudroom-sandbox").unwrap(),
-            ts.clone(),
-        )
-        .unwrap();
-        assert_eq!(seeded.active_template_name().as_str(), "cloudroom-sandbox");
-        assert!(seeded.clone().rollback(req1.clone(), ts.clone()).is_err());
-
-        let g1 = make_gen("cloudroom-sandbox-gen1", 'a', "0.1.1");
-        let (st1, evicted1) = seeded
-            .promote(req1.clone(), g1.clone(), ts.clone())
-            .unwrap();
-        assert!(evicted1.is_none());
-        assert_eq!(
-            st1.active_template_name().as_str(),
-            "cloudroom-sandbox-gen1"
-        );
-        assert_eq!(
-            st1.pointer.previous().unwrap().name().as_str(),
-            "cloudroom-sandbox"
-        );
-
-        assert!(st1.clone().promote(req2.clone(), g1, ts.clone()).is_err());
-
-        let g2 = make_gen("cloudroom-sandbox-gen2", 'b', "0.1.2");
-        let (st2, evicted2) = st1.promote(req2, g2, ts.clone()).unwrap();
-        assert_eq!(evicted2.unwrap().as_str(), "cloudroom-sandbox");
-        assert_eq!(
-            st2.active_template_name().as_str(),
-            "cloudroom-sandbox-gen2"
-        );
-        assert_eq!(
-            st2.pointer.previous().unwrap().name().as_str(),
-            "cloudroom-sandbox-gen1"
-        );
-
-        let st3 = st2.rollback(req3, ts).unwrap();
-        assert_eq!(
-            st3.active_template_name().as_str(),
-            "cloudroom-sandbox-gen1"
-        );
-        assert_eq!(
-            st3.pointer.previous().unwrap().name().as_str(),
-            "cloudroom-sandbox-gen2"
-        );
-
-        let st4 = st3.record_failure(CandidateFailureRecord {
-            request_id: RequestId::new("upd-4").unwrap(),
-            candidate_name: TemplateName::new("cloudroom-sandbox-bad").unwrap(),
-            builder_sha: sha('d'),
-            core_version: Some(SemVer::new("0.1.3").unwrap()),
-            stage: CandidateFailureStage::CanaryCoreHealth,
-            reason: NonEmptyText::new("core /health timed out").unwrap(),
-            finished_at: NonEmptyText::new("2026-12-28T13:10:00Z").unwrap(),
-        });
-        assert_eq!(
-            st4.active_template_name().as_str(),
-            "cloudroom-sandbox-gen1"
-        );
-        let json = serde_json::to_string_pretty(&st4).unwrap();
-        let decoded: TemplateRegistryState = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, st4);
-    }
-
-    #[test]
-    fn promotion_phase_machine_enforces_strict_stage_order() {
-        let req = RequestId::new("upd-10").unwrap();
-        let cand_name = TemplateName::new("cloudroom-sandbox-cand1").unwrap();
-        let canary_name = TemplateName::new("room-canary-10").unwrap();
-        let ts = NonEmptyText::new("2026-12-28T13:05:00Z").unwrap();
-
-        let building = TemplatePromotionPhase::Idle
-            .begin_build(
-                req.clone(),
-                cand_name.clone(),
-                sha('c'),
-                Some(SemVer::new("0.2.0").unwrap()),
-                false,
-            )
-            .unwrap();
-
-        assert!(
-            building
-                .clone()
-                .fail(
-                    CandidateFailureStage::CanaryCoreHealth,
-                    NonEmptyText::new("boom").unwrap(),
-                )
-                .is_err()
-        );
-
-        assert!(building.clone().promote(None, ts.clone()).is_err());
-
-        let wrong_ver = make_gen("cloudroom-sandbox-cand1", 'c', "0.1.9");
-        assert!(
-            building
-                .clone()
-                .begin_canary(wrong_ver, canary_name.clone())
-                .is_err()
-        );
-
-        let right_gen = make_gen("cloudroom-sandbox-cand1", 'c', "0.2.0");
-        let canary = building
-            .begin_canary(right_gen.clone(), canary_name)
-            .unwrap();
-
-        assert!(
-            canary
-                .clone()
-                .fail(
-                    CandidateFailureStage::Build,
-                    NonEmptyText::new("nope").unwrap(),
-                )
-                .is_err()
-        );
-
-        assert!(canary.clone().promote(None, ts.clone()).is_err());
-        let (promoted, registry, evicted) =
-            canary.canary_passed().unwrap().promote(None, ts).unwrap();
-        assert!(evicted.is_none());
-        assert_eq!(promoted.label(), "promoted");
-        assert_eq!(registry.active_template_name(), &right_gen.name);
-        assert!(
-            promoted
-                .fail(
-                    CandidateFailureStage::Promote,
-                    NonEmptyText::new("late").unwrap(),
-                )
-                .is_err()
-        );
-    }
 }

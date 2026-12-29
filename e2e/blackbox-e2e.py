@@ -80,6 +80,47 @@ def gzip_jsonl(records: list[dict[str, Any]]) -> bytes:
     raw = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
     return gzip.compress(raw)
 
+def core_fixture_req(
+    method: str, sandbox: dict[str, Any], path: str, *, body: Any = None
+) -> tuple[int, Any, str]:
+    url = f"{sandbox['origin']}{path}"
+    bearer = f"Bearer {sandbox['token']}"
+    ssh_target = os.environ.get("E2E_CORE_SSH_TARGET")
+    if not ssh_target:
+        try:
+            return req(method, url, headers={"Authorization": bearer}, body=body)
+        except urllib.error.URLError as error:
+            raise RuntimeError(
+                "Parent Core is on the E2E server's loopback. Set E2E_CORE_SSH_TARGET "
+                "to the server's authenticated SSH destination when running from a separate client."
+            ) from error
+
+    config = [
+        f"url = {json.dumps(url)}",
+        f"request = {method}",
+        f"header = {json.dumps(f'Authorization: {bearer}')}",
+    ]
+    if body is not None:
+        config.append('header = "Content-Type: application/json"')
+        config.append(f"data-binary = {json.dumps(json.dumps(body))}")
+    result = subprocess.run(
+        [
+            "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", ssh_target,
+            "curl --disable --noproxy '*' --silent --show-error --max-time 20 --write-out '\\n%{http_code}' --config -",
+        ],
+        input="\n".join(config) + "\n",
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    raw, _, status = result.stdout.rpartition("\n")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = None
+    return int(status), data, raw
+
 def main() -> None:
     run_id = str(int(time.time()))
     state: dict[str, Any] = {
@@ -401,23 +442,65 @@ def main() -> None:
         code, lk, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
         expect(lk["state"] == "asleep", f"pin relay woke stopped parent! state={lk}")
 
-        code, relay_res, raw = req(
+        tell = {
+            "action": "tell",
+            "thread": "thr_e2e_parent",
+            "parent": True,
+            "text": "hello from child LXC",
+        }
+        code, missing, raw = req(
             "POST",
             "/api/core/relay",
             headers=core_hdrs,
-            body={
-                "action": "tell",
-                "thread": "thr_e2e_parent",
-                "parent": True,
-                "label": False,
-                "request_id": "e2e_tell_1",
-                "text": "hello from child LXC",
-            },
+            body={**tell, "request_id": f"e2e_missing_{state['run_id']}"},
             timeout=90.0,
         )
-        expect(code in (200, 404, 409), f"Relay failed to reach woken real Core ({code}): {raw}")
-        code, lk_after, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
-        expect(lk_after["state"] == "awake", f"tell relay did not wake parent LXC! state={lk_after}")
+        expect(code == 404 and missing == {"error": "Unknown session"}, f"Expected Core's unknown session ({code}): {raw}")
+        code, parent, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
+        expect(code == 200 and parent["state"] == "awake", f"Missing-session relay did not wake parent ({code}): {raw}")
+
+        parent_session = state["parent_session"]
+        start_id = parent_session.removeprefix("cr_")
+        code, started, raw = core_fixture_req(
+            "POST", parent, "/v1/sessions", body={"request_id": start_id, "harness": "opencode"}
+        )
+        expect(code == 202 and started["session_id"] == parent_session, f"Core session start failed ({code}): {raw}")
+        deadline = time.monotonic() + 60
+        while True:
+            code, receipt, raw = core_fixture_req("GET", parent, f"/v1/sessions/{parent_session}/requests/{start_id}")
+            expect(code == 200, f"Core session start receipt failed ({code}): {raw}")
+            if receipt["state"] != "accepted" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        expect(receipt["state"] == "completed", f"Core session did not start: {raw}")
+
+        code, pause, raw = req(
+            "POST",
+            "/api/core/relay",
+            headers=core_hdrs,
+            body={"action": "stop", "parent": True, "request_id": f"e2e_pause_{state['run_id']}"},
+        )
+        expect(
+            code == 200 and pause == {"id": parent_session, "state": "accepted"},
+            f"Core queue pause failed ({code}): {raw}",
+        )
+        code, stopped, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "stop", "thread": "thr_e2e_parent"})
+        expect(code == 200 and stopped["state"] == "asleep", f"Stop of seeded parent failed ({code}): {raw}")
+
+        code, delivered, raw = req(
+            "POST",
+            "/api/core/relay",
+            headers=core_hdrs,
+            body={**tell, "request_id": f"e2e_tell_{state['run_id']}"},
+            timeout=90.0,
+        )
+        expect(
+            code == 200 and isinstance(delivered, dict) and delivered.get("id") == parent_session
+            and delivered.get("state") == "accepted" and delivered.get("paused") is True,
+            f"Woken Core did not accept tell into its paused queue ({code}): {raw}",
+        )
+        code, parent, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
+        expect(code == 200 and parent["state"] == "awake", f"Accepted tell did not wake parent ({code}): {raw}")
 
         code, orph, raw = req(
             "POST",

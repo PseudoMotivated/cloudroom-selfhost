@@ -8,7 +8,8 @@ Audience: omnimaths. State invariants, contracts, and failure modes directly; om
 - **Explicit state machines (`crates/protocol`)**: lifecycles (`SandboxLifecycle`, `DesiredSandboxState`), policies (`AutoDeletePolicy`, `ThreadAccessLevel`), reaper decisions (`ReaperAction`, `decide_reaper_action`), and self-update/template promotion (`UpdateSpec`, `TemplatePointer`, `TemplatePromotionPhase`, `TemplateRegistryState`) are closed Rust sum types with pure transitions.
 - **Declarative infra + ephemeral events (`infra/`)**: Ansible (`infra/host.yml` for outer `cloudroom-server` + `cloudroom-data` volume; `infra/server.yml` for nested LXD, service users, updater, systemd units) converges durable server config with `--check --diff`; `room-*` sandboxes and canary template promotions are pure ephemeral runtime events backed by `/var/lib/cloudroom-selfupdate/template-state.json`.
 - **LXD only (`crates/lxc-driver`)**: local Unix socket (`core.https_address` unset). No Docker/Incus dependencies.
-- **Network boundary (`ops/setup-lxc-network.sh`)**: isolated bridge `cloudroom-br0` (`10.244.0.1/24`, IPv6 disabled) with `security.acls=cloudroom-sandbox-acl` attached on the bridge (LXD 5.21+). Blocks RFC1918, CGNAT, link-local, and lateral container traffic; permits only gateway DNS (53), DHCP (67), control-plane callback (`9860`), and public egress.
+- **Network boundary (`ops/sandbox/setup-lxc-network.sh`)**: isolated bridge `cloudroom-br0` (`10.244.0.1/24`, IPv6 disabled) with `security.acls=cloudroom-sandbox-acl` attached on the bridge (LXD 5.21+). Blocks RFC1918, CGNAT, link-local, and lateral container traffic; permits only gateway DNS (53), DHCP (67), control-plane callback (`9860`), and public egress.
+- **No degraded fallbacks (FFmpeg, not X11 — ADR `0011`)**: fail fast and loudly on unmet preconditions. Never add `dir`-pool fallbacks, unverified legacy template fallbacks, silent invalid-env defaults, Incus/nonexistent-socket fallbacks, or implicit tool downloads (`npx --yes`). Only transactional rollback to a previously verified state is permitted.
 - **Web exposure**: `tailnet-gui-proxy` (`127.0.0.1:39887 -> 127.0.0.1:39886`) via `tailscale serve --bg`. Never `tailscale funnel`.
 
 ## Identity & Metadata Anti-Leak
@@ -34,12 +35,12 @@ On violation, amend/rewrite before pushing; never patch forward.
 
 ## Privilege & Isolation Boundaries
 
-- **Control-plane host (`cloudroom-server`)**: `cloudroom-gui.service` runs unprivileged (`User=cloudroom-ctrl`). Agents on the host never get `sudo`; root mutations happen solely through `cloudroom-selfupdate.path -> cloudroom-selfupdate.service` (`ops/self-update-apply.sh`) reading validated requests from `/var/lib/cloudroom-selfupdate/inbox/spec.json`.
+- **Control-plane host (`cloudroom-server`)**: `cloudroom-gui.service` runs unprivileged (`User=cloudroom-ctrl`). Agents on the host never get `sudo`; root mutations happen solely through `cloudroom-selfupdate.path -> cloudroom-selfupdate.service` (`ops/host/self-update-apply.sh` -> `cloudroom-stdb-bridge self-update-apply`) reading validated requests from `/var/lib/cloudroom-selfupdate/inbox/spec.json`.
 - **Disposable sandboxes (`cloudroom-sandbox`)**: unprivileged LXD containers (`security.privileged=false`) behind `cloudroom-sandbox-acl`. The container is the security boundary, so `cloudroom-agent` gets passwordless `sudo` via `/etc/sudoers.d/cloudroom-agent` (retaining primary group only for `configure.py`), `/etc/cloudroom/storage.json` sets `"agent_sudo": true` (disabling Core's `PR_SET_NO_NEW_PRIVS`), and `cloudroom.service.d/template-guard.conf` sets `NoNewPrivileges=no` + `CapabilityBoundingSet=~`.
 
 ## Ephemeral Sandbox Storage & Lifecycle
 
-- **CoW storage**: use `btrfs` or `zfs` (`ops/setup-lxc-network.sh --cow-pool cloudroom-btrfs --root-size 20GiB`) so `lxc copy` is an O(1) subvolume clone storing only dirty deltas. `dir` pools duplicate the full rootfs per thread and lack quotas.
+- **CoW storage**: use `btrfs` or `zfs` (`ops/sandbox/setup-lxc-network.sh --cow-pool cloudroom-btrfs --root-size 20GiB`) so `lxc copy` is an O(1) subvolume clone storing only dirty deltas. `dir` pools duplicate the full rootfs per thread and lack quotas.
 - **Reaper (`crates/stdb-bridge/src/reaper.rs`)**: background loop (`CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS`, default `60`) + wake-time LRU eviction (`CLOUDROOM_SANDBOX_MAX_RUNNING`, default `6`):
   1. `Running -> Stopped`: after `CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS` (default `1800`; `0` disables) or LRU eviction. Always calls Core `POST /v1/drain {"hold": true}` first; skips and refreshes `updated_at_ms` if `drained: false` (active turn/report).
   2. `* -> Deleted`: when `idle_ms >= autoDeleteDays * 86_400_000` (from SpacetimeDB `settings.autoDeleteDays`). Drains if running, deletes LXD instance and `sandbox` row; SpacetimeDB `history_chunk` / `thread_event` remain intact for replay/re-clone.
@@ -48,14 +49,14 @@ On violation, amend/rewrite before pushing; never patch forward.
 
 - Keep upstream `core/` unmodified.
 - On `main`, keep upstream `gui/` diff strictly in `patches/gui-selfhost-bootstrap.patch`.
-- On `ui-custom`, place modular UI patches in `patches/ui/*.patch` via `ops/ui-patches.sh`; keep `ui-custom` merged with `main`. Verify patches with `bash ops/upstream-check.sh`.
+- On `ui-custom`, place modular UI patches in `patches/ui/*.patch` via `ops/release/ui-patches.sh`; keep `ui-custom` merged with `main`. Verify patches with `bash ops/release/upstream-check.sh`.
 - **No custom OAuth**: mirror upstream auth (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry`, OpenAI Device Code for Codex, standard Claude token/key files).
 
 ## Documentation, ADRs, & Code Comments
 
 - **Single doc file**: `README.md` is the only documentation file in the repository (do not add `docs/`, `CONTRIBUTING.md`, `SECURITY.md`, or standalone markdown guides).
-- **Isnad ADR register (`isnad/`)**: record non-obvious architecture and operational decisions as append-only entries in `isnad/entries/NNNN.md` using `python3 isnad/scripts/reglint compose --dir isnad/entries ...`, map them in `isnad/index/INDEX.md`, and validate with `python3 isnad/scripts/reglint check --dir isnad/entries --strict`.
-- **Zero-comment ratchet (`ops/comment-lint.py`)**: code comments are banned and enforced in CI against `.comment-ratchet.json`. Use `/delete-comment` (`.agents/skills/delete-comment/SKILL.md`) to audit and delete comments: delete tautologies and stale comments, delete excuses and file a GitHub issue to fix the hack, and move decision records into `isnad/entries/`.
+- **Isnad ADR register (`isnad/`, `.agents/skills/isnad/SKILL.md`)**: record architecture and operational decisions as append-only entries in `isnad/entries/NNNN.md` using `python3 isnad/scripts/reglint compose --dir isnad/entries ...`, quoting user decisions verbatim without paraphrasing or *idraj*, map them in `isnad/index/INDEX.md`, and validate with `python3 isnad/scripts/reglint check --dir isnad/entries --strict`.
+- **Zero-comment ratchet (`ops/release/comment-lint.py`)**: code comments are banned and enforced in CI against `.comment-ratchet.json`. Use `/delete-comment` (`.agents/skills/delete-comment/SKILL.md`) to audit and delete comments: delete tautologies and stale comments, delete excuses and file a GitHub issue to fix the hack, and move decision records into `isnad/entries/`.
 
 ## Build, Deploy, & Verification
 

@@ -11,7 +11,7 @@ pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LISTEN_PORT: u16 = 9860;
 pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
-pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
+pub const DEFAULT_SANDBOX_PROFILE: &str = "cloudroom-sandbox";
 pub const DEFAULT_TEMPLATE_STATE_FILE: &str = "/var/lib/cloudroom-selfupdate/template-state.json";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
@@ -27,6 +27,12 @@ pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
 pub enum ConfigError {
     #[error("invalid port value: {0}")]
     InvalidPort(String),
+    #[error("invalid {key} value {value:?}: expected {expected}")]
+    InvalidEnv {
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
     #[error("invalid persisted control plane config in {path}: {reason}")]
     InvalidPersisted { path: PathBuf, reason: String },
     #[error("io error at {path}: {source}")]
@@ -74,7 +80,6 @@ pub struct BridgeConfig {
     pub account_email: String,
     pub desktop_token: String,
     pub bootstrap_auth: BootstrapAuthPolicy,
-    pub sandbox_template: String,
     pub template_state_path: PathBuf,
     pub sandbox_profiles: Vec<String>,
     pub sandbox_memory_limit: String,
@@ -93,90 +98,110 @@ pub struct BridgeConfig {
 
 impl BridgeConfig {
     pub fn load_from_env() -> Result<Self, ConfigError> {
-        Self::load_with(|key| std::env::var(key).ok())
+        Self::load(|key| match std::env::var(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidEnv {
+                key,
+                value: "<non-UTF-8>".to_owned(),
+                expected: "UTF-8 text",
+            }),
+        })
     }
 
     pub fn load_with<F>(get_env: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let non_empty = |key: &str| {
-            get_env(key)
+        Self::load(|key| Ok(get_env(key)))
+    }
+
+    fn load(
+        get_env: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        let non_empty = |key| -> Result<Option<String>, ConfigError> {
+            Ok(get_env(key)?
                 .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
+                .filter(|v| !v.is_empty()))
         };
 
-        let data_dir = match non_empty("CLOUDROOM_CONTROL_PLANE_DATA_DIR") {
+        let data_dir = match non_empty("CLOUDROOM_CONTROL_PLANE_DATA_DIR")? {
             Some(dir) => PathBuf::from(dir),
-            None => default_data_dir(&get_env),
+            None => default_data_dir(&non_empty)?,
         };
 
-        let listen_host = non_empty("CLOUDROOM_CONTROL_PLANE_HOST")
+        let listen_host = non_empty("CLOUDROOM_CONTROL_PLANE_HOST")?
             .unwrap_or_else(|| DEFAULT_LISTEN_HOST.to_owned());
         let listen_port = parse_port(
-            non_empty("CLOUDROOM_CONTROL_PLANE_PORT").as_deref(),
+            non_empty("CLOUDROOM_CONTROL_PLANE_PORT")?.as_deref(),
             DEFAULT_LISTEN_PORT,
         )?;
         let core_callback_url = trim_trailing_slashes(
-            &non_empty("CLOUDROOM_CONTROL_PLANE_CORE_URL")
+            &non_empty("CLOUDROOM_CONTROL_PLANE_CORE_URL")?
                 .unwrap_or_else(|| DEFAULT_CORE_CALLBACK_URL.to_owned()),
         );
         let website_url = trim_trailing_slashes(
-            &non_empty("CLOUDROOM_WEBSITE_URL")
+            &non_empty("CLOUDROOM_WEBSITE_URL")?
                 .unwrap_or_else(|| format!("http://{listen_host}:{listen_port}")),
         );
 
-        let identity = load_or_create_identity(
-            &data_dir,
-            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID").as_deref(),
-            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_EMAIL").as_deref(),
-        )?;
-
-        let desktop_token =
-            non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN").unwrap_or(identity.desktop_token);
         let bootstrap_auth =
-            BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN"));
-        let sandbox_template = non_empty("CLOUDROOM_SANDBOX_TEMPLATE")
-            .unwrap_or_else(|| DEFAULT_SANDBOX_TEMPLATE.to_owned());
-        let template_state_path = non_empty("CLOUDROOM_TEMPLATE_STATE_FILE")
+            BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN")?);
+        let template_state_path = non_empty("CLOUDROOM_TEMPLATE_STATE_FILE")?
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_TEMPLATE_STATE_FILE));
         let sandbox_profiles = parse_list(
-            non_empty("CLOUDROOM_SANDBOX_PROFILES").as_deref(),
-            &[DEFAULT_SANDBOX_TEMPLATE],
-        );
-        let sandbox_memory_limit = non_empty("CLOUDROOM_SANDBOX_MEMORY_LIMIT")
+            "CLOUDROOM_SANDBOX_PROFILES",
+            non_empty("CLOUDROOM_SANDBOX_PROFILES")?.as_deref(),
+            &[DEFAULT_SANDBOX_PROFILE],
+        )?;
+        let sandbox_memory_limit = non_empty("CLOUDROOM_SANDBOX_MEMORY_LIMIT")?
             .unwrap_or_else(|| DEFAULT_SANDBOX_MEMORY_LIMIT.to_owned());
-        let sandbox_cpu_limit = non_empty("CLOUDROOM_SANDBOX_CPU_LIMIT")
+        let sandbox_cpu_limit = non_empty("CLOUDROOM_SANDBOX_CPU_LIMIT")?
             .unwrap_or_else(|| DEFAULT_SANDBOX_CPU_LIMIT.to_owned());
-        let sandbox_pids_limit = non_empty("CLOUDROOM_SANDBOX_PIDS_LIMIT")
+        let sandbox_pids_limit = non_empty("CLOUDROOM_SANDBOX_PIDS_LIMIT")?
             .unwrap_or_else(|| DEFAULT_SANDBOX_PIDS_LIMIT.to_owned());
         let sandbox_idle_sleep_secs = parse_u64(
-            non_empty("CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS").as_deref(),
+            "CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS",
+            non_empty("CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS")?.as_deref(),
             DEFAULT_SANDBOX_IDLE_SLEEP_SECS,
-        );
+        )?;
         let sandbox_max_running = parse_usize(
-            non_empty("CLOUDROOM_SANDBOX_MAX_RUNNING").as_deref(),
+            "CLOUDROOM_SANDBOX_MAX_RUNNING",
+            non_empty("CLOUDROOM_SANDBOX_MAX_RUNNING")?.as_deref(),
             DEFAULT_SANDBOX_MAX_RUNNING,
-        );
+        )?;
         let sandbox_reaper_interval_secs = parse_u64(
-            non_empty("CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS").as_deref(),
+            "CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS",
+            non_empty("CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS")?.as_deref(),
             DEFAULT_SANDBOX_REAPER_INTERVAL_SECS,
-        )
+        )?
         .max(10);
         let core_ready_timeout_secs = parse_u64(
-            non_empty("CLOUDROOM_CORE_READY_TIMEOUT_SECS").as_deref(),
+            "CLOUDROOM_CORE_READY_TIMEOUT_SECS",
+            non_empty("CLOUDROOM_CORE_READY_TIMEOUT_SECS")?.as_deref(),
             DEFAULT_CORE_READY_TIMEOUT_SECS,
-        );
-        let attach_gpu_by_default =
-            parse_bool(non_empty("CLOUDROOM_SANDBOX_ATTACH_GPU").as_deref(), false);
-        let storage_pool = non_empty("CLOUDROOM_SANDBOX_STORAGE_POOL");
+        )?;
+        let attach_gpu_by_default = parse_bool(
+            "CLOUDROOM_SANDBOX_ATTACH_GPU",
+            non_empty("CLOUDROOM_SANDBOX_ATTACH_GPU")?.as_deref(),
+            false,
+        )?;
+        let storage_pool = non_empty("CLOUDROOM_SANDBOX_STORAGE_POOL")?;
         let spacetimedb_url = trim_trailing_slashes(
-            &non_empty("SPACETIMEDB_URL").unwrap_or_else(|| DEFAULT_SPACETIMEDB_URL.to_owned()),
+            &non_empty("SPACETIMEDB_URL")?.unwrap_or_else(|| DEFAULT_SPACETIMEDB_URL.to_owned()),
         );
         let spacetimedb_db =
-            non_empty("SPACETIMEDB_DB").unwrap_or_else(|| DEFAULT_SPACETIMEDB_DB.to_owned());
-        let spacetimedb_token = non_empty("SPACETIMEDB_TOKEN");
+            non_empty("SPACETIMEDB_DB")?.unwrap_or_else(|| DEFAULT_SPACETIMEDB_DB.to_owned());
+        let spacetimedb_token = non_empty("SPACETIMEDB_TOKEN")?;
+
+        let desktop_token = non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN")?;
+        let identity = load_or_create_identity(
+            &data_dir,
+            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID")?.as_deref(),
+            non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_EMAIL")?.as_deref(),
+        )?;
+        let desktop_token = desktop_token.unwrap_or(identity.desktop_token);
 
         Ok(Self {
             listen_host,
@@ -188,7 +213,6 @@ impl BridgeConfig {
             account_email: identity.account_email,
             desktop_token,
             bootstrap_auth,
-            sandbox_template,
             template_state_path,
             sandbox_profiles,
             sandbox_memory_limit,
@@ -210,12 +234,10 @@ impl BridgeConfig {
         self.data_dir.join("control-plane.json")
     }
 
-    pub fn resolve_active_sandbox_template(&self) -> Result<String, String> {
+    pub fn resolve_active_sandbox_template(&self) -> Result<Option<String>, String> {
         Ok(crate::state_cli::read_template_state(&self.template_state_path)?
-            .map(|registry| registry.active_template_name().as_str().to_owned())
-            .unwrap_or_else(|| self.sandbox_template.clone()))
+            .map(|registry| registry.active_template_name().as_str().to_owned()))
     }
-
 }
 
 pub fn random_hex_32() -> Result<String, ConfigError> {
@@ -225,24 +247,17 @@ pub fn random_hex_32() -> Result<String, ConfigError> {
     Ok(hex::encode(bytes))
 }
 
-fn default_data_dir<F>(get_env: &F) -> PathBuf
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(xdg) = get_env("XDG_DATA_HOME")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(xdg).join("cloudroom-selfhost");
+fn default_data_dir(
+    non_empty: &impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(xdg) = non_empty("XDG_DATA_HOME")? {
+        return Ok(PathBuf::from(xdg).join("cloudroom-selfhost"));
     }
-    let home = get_env("HOME")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp".to_owned());
-    PathBuf::from(home)
+    let home = non_empty("HOME")?.unwrap_or_else(|| "/tmp".to_owned());
+    Ok(PathBuf::from(home)
         .join(".local")
         .join("share")
-        .join("cloudroom-selfhost")
+        .join("cloudroom-selfhost"))
 }
 
 fn trim_trailing_slashes(s: &str) -> String {
@@ -262,38 +277,65 @@ fn parse_port(raw: Option<&str>, fallback: u16) -> Result<u16, ConfigError> {
     Ok(port)
 }
 
-fn parse_bool(raw: Option<&str>, fallback: bool) -> bool {
+fn parse_bool(key: &'static str, raw: Option<&str>, default: bool) -> Result<bool, ConfigError> {
     let Some(raw) = raw else {
-        return fallback;
+        return Ok(default);
     };
     match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => true,
-        "0" | "false" | "no" => false,
-        _ => fallback,
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(ConfigError::InvalidEnv {
+            key,
+            value: raw.to_owned(),
+            expected: "1, 0, true, false, yes, or no",
+        }),
     }
 }
 
-fn parse_u64(raw: Option<&str>, fallback: u64) -> u64 {
-    raw.and_then(|s| s.parse().ok()).unwrap_or(fallback)
+fn parse_u64(key: &'static str, raw: Option<&str>, default: u64) -> Result<u64, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    raw.parse().map_err(|_| ConfigError::InvalidEnv {
+        key,
+        value: raw.to_owned(),
+        expected: "an unsigned 64-bit integer",
+    })
 }
 
-fn parse_usize(raw: Option<&str>, fallback: usize) -> usize {
-    raw.and_then(|s| s.parse().ok()).unwrap_or(fallback)
+fn parse_usize(key: &'static str, raw: Option<&str>, default: usize) -> Result<usize, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    raw.parse().map_err(|_| ConfigError::InvalidEnv {
+        key,
+        value: raw.to_owned(),
+        expected: "an unsigned integer that fits in usize",
+    })
 }
 
-fn parse_list(raw: Option<&str>, fallback: &[&str]) -> Vec<String> {
-    if let Some(raw) = raw {
-        let items: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        if !items.is_empty() {
-            return items;
-        }
-    }
-    fallback.iter().map(|s| (*s).to_owned()).collect()
+fn parse_list(
+    key: &'static str,
+    raw: Option<&str>,
+    default: &[&str],
+) -> Result<Vec<String>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(default.iter().map(|item| (*item).to_owned()).collect());
+    };
+    raw.split(',')
+        .map(str::trim)
+        .map(|item| {
+            if item.is_empty() {
+                Err(ConfigError::InvalidEnv {
+                    key,
+                    value: raw.to_owned(),
+                    expected: "a comma-separated list of non-empty values",
+                })
+            } else {
+                Ok(item.to_owned())
+            }
+        })
+        .collect()
 }
 
 fn load_or_create_identity(

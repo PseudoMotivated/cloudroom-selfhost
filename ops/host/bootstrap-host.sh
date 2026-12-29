@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 CONTAINER=cloudroom-server
 RELEASE=latest
 REPO=PseudoMotivated/cloudroom-selfhost
@@ -52,7 +52,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-bash "$REPO_ROOT/ops/stage-release.sh" "$REPO" "$RELEASE" "$stage"
+bash "$REPO_ROOT/ops/release/stage-release.sh" "$REPO" "$RELEASE" "$stage"
 revision=$(cat "$stage/SOURCE_REVISION")
 ANSIBLE_CONFIG="$stage/source/infra/ansible.cfg" \
   ansible-playbook -i localhost, --diff "$stage/source/infra/host.yml" \

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 UPSTREAM_URL="${CLOUDROOM_UPSTREAM_URL:-https://github.com/davidondrej/cloudroom.git}"
 UPSTREAM_BRANCH="${CLOUDROOM_UPSTREAM_BRANCH:-main}"
 UPSTREAM_REF="HEAD"

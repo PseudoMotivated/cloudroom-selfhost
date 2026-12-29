@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 
 bootstrap() {
-  bash "$root/ops/bootstrap-host.sh" --artifacts "$artifacts" --container "$1" \
+  bash "$root/ops/host/bootstrap-host.sh" --artifacts "$artifacts" --container "$1" \
     -e "host_storage_pool=$pool" -e "data_volume_name=$2" "${host_options[@]}"
 }
 host_options=("$@")
