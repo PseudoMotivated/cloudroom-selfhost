@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  registerLxdMachineProvider,
+  type ExperimentalEnvironments,
+  type ExperimentalMachines,
+} from "./lxd-machine.ts";
+import { registerLxdServerAccess, type ExperimentalServerAccess } from "./server-access.ts";
+import {
   StdbBridgeClient,
   normalizeEnvironment,
   normalizeEvent,
@@ -14,6 +20,9 @@ import {
 
 interface MinimalPluginApi {
   pluginId: string;
+  experimental_machines?: ExperimentalMachines;
+  experimental_serverAccess?: ExperimentalServerAccess;
+  experimental_environments?: ExperimentalEnvironments;
   log: {
     debug(msg: string): void;
     info(msg: string): void;
@@ -235,6 +244,9 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
     };
   }
 
+  registerLxdServerAccess(room, getClient);
+  registerLxdMachineProvider(room, getClient);
+
   const unsubs: Array<() => void> = [];
   const registerEvent = (name: string, fn: (payload: Record<string, unknown>) => Promise<void>) => {
     const unsub = room.events.on(name, (payload) => {
@@ -289,6 +301,7 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
       { name: "sync", summary: "Force full project, environment, thread, and event mirror to SpacetimeDB", usage: "room-cli stdb sync [--json]" },
       { name: "consolidate", summary: "Consolidate live Cloudroom state into SpacetimeDB (Phase 2A batch)", usage: "room-cli stdb consolidate [--json]" },
       { name: "sandboxes", summary: "List LXC sandboxes tracked in SpacetimeDB", usage: "room-cli stdb sandboxes [--json]" },
+      { name: "machines", summary: "List tracked LXD sandbox machines", usage: "room-cli stdb machines [--json]" },
       { name: "loops", summary: "List SpacetimeDB-scheduled loops", usage: "room-cli stdb loops [--json]" },
     ],
     async run(argv: string[]) {
@@ -305,6 +318,10 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
             ? JSON.stringify({ ok: true, ...stats }, null, 2)
             : `Consolidated ${stats.projects} projects, ${stats.environments} environments, ${stats.threads} threads, ${stats.events} events into SpacetimeDB.`;
           return { exitCode: 0, stdout: `${out}\n` };
+        }
+        if (sub === "machines") {
+          const { machines } = await client.listMachines();
+          return { exitCode: 0, stdout: `${JSON.stringify(machines, null, 2)}\n` };
         }
         if (sub === "sandboxes" || sub === "loops") {
           const snap = await client.snapshot();

@@ -105,6 +105,23 @@ export interface SnapshotResponse {
   cloudCommands?: unknown[];
 }
 
+export interface HealthResponse extends Record<string, unknown> {
+  activeTemplate?: string | null;
+  lxc?: { ok: boolean; [key: string]: unknown };
+}
+
+interface MachineTarget {
+  key?: string;
+  hostId?: string;
+  sandboxName?: string;
+}
+
+interface MachineLifecycleResponse {
+  ok: boolean;
+  sandboxName: string;
+  lifecycle: string;
+}
+
 export class StdbBridgeClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -127,7 +144,7 @@ export class StdbBridgeClient {
     return out;
   }
 
-  async health(): Promise<Record<string, unknown>> {
+  async health(): Promise<HealthResponse> {
     const res = await fetch(`${this.baseUrl}/health`, {
       method: "GET",
       headers: { Accept: "application/json" },
@@ -136,7 +153,81 @@ export class StdbBridgeClient {
     if (!res.ok) {
       throw new Error(`bridge /health returned HTTP ${res.status}`);
     }
-    return (await res.json()) as Record<string, unknown>;
+    return (await res.json()) as HealthResponse;
+  }
+
+  private async machineRequest<T>(
+    action: string,
+    input: object = {},
+    timeoutMs = this.timeoutMs,
+  ): Promise<T> {
+    const res = await fetch(`${this.baseUrl}/api/desktop/machines`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({ ...input, action }),
+      signal: AbortSignal.timeout(Math.max(this.timeoutMs, timeoutMs)),
+    });
+    if (!res.ok) {
+      throw new Error(`bridge /api/desktop/machines (${action}) returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async allocateMachine(input: { key: string; template?: string }): Promise<{
+    launchKey: string;
+    sandboxName: string;
+    template: string;
+    gatePort: number;
+    lifecycle: string;
+  }> {
+    return this.machineRequest("allocate", input, 180_000);
+  }
+
+  async execMachine(input: {
+    key: string;
+    sandboxName?: string;
+    command: string[];
+    stdin?: string;
+    timeoutMs?: number;
+    cwd?: string;
+  }): Promise<{ exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }> {
+    return this.machineRequest("exec", input, (input.timeoutMs ?? 30_000) + 15_000);
+  }
+
+  async mintMachineGrant(input: { key: string; hostId: string }): Promise<{
+    id: string;
+    serverUrl: string;
+    headers: Record<string, string>;
+  }> {
+    return this.machineRequest("mintGrant", input);
+  }
+
+  async revokeMachineGrant(input: {
+    key: string;
+    hostId: string;
+    grantId?: string | null;
+  }): Promise<{ ok: boolean }> {
+    return this.machineRequest("revokeGrant", input);
+  }
+
+  async suspendMachine(input: MachineTarget): Promise<MachineLifecycleResponse> {
+    return this.machineRequest("suspend", input, 180_000);
+  }
+
+  async resumeMachine(input: MachineTarget): Promise<MachineLifecycleResponse> {
+    return this.machineRequest("resume", input, 180_000);
+  }
+
+  async removeMachine(input: MachineTarget): Promise<{ ok: boolean }> {
+    return this.machineRequest("remove", input, 180_000);
+  }
+
+  async reconcileCleanupMachine(input: { key: string }): Promise<{ ok: boolean }> {
+    return this.machineRequest("reconcileCleanup", input, 180_000);
+  }
+
+  async listMachines(): Promise<{ machines: Array<Record<string, unknown>> }> {
+    return this.machineRequest("list");
   }
 
   async snapshot(): Promise<SnapshotResponse> {

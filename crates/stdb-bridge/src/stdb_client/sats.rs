@@ -1,9 +1,10 @@
 use super::{
     CloudCommandKind, CloudCommandRecord, CloudCommandState, DesiredSandboxState,
     EnvironmentLifecycle, EnvironmentRowRecord, HistoryChunk, InteractionState, LoopMode,
-    LoopOutboxItem, LoopRecord, LoopRunState, PendingInteractionRecord, ProjectRecord,
-    QueuedMessageRecord, QueuedMessageState, SandboxLifecycle, SandboxPort, SandboxRecord,
-    StoreError, ThreadEventRecord, ThreadLifecycleState, ThreadRowRecord, parse_sats_opt,
+    LoopOutboxItem, LoopRecord, LoopRunState, MachineLifecycle, PendingInteractionRecord,
+    ProjectRecord, QueuedMessageRecord, QueuedMessageState, SandboxLifecycle, SandboxMachineRecord,
+    SandboxPort, SandboxRecord, StoreError, ThreadEventRecord, ThreadLifecycleState,
+    ThreadRowRecord, parse_sats_opt,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -534,4 +535,32 @@ pub(super) fn row_to_cloud_command(
         created_at_ms: row_i64(row, "created_at_ms").unwrap_or(0),
         updated_at_ms: row_i64(row, "updated_at_ms").unwrap_or(0),
     }))
+}
+
+pub(super) fn row_to_sandbox_machine(
+    row: &HashMap<String, Value>,
+) -> Result<SandboxMachineRecord, StoreError> {
+    let launch_key = row_str(row, "launch_key")
+        .ok_or_else(|| StoreError::Decode("sandbox_machine missing launch_key".to_owned()))?;
+    let sandbox_name = row_str(row, "sandbox_name")
+        .ok_or_else(|| StoreError::Decode("sandbox_machine missing sandbox_name".to_owned()))?;
+    let template_name = row_str(row, "template_name")
+        .ok_or_else(|| StoreError::Decode("sandbox_machine missing template_name".to_owned()))?;
+    let lifecycle = row
+        .get("lifecycle")
+        .map(MachineLifecycle::from_sats_json)
+        .transpose()?
+        .ok_or_else(|| StoreError::Decode("sandbox_machine missing lifecycle".to_owned()))?;
+    let created_at_ms = row_i64(row, "created_at_ms").unwrap_or(0);
+    let updated_at_ms = row_i64(row, "updated_at_ms").unwrap_or(created_at_ms);
+    Ok(SandboxMachineRecord {
+        launch_key,
+        sandbox_name,
+        host_id: row_str(row, "host_id"),
+        gate_token_hash: row_str(row, "gate_token_hash"),
+        template_name,
+        lifecycle,
+        created_at_ms,
+        updated_at_ms,
+    })
 }

@@ -55,12 +55,27 @@ pub struct CreateSandboxOptions {
     pub labels: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CreateMachineOptions {
+    pub template: String,
+    pub machine_gate_port: u16,
+    pub profiles: Vec<String>,
+    pub memory_limit: Option<String>,
+    pub cpu_limit: Option<String>,
+    pub pids_limit: Option<String>,
+    pub attach_gpu: bool,
+    pub storage_pool: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecOptions {
     pub env: BTreeMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
     pub user: Option<u32>,
+    pub group: Option<u32>,
+    pub stdin: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

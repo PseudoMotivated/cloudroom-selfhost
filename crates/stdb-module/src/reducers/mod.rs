@@ -2,11 +2,16 @@ use cloudroom_selfhost_protocol::validate_non_empty;
 use spacetimedb::Timestamp;
 
 pub mod loops;
+pub mod machines;
 pub mod sandboxes;
 pub mod settings;
 pub mod threads;
 
 pub use loops::{ack_loop_run, delete_loop, next_schedule_at, run_scheduled_loop, upsert_loop};
+pub use machines::{
+    delete_sandbox_machine, set_sandbox_machine_grant, update_sandbox_machine_state,
+    upsert_sandbox_machine,
+};
 pub use sandboxes::{
     ack_relay, append_diagnostic, delete_sandbox, enqueue_relay, put_history_chunk,
     update_sandbox_state, upsert_sandbox,

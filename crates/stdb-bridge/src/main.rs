@@ -1,5 +1,6 @@
 use cloudroom_lxc_driver::LxcSandboxDriver;
 use cloudroom_stdb_bridge::config::BridgeConfig;
+use cloudroom_stdb_bridge::machine_gate::{bind_machine_gate, spawn_machine_gate};
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
 use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
 use cloudroom_stdb_bridge::self_update::run_self_update_apply;
@@ -72,6 +73,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let reaper_handle = spawn_reaper_worker(state.clone(), shutdown_rx.clone());
 
     let listener = TcpListener::bind(&bind_addr).await?;
+    let gate_listener = bind_machine_gate(&state).await?;
+    let gate_handle = gate_listener.map(|sock| spawn_machine_gate(sock, state.clone(), shutdown_rx.clone()));
     let spare_handle = cloudroom_stdb_bridge::spare::spawn_worker(state.clone(), shutdown_rx);
     info!(
         listen = %format!("http://{bind_addr}"),
@@ -99,6 +102,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = spare_handle.await {
         warn!(error = %err, "spare worker join error");
+    }
+    if let Some(handle) = gate_handle
+        && let Err(err) = handle.await
+    {
+        warn!(error = %err, "machine gate join error");
     }
     Ok(())
 }

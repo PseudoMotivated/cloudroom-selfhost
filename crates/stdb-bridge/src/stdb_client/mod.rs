@@ -6,8 +6,9 @@ use self::sats::parse_sql_rows;
 pub use self::sats::{now_ms, parse_sats_bytes, unix_ms_to_iso8601};
 pub use cloudroom_selfhost_protocol::{
     CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
-    InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
-    SandboxLifecycle, SandboxPort, StateError, ThreadLifecycleState, parse_sats_opt, sats_opt,
+    InteractionState, LoopMode, LoopRunState, MachineLifecycle, QueuedMessageState, RelayAction,
+    RelayDeliveryState, SandboxLifecycle, SandboxPort, StateError, ThreadLifecycleState,
+    parse_sats_opt, sats_opt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -181,6 +182,18 @@ pub struct CloudCommandRecord {
     pub kind: CloudCommandKind,
     pub input_json: String,
     pub state: CloudCommandState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxMachineRecord {
+    pub launch_key: String,
+    pub sandbox_name: String,
+    pub host_id: Option<String>,
+    pub gate_token_hash: Option<String>,
+    pub template_name: String,
+    pub lifecycle: MachineLifecycle,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
