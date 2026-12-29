@@ -1,8 +1,6 @@
-use super::{
-    ApplyResult, Swap, TransactionKind, Update, env_value, executable, port, remove, rename,
-    sibling, sync_parent,
-};
-use std::env;
+use super::runner::{env_value, executable, port};
+use super::transaction::{Swap, TransactionKind, remove, rename, sibling, sync_parent};
+use super::{ApplyResult, Update};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -16,9 +14,7 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         "/var/cache/cloudroom-gui-build",
     ));
     if executable(&gui.join("node/bin/node")) {
-        let install = gui.join("node/bin");
-        let paths = std::iter::once(install).chain(env::split_paths(&update.runner.path));
-        update.runner.path = env::join_paths(paths).map_err(|error| error.to_string())?;
+        update.runner.prepend_path(gui.join("node/bin"))?;
     }
     let git = update
         .runner

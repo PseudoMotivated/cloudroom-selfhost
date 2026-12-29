@@ -1,27 +1,6 @@
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
-
-use crate::error::LxcError;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LxcBackendKind {
-    Lxd,
-}
-
-impl LxcBackendKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Lxd => "lxd",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,10 +18,10 @@ pub struct SandboxSummary {
     pub gpu_attached: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HostHealth {
     pub ok: bool,
-    pub backend: LxcBackendKind,
+    pub backend: &'static str,
     pub socket_path: String,
     pub os: String,
     pub cpu_count: u32,
@@ -124,40 +103,4 @@ impl ExecOutcome {
             Self::TimedOut => "",
         }
     }
-}
-
-pub type ExecResult = ExecOutcome;
-
-pub trait SandboxDriver: Send + Sync {
-    fn backend(&self) -> LxcBackendKind;
-    fn socket_path(&self) -> &str;
-    fn health(&self) -> BoxFuture<'_, Result<HostHealth, LxcError>>;
-    fn list(&self, prefix: Option<&str>) -> BoxFuture<'_, Result<Vec<SandboxSummary>, LxcError>>;
-    fn status(&self, name: &str) -> BoxFuture<'_, Result<SandboxState, LxcError>>;
-    fn get_core_port(&self, name: &str) -> BoxFuture<'_, Result<Option<u16>, LxcError>>;
-    fn create(
-        &self,
-        name: &str,
-        options: CreateSandboxOptions,
-    ) -> BoxFuture<'_, Result<(String, u16), LxcError>>;
-    fn start(&self, name: &str) -> BoxFuture<'_, Result<(), LxcError>>;
-    fn stop(&self, name: &str, force: bool) -> BoxFuture<'_, Result<(), LxcError>>;
-    fn delete(&self, name: &str) -> BoxFuture<'_, Result<(), LxcError>>;
-    fn exec(
-        &self,
-        name: &str,
-        command: Vec<String>,
-        options: ExecOptions,
-    ) -> BoxFuture<'_, Result<ExecResult, LxcError>>;
-    fn push_file(
-        &self,
-        name: &str,
-        remote_path: &str,
-        content: Vec<u8>,
-        mode: Option<&str>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> BoxFuture<'_, Result<(), LxcError>>;
-    fn pull_file(&self, name: &str, remote_path: &str) -> BoxFuture<'_, Result<Vec<u8>, LxcError>>;
-    fn allocate_port(&self, used_ports: &[u16]) -> BoxFuture<'_, Result<u16, LxcError>>;
 }

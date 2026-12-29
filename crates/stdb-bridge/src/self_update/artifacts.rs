@@ -1,7 +1,8 @@
-use super::{
-    ApplyResult, OPT_DIR, Original, Runner, Swap, TransactionKind, Update, executable, port,
-    remove, sibling, sync_file, sync_parent,
+use super::runner::{Runner, executable, port};
+use super::transaction::{
+    Original, Swap, TransactionKind, remove, sibling, sync_file, sync_parent,
 };
+use super::{ApplyResult, OPT_DIR, Update};
 use cloudroom_selfhost_protocol::update::{GitSha, Sha256Hex, UpdateOperation};
 use ring::digest::{Context, SHA256};
 use serde::Deserialize;

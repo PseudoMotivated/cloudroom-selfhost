@@ -1,5 +1,5 @@
 use crate::config::{BootstrapAuthPolicy, BridgeConfig};
-use crate::stdb_client::{SandboxRecord, StateStore, StoreError};
+use crate::stdb_client::{SandboxRecord, SpacetimeStore, StoreError};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http::HeaderMap;
@@ -104,7 +104,7 @@ pub fn verify_bootstrap_auth(headers: &HeaderMap, config: &BridgeConfig) -> bool
 
 pub async fn authenticate_core(
     headers: &HeaderMap,
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
 ) -> Result<Option<VerifiedCoreSandbox>, StoreError> {
     let Some(header) = authorization_header(headers) else {
         return Ok(None);

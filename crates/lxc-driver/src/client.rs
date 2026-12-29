@@ -13,23 +13,13 @@ use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
 
 use crate::error::LxcError;
-use crate::types::LxcBackendKind;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub const DEFAULT_SOCKET_CANDIDATES: &[(LxcBackendKind, &str)] = &[
-    (
-        LxcBackendKind::Lxd,
-        "/var/snap/lxd/common/lxd/unix.socket",
-    ),
-    (LxcBackendKind::Lxd, "/var/lib/lxd/unix.socket"),
+pub const DEFAULT_SOCKET_CANDIDATES: &[&str] = &[
+    "/var/snap/lxd/common/lxd/unix.socket",
+    "/var/lib/lxd/unix.socket",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedBackend {
-    pub backend: LxcBackendKind,
-    pub socket_path: String,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct LxcApiEnvelope<T = serde_json::Value> {
@@ -154,7 +144,11 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-pub fn detect_backend() -> Result<DetectedBackend, LxcError> {
+fn is_unix_socket(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+}
+
+pub fn detect_socket() -> Result<String, LxcError> {
     let read_env = |key| match std::env::var(key) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -164,24 +158,8 @@ pub fn detect_backend() -> Result<DetectedBackend, LxcError> {
     };
     let env_socket = read_env("CLOUDROOM_LXC_SOCKET")?;
     let env_backend = read_env("CLOUDROOM_LXC_BACKEND")?;
-    detect_backend_from(
-        env_socket.as_deref(),
-        env_backend.as_deref(),
-        DEFAULT_SOCKET_CANDIDATES,
-        |path| fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket()),
-    )
-}
 
-pub(crate) fn detect_backend_from<F>(
-    env_socket: Option<&str>,
-    env_backend: Option<&str>,
-    candidates: &[(LxcBackendKind, &str)],
-    exists: F,
-) -> Result<DetectedBackend, LxcError>
-where
-    F: Fn(&str) -> bool,
-{
-    if let Some(raw) = non_empty_trimmed(env_backend)
+    if let Some(raw) = non_empty_trimmed(env_backend.as_deref())
         && !raw.eq_ignore_ascii_case("lxd")
     {
         return Err(LxcError::Config(format!(
@@ -189,33 +167,23 @@ where
         )));
     }
 
-    if let Some(socket) = non_empty_trimmed(env_socket) {
-        if exists(socket) {
-            return Ok(DetectedBackend {
-                backend: LxcBackendKind::Lxd,
-                socket_path: socket.to_owned(),
-            });
+    if let Some(socket) = non_empty_trimmed(env_socket.as_deref()) {
+        if is_unix_socket(socket) {
+            return Ok(socket.to_owned());
         }
         return Err(LxcError::NoSocket {
             checked: socket.to_owned(),
         });
     }
 
-    for &(cand_kind, cand_path) in candidates {
-        if exists(cand_path) {
-            return Ok(DetectedBackend {
-                backend: cand_kind,
-                socket_path: cand_path.to_owned(),
-            });
+    for &cand_path in DEFAULT_SOCKET_CANDIDATES {
+        if is_unix_socket(cand_path) {
+            return Ok(cand_path.to_owned());
         }
     }
 
     Err(LxcError::NoSocket {
-        checked: candidates
-            .iter()
-            .map(|(_, p)| *p)
-            .collect::<Vec<_>>()
-            .join(", "),
+        checked: DEFAULT_SOCKET_CANDIDATES.join(", "),
     })
 }
 
@@ -254,24 +222,21 @@ fn try_parse_error_message(body: &[u8]) -> (String, Option<i64>) {
 
 #[derive(Debug, Clone)]
 pub struct LxcClient {
-    backend: LxcBackendKind,
     socket_path: String,
     default_timeout: Duration,
 }
 
 impl LxcClient {
     #[must_use]
-    pub fn new(socket_path: impl Into<String>, backend: LxcBackendKind) -> Self {
+    pub fn new(socket_path: impl Into<String>) -> Self {
         Self {
-            backend,
             socket_path: socket_path.into(),
             default_timeout: DEFAULT_TIMEOUT,
         }
     }
 
     pub fn auto() -> Result<Self, LxcError> {
-        let detected = detect_backend()?;
-        Ok(Self::new(detected.socket_path, detected.backend))
+        Ok(Self::new(detect_socket()?))
     }
 
     #[must_use]
@@ -281,18 +246,8 @@ impl LxcClient {
     }
 
     #[must_use]
-    pub fn backend(&self) -> LxcBackendKind {
-        self.backend
-    }
-
-    #[must_use]
     pub fn socket_path(&self) -> &str {
         &self.socket_path
-    }
-
-    #[must_use]
-    pub fn header_prefix(&self) -> &'static str {
-        "X-LXD"
     }
 
     #[must_use]
@@ -303,13 +258,12 @@ impl LxcClient {
         gid: u32,
         file_type: &str,
     ) -> BTreeMap<String, String> {
-        let prefix = self.header_prefix();
         let mut headers = BTreeMap::new();
-        headers.insert(format!("{prefix}-mode"), mode.to_owned());
-        headers.insert(format!("{prefix}-uid"), uid.to_string());
-        headers.insert(format!("{prefix}-gid"), gid.to_string());
-        headers.insert(format!("{prefix}-type"), file_type.to_owned());
-        headers.insert(format!("{prefix}-write"), "overwrite".to_owned());
+        headers.insert("X-LXD-mode".to_owned(), mode.to_owned());
+        headers.insert("X-LXD-uid".to_owned(), uid.to_string());
+        headers.insert("X-LXD-gid".to_owned(), gid.to_string());
+        headers.insert("X-LXD-type".to_owned(), file_type.to_owned());
+        headers.insert("X-LXD-write".to_owned(), "overwrite".to_owned());
         headers
     }
 

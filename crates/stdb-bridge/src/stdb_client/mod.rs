@@ -1,9 +1,9 @@
+mod mutations;
+mod queries;
 mod sats;
-mod store_impl;
 
 use self::sats::parse_sql_rows;
 pub use self::sats::{now_ms, parse_sats_bytes, unix_ms_to_iso8601};
-use cloudroom_lxc_driver::BoxFuture;
 pub use cloudroom_selfhost_protocol::{
     CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
     InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
@@ -11,7 +11,7 @@ pub use cloudroom_selfhost_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -183,129 +183,6 @@ pub struct CloudCommandRecord {
     pub state: CloudCommandState,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-pub trait StateStore: Send + Sync {
-    fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>>;
-    fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_env_secrets(&self) -> BoxFuture<'_, Result<BTreeMap<String, String>, StoreError>>;
-    fn set_env_secret(&self, key: &str, value: &str) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn delete_env_secret(&self, key: &str) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_logins(&self) -> BoxFuture<'_, Result<BTreeMap<String, Value>, StoreError>>;
-    fn set_login(&self, name: &str, payload_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn delete_login(&self, name: &str) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_sandboxes(&self) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>>;
-    fn get_sandbox(
-        &self,
-        thread_id: &str,
-    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>>;
-    fn get_sandbox_by_store(
-        &self,
-        store_id: &str,
-    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>>;
-    fn list_children(
-        &self,
-        parent_thread_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>>;
-    fn upsert_sandbox(
-        &self,
-        record: SandboxRecord,
-    ) -> BoxFuture<'_, Result<SandboxRecord, StoreError>>;
-    fn update_sandbox_state(
-        &self,
-        thread_id: &str,
-        desired_state: DesiredSandboxState,
-        lifecycle: SandboxLifecycle,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>>;
-
-    fn put_history_chunk(
-        &self,
-        chunk: HistoryChunk,
-        if_none_match_star: bool,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn list_history_chunks(
-        &self,
-        store_id: &str,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<HistoryChunk>, StoreError>>;
-
-    fn enqueue_relay(
-        &self,
-        from_thread_id: &str,
-        to_thread_id: &str,
-        request_id: &str,
-        action: RelayAction,
-        payload_json: &str,
-    ) -> BoxFuture<'_, Result<Option<u64>, StoreError>>;
-    fn ack_relay(
-        &self,
-        id: u64,
-        delivery: RelayDeliveryState,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>>;
-    fn get_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<Option<LoopRecord>, StoreError>>;
-    fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>>;
-    fn delete_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<bool, StoreError>>;
-
-    fn list_pending_loop_runs(&self) -> BoxFuture<'_, Result<Vec<LoopOutboxItem>, StoreError>>;
-    fn ack_loop_run(
-        &self,
-        id: u64,
-        next_state: LoopRunState,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn append_diagnostic(
-        &self,
-        store_id: &str,
-        kind: &str,
-        payload_json: &str,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StoreError>>;
-    fn upsert_project(&self, record: ProjectRecord) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn list_threads(&self) -> BoxFuture<'_, Result<Vec<ThreadRowRecord>, StoreError>>;
-    fn upsert_thread_row(&self, record: ThreadRowRecord) -> BoxFuture<'_, Result<(), StoreError>>;
-    fn list_thread_events(
-        &self,
-        thread_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<ThreadEventRecord>, StoreError>>;
-    fn append_thread_event(
-        &self,
-        thread_id: &str,
-        sequence: u64,
-        kind: &str,
-        payload_json: &str,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRowRecord>, StoreError>>;
-    fn upsert_environment(
-        &self,
-        record: EnvironmentRowRecord,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_queued_messages(&self) -> BoxFuture<'_, Result<Vec<QueuedMessageRecord>, StoreError>>;
-    fn upsert_queued_message(
-        &self,
-        record: QueuedMessageRecord,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_interactions(&self)
-    -> BoxFuture<'_, Result<Vec<PendingInteractionRecord>, StoreError>>;
-    fn upsert_interaction(
-        &self,
-        record: PendingInteractionRecord,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    fn list_cloud_commands(&self) -> BoxFuture<'_, Result<Vec<CloudCommandRecord>, StoreError>>;
-    fn upsert_cloud_command(
-        &self,
-        record: CloudCommandRecord,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
 }
 
 pub fn sql_escape(input: &str) -> String {

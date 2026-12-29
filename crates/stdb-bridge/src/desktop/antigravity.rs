@@ -1,7 +1,7 @@
 use super::logins::inject_saved_logins;
 use super::non_empty_str;
 use super::sandboxes::safe_status;
-use crate::{AgyLoginRun, AppState};
+use crate::AppState;
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::DesiredSandboxState;
 use http::StatusCode;
@@ -12,6 +12,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
+
+pub struct AgyLoginRun {
+    pub child: tokio::process::Child,
+    pub stdin: Option<tokio::process::ChildStdin>,
+    pub home_dir: PathBuf,
+    pub started_at: Instant,
+}
 
 fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
