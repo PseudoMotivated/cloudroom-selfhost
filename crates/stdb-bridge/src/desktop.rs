@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use cloudroom_lxc_driver::{CORE_ENV_PATH, ExecOptions, SandboxBootstrap, SandboxState, serialize_env_file};
 use cloudroom_selfhost_protocol::{
-    AutoDeletePolicy, DesiredSandboxState, LoopMode, SandboxLifecycle, SandboxPort,
-    ThreadAccessLevel,
+    AutoDeletePolicy, DesiredSandboxState, LoopKind, LoopMode, LoopOrigin, LxcObservedState,
+    SandboxLifecycle, SandboxPort, SandboxWakePlan, ThreadAccessLevel, resolve_wake_plan,
 };
 use http::{HeaderMap, Method, StatusCode};
 use ring::digest::{SHA256, digest};
@@ -380,12 +380,25 @@ async fn observe_sandbox<'a>(
     }
 }
 
+fn observed_lxc_state(status: SandboxState) -> LxcObservedState {
+    match status {
+        SandboxState::Missing => LxcObservedState::Missing,
+        SandboxState::Stopped => LxcObservedState::Stopped,
+        SandboxState::Running => LxcObservedState::Running,
+    }
+}
+
 async fn wait_for_core(state: &AppState, rec: &SandboxRecord) -> bool {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    if state.core_ready_timeout.is_zero() {
+        return true;
+    }
+    tokio::time::timeout(state.core_ready_timeout, async {
         while !core_is_ready(state, rec).await {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }).await.is_ok()
+    })
+    .await
+    .is_ok()
 }
 
 async fn build_core_env(
@@ -830,159 +843,219 @@ async fn ensure_sandbox_awake(
         .as_ref()
         .map(|r| r.sandbox_name.clone())
         .unwrap_or_else(|| sandbox_name_for_thread(thread));
-    let status = state.driver.status(&sandbox_name).await.map_err(|_| LXD_UNREACHABLE.to_owned())?;
-    if existing.is_none() && status != SandboxState::Missing {
-        return Ok((StatusCode::OK, build_view(thread, SandboxViewState::Failed {
-            generation: 1,
-            issue: UNASSIGNED_SANDBOX,
-        })));
-    }
+    let status = state
+        .driver
+        .status(&sandbox_name)
+        .await
+        .map_err(|_| LXD_UNREACHABLE.to_owned())?;
+    let plan = resolve_wake_plan(existing.is_some(), observed_lxc_state(status));
 
-    let (mut record, source) = if let Some(mut rec) = existing.clone()
-        && status == SandboxState::Running
-    {
-        let next_session = non_empty_str(body.get("session"))
-            .or_else(|| rec.session_id().map(ToOwned::to_owned));
-        if let Some(p) = non_empty_str(body.get("parent")) {
-            rec.parent_thread_id = Some(p);
+    let (mut record, source, target_session) = match (plan, existing) {
+        (SandboxWakePlan::OrphanedExisting(_), _) => {
+            return Ok((
+                StatusCode::OK,
+                build_view(
+                    thread,
+                    SandboxViewState::Failed {
+                        generation: 1,
+                        issue: UNASSIGNED_SANDBOX,
+                    },
+                ),
+            ));
         }
-        rec.desired_state = DesiredSandboxState::Running;
-        rec.lifecycle = SandboxLifecycle::Running(next_session);
-        rec.updated_at_ms = now_ms();
-        (rec, WakeSource::Reuse)
-    } else if let Some(mut rec) = existing.clone()
-        && status == SandboxState::Stopped
-    {
-        crate::reaper::enforce_max_running(state, thread).await;
-        state
-            .driver
-            .start(&sandbox_name)
+        (SandboxWakePlan::Reuse, Some(mut rec)) => {
+            let next_session = non_empty_str(body.get("session"))
+                .or_else(|| rec.session_id().map(ToOwned::to_owned));
+            if let Some(p) = non_empty_str(body.get("parent")) {
+                rec.parent_thread_id = Some(p);
+            }
+            rec.desired_state = DesiredSandboxState::Running;
+            rec.lifecycle = SandboxLifecycle::Running(next_session.clone());
+            rec.updated_at_ms = now_ms();
+            (rec, WakeSource::Reuse, next_session)
+        }
+        (SandboxWakePlan::Resume, Some(mut rec)) => {
+            crate::reaper::enforce_max_running(state, thread).await;
+            state
+                .driver
+                .start(&sandbox_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            inject_saved_logins(state, &sandbox_name).await;
+            let next_session = non_empty_str(body.get("session"))
+                .or_else(|| rec.session_id().map(ToOwned::to_owned));
+            if let Some(p) = non_empty_str(body.get("parent")) {
+                rec.parent_thread_id = Some(p);
+            }
+            rec.desired_state = DesiredSandboxState::Running;
+            rec.lifecycle = SandboxLifecycle::Running(next_session.clone());
+            rec.updated_at_ms = now_ms();
+            (rec, WakeSource::Resume, next_session)
+        }
+        (SandboxWakePlan::CreateFromTemplate, existing) => {
+            crate::reaper::enforce_max_running(state, thread).await;
+            let used_ports: Vec<u16> = state
+                .store
+                .list_sandboxes()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|s| s.core_port.get())
+                .collect();
+            let core_token = random_hex_32().map_err(|e| e.to_string())?;
+            let store_id = existing
+                .as_ref()
+                .map(|r| r.store_id.clone())
+                .unwrap_or_else(|| make_store_id(thread));
+            let secrets = existing
+                .as_ref()
+                .map(|r| r.secrets.clone())
+                .unwrap_or_else(|| parse_secrets_field(body.get("secrets")));
+            let environment_id = existing
+                .as_ref()
+                .and_then(|r| r.environment_id.clone())
+                .or_else(|| non_empty_str(body.get("environment_id")));
+            let allow_mac = existing
+                .as_ref()
+                .map(|r| r.allow_mac)
+                .unwrap_or_else(|| body.get("allow_mac").and_then(Value::as_bool).unwrap_or(true));
+            let attach_gpu = existing
+                .as_ref()
+                .map(|r| r.gpu_attached)
+                .unwrap_or(state.config.attach_gpu_by_default);
+
+            let core_env = build_core_env(
+                &state.config,
+                state.store.as_ref(),
+                &store_id,
+                &core_token,
+                secrets.as_deref(),
+            )
             .await
             .map_err(|e| e.to_string())?;
-        inject_saved_logins(state, &sandbox_name).await;
-        let next_session = non_empty_str(body.get("session"))
-            .or_else(|| rec.session_id().map(ToOwned::to_owned));
-        if let Some(p) = non_empty_str(body.get("parent")) {
-            rec.parent_thread_id = Some(p);
-        }
-        rec.desired_state = DesiredSandboxState::Running;
-        rec.lifecycle = SandboxLifecycle::Running(next_session);
-        rec.updated_at_ms = now_ms();
-        (rec, WakeSource::Resume)
-    } else {
-        crate::reaper::enforce_max_running(state, thread).await;
-        let used_ports: Vec<u16> = state
-            .store
-            .list_sandboxes()
+
+            let mut labels = BTreeMap::new();
+            labels.insert("thread".to_owned(), thread.to_owned());
+            labels.insert("store".to_owned(), store_id.clone());
+
+            let template_path = state.config.template_state_path.clone();
+            let template_lock = tokio::task::spawn_blocking(move || {
+                crate::state_cli::lock_template_directory(&template_path, false)
+            })
             .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|s| s.core_port.get())
-            .collect();
-        let core_token = random_hex_32().map_err(|e| e.to_string())?;
-        let store_id = existing
-            .as_ref()
-            .map(|r| r.store_id.clone())
-            .unwrap_or_else(|| make_store_id(thread));
-        let secrets = existing
-            .as_ref()
-            .map(|r| r.secrets.clone())
-            .unwrap_or_else(|| parse_secrets_field(body.get("secrets")));
-        let environment_id = existing
-            .as_ref()
-            .and_then(|r| r.environment_id.clone())
-            .or_else(|| non_empty_str(body.get("environment_id")));
-        let allow_mac = existing
-            .as_ref()
-            .map(|r| r.allow_mac)
-            .unwrap_or_else(|| body.get("allow_mac").and_then(Value::as_bool).unwrap_or(true));
-        let attach_gpu = existing
-            .as_ref()
-            .map(|r| r.gpu_attached)
-            .unwrap_or(state.config.attach_gpu_by_default);
-
-        let core_env = build_core_env(
-            &state.config,
-            state.store.as_ref(),
-            &store_id,
-            &core_token,
-            secrets.as_deref(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let mut labels = BTreeMap::new();
-        labels.insert("thread".to_owned(), thread.to_owned());
-        labels.insert("store".to_owned(), store_id.clone());
-
-        let template_path = state.config.template_state_path.clone();
-        let template_lock = tokio::task::spawn_blocking(move || {
-            crate::state_cli::lock_template_directory(&template_path, false)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        let active_template = state.config.resolve_active_sandbox_template()?;
-        let mut claimed = None;
-        if !attach_gpu && let Some(spare) = crate::spare::take(state, &active_template) {
-            let activate = async {
-                let env = serialize_env_file(&core_env).map_err(|e| e.to_string())?;
-                state.driver.push_file(
-                    &spare.name, CORE_ENV_PATH, env.into_bytes(), Some("0640"), Some(0), Some(0),
-                ).await.map_err(|e| e.to_string())?;
-                inject_saved_logins(state, &spare.name).await;
-                let start = state.driver.exec(&spare.name, vec![
-                    "systemctl".into(), "start".into(), "cloudroom.service".into(),
-                ], ExecOptions { timeout_ms: Some(5_000), ..ExecOptions::default() })
-                    .await.map_err(|e| e.to_string())?;
-                if start.exit_code() != Some(0) {
-                    return Err("Core service could not start in the spare".to_owned());
+            .map_err(|e| e.to_string())??;
+            let active_template = state.config.resolve_active_sandbox_template()?;
+            let mut claimed = None;
+            if !attach_gpu && let Some(spare) = crate::spare::take(state, &active_template) {
+                let activate = async {
+                    let env = serialize_env_file(&core_env).map_err(|e| e.to_string())?;
+                    state
+                        .driver
+                        .push_file(
+                            &spare.name,
+                            CORE_ENV_PATH,
+                            env.into_bytes(),
+                            Some("0640"),
+                            Some(0),
+                            Some(0),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    inject_saved_logins(state, &spare.name).await;
+                    let start = state
+                        .driver
+                        .exec(
+                            &spare.name,
+                            vec![
+                                "systemctl".into(),
+                                "start".into(),
+                                "cloudroom.service".into(),
+                            ],
+                            ExecOptions {
+                                timeout_ms: Some(5_000),
+                                ..ExecOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if start.exit_code() != Some(0) {
+                        return Err("Core service could not start in the spare".to_owned());
+                    }
+                    Ok::<_, String>(())
                 }
-                Ok::<_, String>(())
-            }.await;
-            match activate {
-                Ok(()) => claimed = Some(spare),
-                Err(error) => {
-                    tracing::warn!(%error, sandbox = %spare.name, "could not claim the sandbox spare");
-                    state.driver.delete(&spare.name).await.map_err(|e| e.to_string())?;
+                .await;
+                match activate {
+                    Ok(()) => claimed = Some(spare),
+                    Err(error) => {
+                        tracing::warn!(%error, sandbox = %spare.name, "could not claim the sandbox spare");
+                        state
+                            .driver
+                            .delete(&spare.name)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
-        }
-        let (created_name, created_port, source) = if let Some(spare) = claimed {
-            (spare.name, spare.port, WakeSource::Spare)
-        } else {
-            let core_port = state.driver.allocate_port(&used_ports).await.map_err(|e| e.to_string())?;
-            let (name, port) = state.driver.create(&sandbox_name, crate::spare::clone_options(
-                state, active_template, core_port, SandboxBootstrap::Thread(core_env), attach_gpu, labels,
-            )).await.map_err(|e| e.to_string())?;
-            inject_saved_logins(state, &name).await;
-            (name, port, WakeSource::Template)
-        };
-        drop(template_lock);
-        let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
+            let (created_name, created_port, source) = if let Some(spare) = claimed {
+                (spare.name, spare.port, WakeSource::Spare)
+            } else {
+                let core_port = state
+                    .driver
+                    .allocate_port(&used_ports)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (name, port) = state
+                    .driver
+                    .create(
+                        &sandbox_name,
+                        crate::spare::clone_options(
+                            state,
+                            active_template,
+                            core_port,
+                            SandboxBootstrap::Thread(core_env),
+                            attach_gpu,
+                            labels,
+                        ),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                inject_saved_logins(state, &name).await;
+                (name, port, WakeSource::Template)
+            };
+            drop(template_lock);
+            let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
 
-        let now = now_ms();
-        let initial_session = non_empty_str(body.get("session"))
-            .or_else(|| existing.as_ref().and_then(|r| r.session_id().map(ToOwned::to_owned)));
-        let rec = SandboxRecord {
-            thread_id: thread.to_owned(),
-            sandbox_name: created_name,
-            store_id,
-            core_port: valid_port,
-            core_url: format!("http://127.0.0.1:{}", valid_port.get()),
-            core_token,
-            parent_thread_id: non_empty_str(body.get("parent"))
-                .or_else(|| existing.as_ref().and_then(|r| r.parent_thread_id.clone())),
-            environment_id,
-            secrets,
-            allow_mac,
-            gpu_attached: attach_gpu,
-            desired_state: DesiredSandboxState::Running,
-            lifecycle: SandboxLifecycle::Running(initial_session),
-            generation: existing.as_ref().map(|r| r.generation).unwrap_or(1),
-            created_at_ms: existing.as_ref().map(|r| r.created_at_ms).unwrap_or(now),
-            updated_at_ms: now,
-        };
-        (rec, source)
+            let now = now_ms();
+            let initial_session = non_empty_str(body.get("session"))
+                .or_else(|| existing.as_ref().and_then(|r| r.session_id().map(ToOwned::to_owned)));
+            // Persist as `Provisioning` before Core readiness probing so retries never re-clone
+            // over an already-created container if Core fails to start.
+            let rec = SandboxRecord {
+                thread_id: thread.to_owned(),
+                sandbox_name: created_name,
+                store_id,
+                core_port: valid_port,
+                core_url: format!("http://127.0.0.1:{}", valid_port.get()),
+                core_token,
+                parent_thread_id: non_empty_str(body.get("parent"))
+                    .or_else(|| existing.as_ref().and_then(|r| r.parent_thread_id.clone())),
+                environment_id,
+                secrets,
+                allow_mac,
+                gpu_attached: attach_gpu,
+                desired_state: DesiredSandboxState::Running,
+                lifecycle: SandboxLifecycle::Provisioning,
+                generation: existing.as_ref().map(|r| r.generation).unwrap_or(1),
+                created_at_ms: existing.as_ref().map(|r| r.created_at_ms).unwrap_or(now),
+                updated_at_ms: now,
+            };
+            (rec, source, initial_session)
+        }
+        (_, None) => {
+            return Err(format!(
+                "Invariant violation: wake plan '{plan:?}' requires an existing sandbox record."
+            ));
+        }
     };
 
     record = state
@@ -991,10 +1064,25 @@ async fn ensure_sandbox_awake(
         .await
         .map_err(|e| e.to_string())?;
     if !wait_for_core(state, &record).await {
-        return Ok((StatusCode::OK, build_view(thread, SandboxViewState::Failed {
-            generation: record.generation,
-            issue: CORE_UNREACHABLE,
-        })));
+        return Ok((
+            StatusCode::OK,
+            build_view(
+                thread,
+                SandboxViewState::Failed {
+                    generation: record.generation,
+                    issue: CORE_UNREACHABLE,
+                },
+            ),
+        ));
+    }
+    if matches!(record.lifecycle, SandboxLifecycle::Provisioning) {
+        record.lifecycle = SandboxLifecycle::Running(target_session);
+        record.updated_at_ms = now_ms();
+        record = state
+            .store
+            .upsert_sandbox(record)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok((
@@ -1211,12 +1299,7 @@ async fn handle_sandboxes(
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                let next_lifecycle = match status {
-                    SandboxState::Missing => SandboxLifecycle::Missing,
-                    SandboxState::Running | SandboxState::Stopped => {
-                        SandboxLifecycle::Stopped(rec.session_id().map(ToOwned::to_owned))
-                    }
-                };
+                let next_lifecycle = rec.lifecycle.clone().after_stop(observed_lxc_state(status));
                 state
                     .store
                     .update_sandbox_state(&thread, desired, next_lifecycle)
@@ -1265,13 +1348,7 @@ async fn handle_sandboxes(
             };
             if let Some(mut rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
                 if let Some(s) = non_empty_str(body.get("session")) {
-                    rec.lifecycle = match rec.lifecycle {
-                        SandboxLifecycle::Running(_) => SandboxLifecycle::Running(Some(s)),
-                        SandboxLifecycle::Stopped(_) | SandboxLifecycle::Provisioning => {
-                            SandboxLifecycle::Stopped(Some(s))
-                        }
-                        SandboxLifecycle::Missing => SandboxLifecycle::Missing,
-                    };
+                    rec.lifecycle = rec.lifecycle.with_session(Some(s));
                 }
                 if body.get("parent") == Some(&Value::Null) {
                     rec.parent_thread_id = None;
@@ -2616,16 +2693,8 @@ async fn handle_environment(
 fn format_loop_for_api(rec: &LoopRecord) -> Value {
     let payload = &rec.payload;
     let schedule = &rec.schedule;
-    let origin = if payload.get("origin").and_then(Value::as_str) == Some("agent") {
-        "agent"
-    } else {
-        "app"
-    };
-    let kind = if payload.get("kind").and_then(Value::as_str) == Some("wake") {
-        "wake"
-    } else {
-        "loop"
-    };
+    let origin = LoopOrigin::from_opt_str(payload.get("origin").and_then(Value::as_str));
+    let kind = LoopKind::from_opt_str(payload.get("kind").and_then(Value::as_str));
     let secrets = payload.get("secrets").and_then(Value::as_array).map(|arr| {
         arr.iter()
             .filter_map(Value::as_str)
@@ -2647,10 +2716,10 @@ fn format_loop_for_api(rec: &LoopRecord) -> Value {
         "last_error": null,
         "failures": 0,
         "runs": payload.get("runs").and_then(Value::as_u64).unwrap_or(0),
-        "origin": origin,
+        "origin": origin.as_str(),
         "created_at": unix_ms_to_iso8601(rec.created_at_ms),
         "updated_at": unix_ms_to_iso8601(rec.updated_at_ms),
-        "kind": kind,
+        "kind": kind.as_str(),
         "new_thread": payload.get("new_thread").and_then(Value::as_bool).unwrap_or(false),
         "script": payload.get("script").and_then(Value::as_str),
         "secrets": secrets,
@@ -2748,19 +2817,11 @@ async fn handle_automations(
             );
             payload.insert(
                 "origin".to_owned(),
-                json!(if body.get("origin").and_then(Value::as_str) == Some("agent") {
-                    "agent"
-                } else {
-                    "app"
-                }),
+                json!(LoopOrigin::from_opt_str(body.get("origin").and_then(Value::as_str)).as_str()),
             );
             payload.insert(
                 "kind".to_owned(),
-                json!(if body.get("kind").and_then(Value::as_str) == Some("wake") {
-                    "wake"
-                } else {
-                    "loop"
-                }),
+                json!(LoopKind::from_opt_str(body.get("kind").and_then(Value::as_str)).as_str()),
             );
             payload.insert(
                 "priority".to_owned(),

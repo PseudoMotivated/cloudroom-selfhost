@@ -42,6 +42,7 @@ pub struct AppState {
     pub(crate) refill_spare: Arc<tokio::sync::Notify>,
     pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
     pub relay_timeout: Duration,
+    pub core_ready_timeout: Duration,
     pub wake_retry_count: usize,
     pub wake_retry_delay: Duration,
 }
@@ -56,6 +57,7 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client");
+        let core_ready_timeout = Duration::from_secs(config.core_ready_timeout_secs);
         Self {
             config: Arc::new(config),
             store,
@@ -67,6 +69,7 @@ impl AppState {
             refill_spare: Arc::new(tokio::sync::Notify::new()),
             agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_timeout: Duration::from_secs(30),
+            core_ready_timeout,
             wake_retry_count: 20,
             wake_retry_delay: Duration::from_millis(300),
         }
@@ -379,6 +382,7 @@ mod tests {
             sandbox_idle_sleep_secs: 1800,
             sandbox_max_running: 0,
             sandbox_reaper_interval_secs: 60,
+            core_ready_timeout_secs: 10,
             attach_gpu_by_default: false,
             storage_pool: None,
             spacetimedb_url: "http://127.0.0.1:3000".to_owned(),
