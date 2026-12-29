@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 dest=$(realpath -m "${1:?Usage: package-release.sh DIRECTORY}")
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -35,8 +35,8 @@ export PATH="$stage/node/bin:$PATH"
 git init -q "$stage/upstream"
 git -C "$stage/upstream" fetch --depth=1 https://github.com/davidondrej/cloudroom.git "$upstream_sha"
 git -C "$stage/upstream" checkout --detach FETCH_HEAD
-if [ -x "$root/ops/ui-patches.sh" ]; then
-  bash "$root/ops/ui-patches.sh" apply "$stage/upstream"
+if [ -x "$root/ops/release/ui-patches.sh" ]; then
+  bash "$root/ops/release/ui-patches.sh" apply "$stage/upstream"
 else
   git -C "$stage/upstream" apply "$root/patches/gui-selfhost-bootstrap.patch"
 fi

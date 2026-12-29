@@ -279,7 +279,7 @@ impl Candidate<'_, '_> {
     ) -> ApplyResult<()> {
         let update = self.update;
         let runner = &update.runner;
-        let builder = source.join("ops/build-sandbox-template.sh");
+        let builder = source.join("ops/sandbox/build-sandbox-template.sh");
         let fail_fetch = |reason| {
             self.record_failure(CandidateFailureStage::Fetch, reason, &inputs.core_version)
         };
@@ -288,7 +288,7 @@ impl Candidate<'_, '_> {
         };
         if !builder.is_file() {
             return Err(fail_fetch(format!(
-                "missing ops/build-sandbox-template.sh in {}",
+                "missing ops/sandbox/build-sandbox-template.sh in {}",
                 update.short_sha()
             )));
         }

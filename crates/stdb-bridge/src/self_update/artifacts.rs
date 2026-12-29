@@ -15,13 +15,13 @@ const WASM: &str = "cloudroom_stdb_module.wasm";
 const RELEASE_BRIDGE: &str = "cloudroom-stdb-bridge-linux-x86_64";
 const OPS_ARCHIVE: &str = "cloudroom-selfhost-ops.tar.gz";
 const HELPERS: [(&str, &str); 3] = [
-    ("action-graph.sh", "/usr/local/bin/cloudroom-action-graph"),
+    ("host/action-graph.sh", "/usr/local/bin/cloudroom-action-graph"),
     (
-        "consolidate-to-stdb.sh",
+        "migrate/consolidate-to-stdb.sh",
         "/usr/local/bin/cloudroom-consolidate",
     ),
     (
-        "tailnet-gui-proxy.mjs",
+        "host/tailnet-gui-proxy.mjs",
         "/usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs",
     ),
 ];
@@ -72,7 +72,7 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         let source = update.stage.join("ops").join(name);
         let destination = PathBuf::from(destination);
         if nonempty(&source) {
-            if name == "tailnet-gui-proxy.mjs" {
+            if name.ends_with("tailnet-gui-proxy.mjs") {
                 proxy_changed = hash(&destination).ok().as_deref() != Some(&hash(&source)?);
                 if !proxy_changed {
                     continue;
@@ -288,6 +288,10 @@ fn download_ci(update: &mut Update<'_>, gh: &Path) -> ApplyResult<(PathBuf, Path
     fs::create_dir(&helpers).map_err(|error| format!("creating {}: {error}", helpers.display()))?;
     for (name, _) in HELPERS {
         let target = helpers.join(name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("creating {}: {error}", parent.display()))?;
+        }
         let output = File::create(&target)
             .map_err(|error| format!("creating {}: {error}", target.display()))?;
         let endpoint = format!(

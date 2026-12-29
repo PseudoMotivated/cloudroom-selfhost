@@ -34,7 +34,7 @@
   ansible.builtin.command:
     argv:
       - bash
-      - "{{ cloudroom_repo_root }}/ops/setup-lxc-network.sh"
+      - "{{ cloudroom_repo_root }}/ops/sandbox/setup-lxc-network.sh"
       - --acl-config
       - --acl
       - "{{ lxd_acl }}"

@@ -77,10 +77,10 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         )?;
     }
 
-    let patcher = selfhost.join("ops/ui-patches.sh");
+    let patcher = selfhost.join("ops/release/ui-patches.sh");
     if executable(&patcher) {
         runner.log(format_args!(
-            "Applying bootstrap + UI patches via ops/ui-patches.sh..."
+            "Applying bootstrap + UI patches via ops/release/ui-patches.sh..."
         ));
         runner.run(
             runner

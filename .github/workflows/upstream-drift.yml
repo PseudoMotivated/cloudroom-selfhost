@@ -21,7 +21,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          bash ops/upstream-check.sh --json > drift.json
+          bash ops/release/upstream-check.sh --json > drift.json
           code=$?
           cat drift.json
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
