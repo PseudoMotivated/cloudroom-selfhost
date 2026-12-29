@@ -1,4 +1,4 @@
-use cloudroom_lxc_driver::{LxcSandboxDriver, SandboxDriver};
+use cloudroom_lxc_driver::LxcSandboxDriver;
 use cloudroom_stdb_bridge::config::BridgeConfig;
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
 use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
@@ -64,7 +64,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         stdb_client,
     ));
 
-    let driver: Arc<dyn SandboxDriver> = Arc::new(LxcSandboxDriver::auto()?);
+    let driver = Arc::new(LxcSandboxDriver::auto()?);
     let state = Arc::new(AppState::new(config.clone(), store, driver));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -1,4 +1,5 @@
-use super::{ApplyResult, Update, env_path, executable};
+use super::runner::{env_path, executable, port};
+use super::{ApplyResult, Update};
 use crate::state_cli::read_template_state;
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureStage, CandidateOutcome, SemVer, Sha256Hex, TemplateName, UpdateOperation,
@@ -81,7 +82,7 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
 }
 
 pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResult<String> {
-    let port = super::port("CLOUDROOM_BRIDGE_PORT", 9860)?;
+    let port = port("CLOUDROOM_BRIDGE_PORT", 9860)?;
     let lxc = lxc_path(update)?;
     prune_interrupted(update, &lxc)?;
     let inputs = TemplateInputs::load(update)?;

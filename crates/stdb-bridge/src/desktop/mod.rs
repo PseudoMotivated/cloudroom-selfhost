@@ -1,16 +1,21 @@
 mod antigravity;
+mod automations;
 mod codex;
+mod environment;
 mod logins;
 mod sandboxes;
 mod settings;
+mod wake;
 
 use self::antigravity::handle_antigravity;
+pub use self::antigravity::AgyLoginRun;
+use self::automations::handle_automations;
+pub use self::automations::loop_templates;
 use self::codex::handle_codex_accounts;
+use self::environment::handle_environment;
 use self::logins::handle_logins;
 use self::sandboxes::{handle_sandboxes, handle_vps};
-use self::settings::{
-    handle_auto_delete, handle_automations, handle_environment, handle_handoff, handle_thread_access,
-};
+use self::settings::{handle_auto_delete, handle_handoff, handle_thread_access};
 pub use self::settings::unlimited_usage_response;
 use crate::AppState;
 use crate::auth::authenticate_desktop;
@@ -64,10 +69,6 @@ fn json_response(status: StatusCode, body: Value) -> Response {
         Json(body),
     )
         .into_response()
-}
-
-pub async fn loop_templates() -> Response {
-    json_response(StatusCode::OK, json!([]))
 }
 
 pub fn sandbox_name_for_thread(thread_id: &str) -> String {

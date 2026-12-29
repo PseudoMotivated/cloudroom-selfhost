@@ -1,0 +1,437 @@
+mod env;
+mod exec;
+mod health;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use http::Method;
+use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
+
+use crate::client::{LxcClient, LxcRequestOptions, RequestBody, encode_uri_component};
+use crate::error::LxcError;
+use crate::types::{
+    CreateSandboxOptions, SandboxBootstrap, SandboxState, SandboxSummary,
+};
+
+use self::env::{
+    LxcInstance, extract_core_port, has_gpu_device, is_cloudroom_sandbox, map_state,
+};
+pub use self::env::{serialize_env_file, validate_sandbox_name};
+
+pub const PORT_MIN: u16 = 20_000;
+pub const PORT_MAX: u16 = 29_999;
+pub const CORE_PORT_INTERNAL: u16 = 9840;
+pub const CORE_ENV_PATH: &str = "/etc/cloudroom/core.env";
+
+const CORE_ENV_MODE: &str = "0640";
+const DEFAULT_PIDS_LIMIT: &str = "8192";
+const START_TIMEOUT_SECONDS: u64 = 30;
+const STOP_TIMEOUT_SECONDS: u64 = 30;
+
+async fn can_bind_loopback_port(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).await.is_ok()
+}
+
+fn is_graceful_stop_timeout(err: &LxcError) -> bool {
+    match err {
+        LxcError::Timeout(_) => true,
+        LxcError::Api { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("context deadline exceeded") || lower.contains("timed out")
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LxcSandboxDriver {
+    pub(super) client: LxcClient,
+}
+
+impl LxcSandboxDriver {
+    pub fn auto() -> Result<Self, LxcError> {
+        Ok(Self {
+            client: LxcClient::auto()?,
+        })
+    }
+
+    #[must_use]
+    pub fn new(socket_path: impl Into<String>) -> Self {
+        Self {
+            client: LxcClient::new(socket_path),
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_timeout(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &LxcClient {
+        &self.client
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &str {
+        self.client.socket_path()
+    }
+
+    async fn inspect(&self, name: &str) -> Result<Option<LxcInstance>, LxcError> {
+        validate_sandbox_name(name)?;
+        let path = format!("/1.0/instances/{}", encode_uri_component(name));
+        match self
+            .client
+            .sync::<LxcInstance>(Method::GET, &path, LxcRequestOptions::default())
+            .await
+        {
+            Ok(instance) => Ok(instance),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_stop_state(&self, path: &str, force: bool) -> Result<(), LxcError> {
+        let res = self
+            .client
+            .async_operation::<Value>(
+                Method::PUT,
+                path,
+                LxcRequestOptions {
+                    body: RequestBody::Json(json!({
+                        "action": "stop",
+                        "timeout": STOP_TIMEOUT_SECONDS,
+                        "force": force,
+                    })),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(LxcError::Api { ref message, .. })
+                if message.to_ascii_lowercase().contains("already stopped") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list(&self, prefix: Option<&str>) -> Result<Vec<SandboxSummary>, LxcError> {
+        let instances = self
+            .client
+            .sync::<Vec<LxcInstance>>(
+                Method::GET,
+                "/1.0/instances?recursion=1",
+                LxcRequestOptions::default(),
+            )
+            .await?
+            .unwrap_or_default();
+
+        let mut out: Vec<SandboxSummary> = instances
+            .into_iter()
+            .filter(is_cloudroom_sandbox)
+            .filter(|inst| prefix.is_none_or(|p| inst.name.starts_with(p)))
+            .map(|inst| {
+                let core_port = extract_core_port(&inst);
+                let gpu_attached = has_gpu_device(&inst);
+                let status = map_state(inst.status.as_deref());
+                SandboxSummary {
+                    name: inst.name,
+                    status,
+                    core_port,
+                    gpu_attached,
+                }
+            })
+            .collect();
+
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub async fn status(&self, name: &str) -> Result<SandboxState, LxcError> {
+        Ok(match self.inspect(name).await? {
+            Some(instance) => map_state(instance.status.as_deref()),
+            None => SandboxState::Missing,
+        })
+    }
+
+    pub async fn get_core_port(&self, name: &str) -> Result<Option<u16>, LxcError> {
+        Ok(self
+            .inspect(name)
+            .await?
+            .and_then(|instance| extract_core_port(&instance)))
+    }
+
+    pub async fn create(
+        &self,
+        name: &str,
+        options: CreateSandboxOptions,
+    ) -> Result<(String, u16), LxcError> {
+        validate_sandbox_name(name)?;
+        if options.template.trim().is_empty() {
+            return Err(LxcError::InvalidInput(
+                "Sandbox template name is required.".to_owned(),
+            ));
+        }
+        if options.core_port == 0 {
+            return Err(LxcError::InvalidInput(format!(
+                "Invalid core_port: {}",
+                options.core_port
+            )));
+        }
+
+        let serialized_env = match options.bootstrap {
+            SandboxBootstrap::Thread(env) => Some(serialize_env_file(&env)?),
+            SandboxBootstrap::Spare => None,
+        };
+
+        let mut config = Map::new();
+        for (raw_key, value) in options.labels {
+            let key = if raw_key.starts_with("user.cloudroom.") {
+                raw_key
+            } else {
+                format!("user.cloudroom.{raw_key}")
+            };
+            config.insert(key, Value::String(value));
+        }
+
+        if let Some(mem) = options.memory_limit.filter(|s| !s.is_empty()) {
+            config.insert("limits.memory".to_owned(), Value::String(mem));
+        }
+        if let Some(cpu) = options.cpu_limit.filter(|s| !s.is_empty()) {
+            config.insert("limits.cpu".to_owned(), Value::String(cpu));
+        }
+
+        config.insert(
+            "security.privileged".to_owned(),
+            Value::String("false".to_owned()),
+        );
+        config.insert(
+            "security.nesting".to_owned(),
+            Value::String("true".to_owned()),
+        );
+        let pids_limit = options
+            .pids_limit
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_PIDS_LIMIT.to_owned());
+        config.insert("limits.processes".to_owned(), Value::String(pids_limit));
+        config.insert(
+            "user.cloudroom.sandbox".to_owned(),
+            Value::String("true".to_owned()),
+        );
+        config.insert(
+            "user.cloudroom.port".to_owned(),
+            Value::String(options.core_port.to_string()),
+        );
+
+        let mut devices = Map::new();
+        devices.insert(
+            "core-api".to_owned(),
+            json!({
+                "type": "proxy",
+                "listen": format!("tcp:127.0.0.1:{}", options.core_port),
+                "connect": format!("tcp:127.0.0.1:{CORE_PORT_INTERNAL}"),
+            }),
+        );
+        if let Some(cb_port) = options.callback_port.filter(|&p| p > 0) {
+            devices.insert(
+                "core-callback".to_owned(),
+                json!({
+                    "type": "proxy",
+                    "bind": "instance",
+                    "listen": format!("tcp:127.0.0.1:{cb_port}"),
+                    "connect": format!("tcp:127.0.0.1:{cb_port}"),
+                }),
+            );
+        }
+        if options.attach_gpu {
+            devices.insert("gpu".to_owned(), json!({ "type": "gpu" }));
+        }
+        if let Some(pool) = options.storage_pool.filter(|s| !s.is_empty()) {
+            devices.insert(
+                "root".to_owned(),
+                json!({
+                    "path": "/",
+                    "type": "disk",
+                    "pool": pool,
+                }),
+            );
+        }
+
+        let mut body = Map::new();
+        body.insert("name".to_owned(), Value::String(name.to_owned()));
+        body.insert("type".to_owned(), Value::String("container".to_owned()));
+        body.insert(
+            "source".to_owned(),
+            json!({
+                "type": "copy",
+                "source": options.template,
+                "instance_only": true,
+            }),
+        );
+        body.insert("config".to_owned(), Value::Object(config));
+        body.insert("devices".to_owned(), Value::Object(devices));
+        if !options.profiles.is_empty() {
+            body.insert("profiles".to_owned(), json!(options.profiles));
+        }
+
+        self.client
+            .async_operation::<Value>(
+                Method::POST,
+                "/1.0/instances",
+                LxcRequestOptions {
+                    body: RequestBody::Json(Value::Object(body)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+
+        let init_result = async {
+            if let Some(env) = serialized_env {
+                self.push_file(
+                    name,
+                    CORE_ENV_PATH,
+                    env.into_bytes(),
+                    Some(CORE_ENV_MODE),
+                    Some(0),
+                    Some(0),
+                )
+                .await?;
+            } else {
+                match self.pull_file(name, CORE_ENV_PATH).await {
+                    Err(err) if err.is_not_found() => {}
+                    Err(err) => return Err(err),
+                    Ok(_) => {
+                        return Err(LxcError::InvalidInput(
+                            "Spare template already contains per-thread Core settings".to_owned(),
+                        ));
+                    }
+                }
+            }
+            self.start(name).await
+        }
+        .await;
+
+        if let Err(err) = init_result {
+            if let Err(cleanup_err) = self.delete(name).await {
+                tracing::warn!(
+                    sandbox = %name,
+                    error = %cleanup_err,
+                    "Best-effort sandbox rollback delete failed"
+                );
+            }
+            return Err(err);
+        }
+
+        Ok((name.to_owned(), options.core_port))
+    }
+
+    pub async fn start(&self, name: &str) -> Result<(), LxcError> {
+        validate_sandbox_name(name)?;
+        let path = format!("/1.0/instances/{}/state", encode_uri_component(name));
+        self.client
+            .async_operation::<Value>(
+                Method::PUT,
+                &path,
+                LxcRequestOptions {
+                    body: RequestBody::Json(json!({
+                        "action": "start",
+                        "timeout": START_TIMEOUT_SECONDS,
+                    })),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stop(&self, name: &str, force: bool) -> Result<(), LxcError> {
+        validate_sandbox_name(name)?;
+        let path = format!("/1.0/instances/{}/state", encode_uri_component(name));
+        let res = self.send_stop_state(&path, force).await;
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if !force && is_graceful_stop_timeout(&err) => {
+                tracing::warn!(
+                    sandbox = %name,
+                    error = %err,
+                    "graceful sandbox stop timed out; falling back to forced stop"
+                );
+                self.send_stop_state(&path, true).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn delete(&self, name: &str) -> Result<(), LxcError> {
+        validate_sandbox_name(name)?;
+        if self.status(name).await? == SandboxState::Missing {
+            return Ok(());
+        }
+        self.stop(name, true).await?;
+        let path = format!("/1.0/instances/{}", encode_uri_component(name));
+        match self
+            .client
+            .async_operation::<Value>(Method::DELETE, &path, LxcRequestOptions::default(), None)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(LxcError::Api { ref message, .. })
+                if message.to_ascii_lowercase().contains("instance is running") =>
+            {
+                self.stop(name, true).await?;
+                match self
+                    .client
+                    .async_operation::<Value>(
+                        Method::DELETE,
+                        &path,
+                        LxcRequestOptions::default(),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.is_not_found() => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn allocate_port(&self, used_ports: &[u16]) -> Result<u16, LxcError> {
+        let mut used: HashSet<u16> = used_ports.iter().copied().collect();
+        let existing = self.list(None).await?;
+        for sandbox in existing {
+            if let Some(port) = sandbox.core_port {
+                used.insert(port);
+            }
+        }
+
+        for port in PORT_MIN..=PORT_MAX {
+            if used.contains(&port) {
+                continue;
+            }
+            if can_bind_loopback_port(port).await {
+                return Ok(port);
+            }
+        }
+
+        Err(LxcError::NoFreePort {
+            min: PORT_MIN,
+            max: PORT_MAX,
+        })
+    }
+}

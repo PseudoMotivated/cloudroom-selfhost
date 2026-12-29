@@ -168,10 +168,30 @@ lxc exec "$CLIENT_CT" -- env \
   E2E_CORE_SSH_TARGET="cr-e2e-core" \
   python3 /opt/cloudroom/blackbox-e2e.py
 
+sandbox_ct_for_thread() {
+  local tid=$1
+  lxc exec "$SERVER_CT" -- python3 - "$tid" <<'PY'
+import json, sys, urllib.request
+tid = sys.argv[1]
+req = urllib.request.Request(
+    "http://127.0.0.1:3000/v1/database/cloudroom/sql",
+    data=f"SELECT sandbox_name FROM sandbox WHERE thread_id = '{tid}'".encode(),
+    headers={"Content-Type": "text/plain"},
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    data = json.loads(resp.read().decode())
+rows = data[0]["rows"]
+if not rows:
+    raise SystemExit(f"no sandbox row for {tid}")
+print(rows[0][0])
+PY
+}
+
 echo ""
 echo "==> [7] Testing declarative drift plan (cloudroom-self-update --plan) + atomic template promotion + failing candidate + rollback..."
 
-lxc exec "$SERVER_CT" -- /snap/bin/lxc exec room-thr-e2e-parent -- bash -lc 'echo "uncommitted-work-survives" > /code/uncommitted-e2e.txt'
+PARENT_CT=$(sandbox_ct_for_thread thr_e2e_parent)
+lxc exec "$SERVER_CT" -- /snap/bin/lxc exec "$PARENT_CT" -- bash -lc 'echo "uncommitted-work-survives" > /code/uncommitted-e2e.txt'
 
 lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --plan main
 
@@ -181,14 +201,14 @@ PROMOTED_TPL=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge sta
 echo "Promoted active template: ${PROMOTED_TPL}"
 [[ "$PROMOTED_TPL" == cloudroom-sandbox-* ]] || { echo "Expected promoted generation name, got: $PROMOTED_TPL" >&2; exit 1; }
 
-lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
+lxc exec "$SERVER_CT" -- env PARENT_CT="$PARENT_CT" bash -euo pipefail -c '
   export PATH="/snap/bin:$PATH"
   if lxc list --format=csv -c n | grep -q "^room-canary-"; then
     echo "ERROR: leaked canary container after promotion" >&2
     exit 1
   fi
-  test "$(lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
-  lxc exec room-thr-e2e-parent -- systemctl is-active cloudroom.service >/dev/null
+  test "$(lxc exec "$PARENT_CT" -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
+  lxc exec "$PARENT_CT" -- systemctl is-active cloudroom.service >/dev/null
 '
 
 lxc exec "$CLIENT_CT" -- env \
@@ -196,14 +216,15 @@ lxc exec "$CLIENT_CT" -- env \
   E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
   python3 /opt/cloudroom/blackbox-e2e.py --verify-template-wake "$PROMOTED_TPL" thr_e2e_post_promo
 
-lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" bash -euo pipefail -c '
+POST_PROMO_CT=$(sandbox_ct_for_thread thr_e2e_post_promo)
+lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" POST_PROMO_CT="$POST_PROMO_CT" bash -euo pipefail -c '
   export PATH="/snap/bin:$PATH"
-  GOT_NAME=$(lxc exec room-thr-e2e-post-promo -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"name\"])")
-  GOT_VER=$(lxc exec room-thr-e2e-post-promo -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"coreVersion\"])")
+  GOT_NAME=$(lxc exec "$POST_PROMO_CT" -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"name\"])")
+  GOT_VER=$(lxc exec "$POST_PROMO_CT" -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"coreVersion\"])")
   test "$GOT_NAME" = "$EXPECTED_TPL"
   test "$GOT_VER" = "0.1.99"
-  lxc exec room-thr-e2e-post-promo -- su -s /bin/bash cloudroom-agent -c "sudo -n true"
-  echo "Verified new sandbox cloned from ${GOT_NAME} (core=${GOT_VER}) with working agent sudo."
+  lxc exec "$POST_PROMO_CT" -- su -s /bin/bash cloudroom-agent -c "sudo -n true"
+  echo "Verified new sandbox ${POST_PROMO_CT} cloned from ${GOT_NAME} (core=${GOT_VER}) with working agent sudo."
 '
 
 check_failed_template() {
@@ -213,7 +234,7 @@ check_failed_template() {
     exit 1
   fi
 
-lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" EXPECTED_STAGES="$expected_stages" bash -euo pipefail -c '
+lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" EXPECTED_STAGES="$expected_stages" PARENT_CT="$PARENT_CT" bash -euo pipefail -c '
   export PATH="/snap/bin:$PATH"
   STATUS_JSON=$(/opt/cloudroom/cloudroom-stdb-bridge state show-status \
     --state /var/lib/cloudroom-selfupdate/template-state.json \
@@ -239,7 +260,7 @@ PY
     echo "ERROR: leaked containers after failed candidate: $LEAKS" >&2
     exit 1
   fi
-  test "$(lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
+  test "$(lxc exec "$PARENT_CT" -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
 '
 }
 check_failed_template broken-core-test "canary_systemd canary_core_health"
@@ -266,7 +287,7 @@ done
 
 echo ""
 echo "==> [8] In-place WASM republish + restarting SpacetimeDB + cloudroom-bridge inside ${SERVER_CT} and verifying durability..."
-lxc exec "$SERVER_CT" -- bash -lc '
+lxc exec "$SERVER_CT" -- env PARENT_CT="$PARENT_CT" bash -lc '
   set -euo pipefail
   /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom
   systemctl restart spacetimedb.service
@@ -279,8 +300,8 @@ lxc exec "$SERVER_CT" -- bash -lc '
     curl -fsS http://127.0.0.1:9860/health >/dev/null 2>&1 && break
     sleep 0.25
   done
-  /snap/bin/lxc exec room-thr-e2e-parent -- systemctl is-active cloudroom.service
-  test "$(/snap/bin/lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
+  /snap/bin/lxc exec "$PARENT_CT" -- systemctl is-active cloudroom.service
+  test "$(/snap/bin/lxc exec "$PARENT_CT" -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
 '
 
 lxc exec "$CLIENT_CT" -- env \
