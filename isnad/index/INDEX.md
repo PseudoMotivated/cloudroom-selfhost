@@ -19,3 +19,4 @@ python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
 - [0008.md](../entries/0008.md) — Tailscale Serve caller-proof proxy (`tailnet-gui-proxy.mjs`) and constant-time typed auth proofs (`DesktopPrincipal`, `VerifiedCoreSandbox`).
 - [0009.md](../entries/0009.md) — Engineering hygiene: single `README.md`, black-box E2E-only testing ban, and zero-comment ratchet with `/delete-comment`.
 - [0010.md](../entries/0010.md) — Modular decomposition (`desktop/`, `stdb_client/`), Rust privileged updater (`self_update/` + allowlisted `conf.rs`), complete non-E2E test removal, and lifecycle-grouped `ops/{host,sandbox,release,migrate}/` (refines `0004`, `0009`).
+- [0011.md](../entries/0011.md) — No fallbacks that leave a degraded install (FFmpeg, not X11).

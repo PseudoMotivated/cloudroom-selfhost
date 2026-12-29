@@ -9,6 +9,7 @@ Audience: omnimaths. State invariants, contracts, and failure modes directly; om
 - **Declarative infra + ephemeral events (`infra/`)**: Ansible (`infra/host.yml` for outer `cloudroom-server` + `cloudroom-data` volume; `infra/server.yml` for nested LXD, service users, updater, systemd units) converges durable server config with `--check --diff`; `room-*` sandboxes and canary template promotions are pure ephemeral runtime events backed by `/var/lib/cloudroom-selfupdate/template-state.json`.
 - **LXD only (`crates/lxc-driver`)**: local Unix socket (`core.https_address` unset). No Docker/Incus dependencies.
 - **Network boundary (`ops/sandbox/setup-lxc-network.sh`)**: isolated bridge `cloudroom-br0` (`10.244.0.1/24`, IPv6 disabled) with `security.acls=cloudroom-sandbox-acl` attached on the bridge (LXD 5.21+). Blocks RFC1918, CGNAT, link-local, and lateral container traffic; permits only gateway DNS (53), DHCP (67), control-plane callback (`9860`), and public egress.
+- **No degraded fallbacks (FFmpeg, not X11 — ADR `0011`)**: fail fast and loudly on unmet preconditions. Never add `dir`-pool fallbacks, unverified legacy template fallbacks, silent invalid-env defaults, Incus/nonexistent-socket fallbacks, or implicit tool downloads (`npx --yes`). Only transactional rollback to a previously verified state is permitted.
 - **Web exposure**: `tailnet-gui-proxy` (`127.0.0.1:39887 -> 127.0.0.1:39886`) via `tailscale serve --bg`. Never `tailscale funnel`.
 
 ## Identity & Metadata Anti-Leak
