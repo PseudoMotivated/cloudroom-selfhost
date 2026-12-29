@@ -104,22 +104,31 @@ async fn handle_allocate(
         .get_sandbox_machine(&key)
         .await
         .map_err(|e| e.to_string())?
-        && existing.lifecycle != MachineLifecycle::Removed
     {
-        let status = state
-            .driver
-            .status(&existing.sandbox_name)
-            .await
-            .map_err(|e| e.to_string())?;
-        if status == SandboxState::Stopped {
+        let status = if existing.lifecycle == MachineLifecycle::Removed {
+            SandboxState::Missing
+        } else {
             state
                 .driver
-                .start(&existing.sandbox_name)
+                .status(&existing.sandbox_name)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if status == SandboxState::Missing {
+            state
+                .store
+                .delete_sandbox_machine(&key)
                 .await
                 .map_err(|e| e.to_string())?;
-            inject_saved_logins(state, &existing.sandbox_name).await;
-        }
-        if status != SandboxState::Missing {
+        } else {
+            if status == SandboxState::Stopped {
+                state
+                    .driver
+                    .start(&existing.sandbox_name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                inject_saved_logins(state, &existing.sandbox_name).await;
+            }
             if existing.lifecycle != MachineLifecycle::Running {
                 state
                     .store
