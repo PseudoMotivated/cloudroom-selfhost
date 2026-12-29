@@ -18,6 +18,7 @@ const ALLOWED_USERS = new Set(
 );
 const PROOF_ID_RE = /^[0-9a-f]{12}-[0-9a-f]{32}$/u;
 const MAX_RETRY_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 let cachedToken = null;
@@ -240,65 +241,96 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on("upgrade", async (req, clientSocket, head) => {
+  clientSocket.on("error", () => clientSocket.destroy());
   const gate = checkTailscaleGate(req.headers);
   if (!gate.ok) {
-    clientSocket.write(`HTTP/1.1 ${gate.status} Forbidden\r\nConnection: close\r\n\r\n`);
-    clientSocket.destroy();
+    clientSocket.end(`HTTP/1.1 ${gate.status} Forbidden\r\nConnection: close\r\n\r\n`);
+    clientSocket.destroySoon();
     return;
   }
 
-  let token;
-  try {
-    token = await acquireCallerToken(false);
-  } catch {
-    clientSocket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
-    clientSocket.destroy();
-    return;
+  let upstreamSocket = null;
+  clientSocket.once("close", () => upstreamSocket?.destroy());
+
+  const lines = [`${req.method || "GET"} ${req.url || "/"} HTTP/1.1`];
+  const raw = req.rawHeaders || [];
+  for (let i = 0; i < raw.length; i += 2) {
+    const key = raw[i];
+    if (!key || key.toLowerCase() === "x-cloudroom-caller") continue;
+    lines.push(`${key}: ${raw[i + 1]}`);
   }
+  const request = lines.join("\r\n");
 
-  const upstreamSocket = net.connect(
-    Number(UPSTREAM_URL.port || 80),
-    UPSTREAM_URL.hostname,
-    () => {
-      const lines = [`${req.method || "GET"} ${req.url || "/"} HTTP/1.1`];
-      const raw = req.rawHeaders || [];
-      for (let i = 0; i < raw.length; i += 2) {
-        const key = raw[i];
-        const val = raw[i + 1];
-        if (!key || key.toLowerCase() === "x-cloudroom-caller") continue;
-        lines.push(`${key}: ${val}`);
-      }
-      lines.push(`x-cloudroom-caller: ${token}`);
-      lines.push("", "");
-      upstreamSocket.write(lines.join("\r\n"));
-      if (head && head.length > 0) {
-        upstreamSocket.write(head);
-      }
-      clientSocket.pipe(upstreamSocket);
-      upstreamSocket.pipe(clientSocket);
-    },
-  );
-
-  let checkedFirstChunk = false;
-  upstreamSocket.on("data", (chunk) => {
-    if (!checkedFirstChunk) {
-      checkedFirstChunk = true;
-      const headStr = chunk.subarray(0, 32).toString("ascii");
-      if (headStr.startsWith("HTTP/1.1 401")) {
-        cachedToken = null;
-      }
+  const sendUnavailable = () => {
+    if (!clientSocket.destroyed) {
+      clientSocket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      clientSocket.destroySoon();
     }
-  });
-
-  const closeBoth = () => {
-    if (!clientSocket.destroyed) clientSocket.destroy();
-    if (!upstreamSocket.destroyed) upstreamSocket.destroy();
   };
-  upstreamSocket.on("error", () => {
-    cachedToken = null;
-    closeBoth();
-  });
-  clientSocket.on("error", closeBoth);
+
+  function connectUpstream(token, allowRetry) {
+    if (clientSocket.destroyed) return;
+
+    const socket = net.connect(Number(UPSTREAM_URL.port || 80), UPSTREAM_URL.hostname);
+    upstreamSocket = socket;
+    const response = Buffer.allocUnsafe(MAX_UPGRADE_HEADER_BYTES);
+    let responseLength = 0;
+
+    socket.once("connect", () => {
+      socket.write(`${request}\r\nx-cloudroom-caller: ${token}\r\n\r\n`);
+      if (head.length > 0) socket.write(head);
+    });
+    socket.on("error", () => {
+      if (cachedToken === token) cachedToken = null;
+    });
+    socket.once("close", (hadError) => {
+      if (upstreamSocket === socket && (hadError || !clientSocket.writableEnded)) {
+        clientSocket.destroy();
+      }
+    });
+    socket.on("data", readResponse);
+
+    function readResponse(chunk) {
+      const searchFrom = Math.max(0, responseLength - 3);
+      const copied = chunk.copy(response, responseLength, 0, MAX_UPGRADE_HEADER_BYTES - responseLength);
+      responseLength += copied;
+      const buffered = response.subarray(0, responseLength);
+      if (buffered.indexOf("\r\n\r\n", searchFrom) === -1) {
+        if (responseLength === MAX_UPGRADE_HEADER_BYTES) socket.destroy();
+        return;
+      }
+
+      const statusLine = buffered.subarray(0, buffered.indexOf("\r\n")).toString("latin1");
+      const status = /^HTTP\/1\.[01] (\d{3})(?: .*)?$/u.exec(statusLine)?.[1];
+      if (!status) {
+        socket.destroy();
+        return;
+      }
+
+      socket.pause();
+      socket.off("data", readResponse);
+      if (status === "401") {
+        if (cachedToken === token) cachedToken = null;
+        if (allowRetry) {
+          upstreamSocket = null;
+          socket.destroy();
+          acquireCallerToken(true).then((fresh) => connectUpstream(fresh, false)).catch(sendUnavailable);
+          return;
+        }
+      }
+
+      clientSocket.write(buffered);
+      if (copied < chunk.length) clientSocket.write(chunk.subarray(copied));
+      socket.pipe(clientSocket);
+      clientSocket.pipe(socket);
+    }
+  }
+
+  try {
+    connectUpstream(await acquireCallerToken(), true);
+  } catch {
+    sendUnavailable();
+  }
 });
 
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {

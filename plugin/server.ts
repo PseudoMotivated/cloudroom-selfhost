@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -58,7 +58,7 @@ const DEFAULT_BRIDGE_URL = "http://127.0.0.1:9860";
 const RECONCILE_INTERVAL_MS = 60_000;
 const EVENT_BATCH_LIMIT = 100;
 
-function readPersistedDesktopToken(): string {
+function readPersistedDesktopToken(): string | null {
   const envToken = process.env.CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN?.trim();
   if (envToken) return envToken;
   const candidates = [
@@ -67,19 +67,26 @@ function readPersistedDesktopToken(): string {
       : "",
     "/var/lib/cloudroom-selfhost/control-plane.json",
     join(homedir(), ".local", "share", "cloudroom-selfhost", "control-plane.json"),
+    "/etc/cloudroom/control-plane.json",
   ].filter(Boolean);
 
   for (const path of candidates) {
-    if (!existsSync(path)) continue;
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as { desktopToken?: string };
       if (typeof parsed.desktopToken === "string" && parsed.desktopToken.trim().length >= 32) {
         return parsed.desktopToken.trim();
       }
-    } catch {
+    } catch (error) {
+      const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+      if (code === "ENOENT") continue;
+      console.warn("Failed to read or parse the control-plane config", {
+        path,
+        code,
+        error: error instanceof Error ? error.name : "Unknown error",
+      });
     }
   }
-  return "";
+  return null;
 }
 
 function extractArray(value: unknown, keys: string[]): Record<string, unknown>[] {
@@ -132,7 +139,7 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
       typeof cfg.desktopToken === "string" && cfg.desktopToken.trim()
         ? cfg.desktopToken.trim()
         : readPersistedDesktopToken();
-    return new StdbBridgeClient({ bridgeUrl, token });
+    return new StdbBridgeClient({ bridgeUrl, token: token ?? "" });
   }
 
   async function syncThreadEvents(client: StdbBridgeClient, threadId: string): Promise<number> {
