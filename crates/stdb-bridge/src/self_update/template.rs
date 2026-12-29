@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Stdio};
 
 pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
     if let Some(state) = read_template_state(&update.paths.template_state)?
@@ -60,7 +60,7 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
         .pointer
         .previous()
         .ok_or_else(|| "no previous template generation recorded for rollback".to_owned())?;
-    let name = previous.name().as_str();
+    let name = previous.name.as_str();
     if !update
         .runner
         .quiet(update.runner.command(&lxc).args(["info", name]))
@@ -83,28 +83,21 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
 pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResult<String> {
     let port = super::port("CLOUDROOM_BRIDGE_PORT", 9860)?;
     let lxc = lxc_path(update)?;
-    let legacy = &update.conf.legacy_template_name;
-    let legacy_exists = update
-        .runner
-        .quiet(update.runner.command(&lxc).args(["info", legacy]));
-    if !update.paths.template_state.is_file() && legacy_exists {
-        update
-            .runner
-            .run(update.state_command("seed-legacy").args(["--name", legacy]))?;
-    }
     prune_interrupted(update, &lxc)?;
     let inputs = TemplateInputs::load(update)?;
     if inputs.pinned
         && let Some(state) = read_template_state(&update.paths.template_state)?
-        && let Some(active) = state.pointer.active().generation()
-        && active.builder_sha.as_str() == update.resolved_sha
-        && active.core_version.as_str() == inputs.core_version
-        && active.gpu == inputs.gpu
     {
-        update.runner.log(format_args!(
-            "The active sandbox template already matches this release."
-        ));
-        return Ok(inputs.core_version);
+        let active = state.pointer.active();
+        if active.builder_sha.as_str() == update.resolved_sha
+            && active.core_version.as_str() == inputs.core_version
+            && active.gpu == inputs.gpu
+        {
+            update.runner.log(format_args!(
+                "The active sandbox template already matches this release."
+            ));
+            return Ok(inputs.core_version);
+        }
     }
 
     let short = &update.resolved_sha[..8];
@@ -114,7 +107,6 @@ pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResu
     let candidate = Candidate {
         update,
         lxc: &lxc,
-        legacy_exists,
         name: format!(
             "cloudroom-sandbox-{short}-{}-{}",
             stamp.trim(),
@@ -170,11 +162,11 @@ fn prune_interrupted(update: &Update<'_>, lxc: &Path) -> ApplyResult<()> {
                 .get("user.cloudroom.canary")
                 .is_some_and(|tag| tag == "true");
         let keep = state.as_ref().is_some_and(|state| {
-            name == state.pointer.active().name().as_str()
+            name == state.pointer.active().name.as_str()
                 || state
                     .pointer
                     .previous()
-                    .is_some_and(|slot| name == slot.name().as_str())
+                    .is_some_and(|generation| name == generation.name.as_str())
         });
         if (candidate || canary) && !keep {
             TemplateName::new(name).map_err(|error| error.to_string())?;
@@ -265,7 +257,6 @@ struct Metadata {
 struct Candidate<'a, 'update> {
     update: &'a Update<'update>,
     lxc: &'a Path,
-    legacy_exists: bool,
     name: String,
     canary: String,
 }
@@ -387,7 +378,6 @@ impl Candidate<'_, '_> {
         if !inputs.core_version.is_empty() {
             promote.args(["--requested-core-version", &inputs.core_version]);
         }
-        self.add_legacy(&mut promote);
         runner.run(&mut promote).map_err(|_| {
             format!(
                 "candidate {} failed verification or promotion; see status",
@@ -490,12 +480,6 @@ impl Candidate<'_, '_> {
             .map_err(|_| "failed to start canary container".to_owned())
     }
 
-    fn add_legacy(&self, command: &mut Command) {
-        if self.legacy_exists {
-            command.args(["--seed-legacy", &self.update.conf.legacy_template_name]);
-        }
-    }
-
     fn record_failure(
         &self,
         stage: CandidateFailureStage,
@@ -524,7 +508,6 @@ impl Candidate<'_, '_> {
         if !core_version.is_empty() {
             command.args(["--core-version", core_version]);
         }
-        self.add_legacy(&mut command);
         let _ = update.runner.run(&mut command);
         format!("template update failed at {}: {reason}", stage.as_str())
     }

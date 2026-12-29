@@ -124,8 +124,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 
     match state.config.resolve_active_sandbox_template() {
-        Ok(template) => {
-            body.insert("activeTemplate".to_owned(), json!(template));
+        Ok(active_template) => {
+            body.insert("activeTemplate".to_owned(), json!(active_template));
         }
         Err(err) => {
             degraded = true;

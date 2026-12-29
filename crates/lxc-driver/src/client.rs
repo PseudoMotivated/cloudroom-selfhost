@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::time::Duration;
 
 use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
@@ -22,7 +23,6 @@ pub const DEFAULT_SOCKET_CANDIDATES: &[(LxcBackendKind, &str)] = &[
         "/var/snap/lxd/common/lxd/unix.socket",
     ),
     (LxcBackendKind::Lxd, "/var/lib/lxd/unix.socket"),
-    (LxcBackendKind::Incus, "/var/lib/incus/unix.socket"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,44 +150,29 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_backend_kind(raw: &str, source: &str) -> Result<LxcBackendKind, LxcError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "incus" => Ok(LxcBackendKind::Incus),
-        "lxd" => Ok(LxcBackendKind::Lxd),
-        _ => Err(LxcError::Config(format!(
-            "Invalid {source} value \"{raw}\": expected \"incus\" or \"lxd\"."
-        ))),
-    }
-}
-
-fn infer_backend_from_socket(socket_path: &str) -> LxcBackendKind {
-    if socket_path.to_ascii_lowercase().contains("incus") {
-        LxcBackendKind::Incus
-    } else {
-        LxcBackendKind::Lxd
-    }
-}
-
 fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 pub fn detect_backend() -> Result<DetectedBackend, LxcError> {
-    let env_socket = std::env::var("CLOUDROOM_LXC_SOCKET").ok();
-    let env_backend = std::env::var("CLOUDROOM_LXC_BACKEND").ok();
+    let read_env = |key| match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(LxcError::Config(format!("{key} must contain UTF-8 text")))
+        }
+    };
+    let env_socket = read_env("CLOUDROOM_LXC_SOCKET")?;
+    let env_backend = read_env("CLOUDROOM_LXC_BACKEND")?;
     detect_backend_from(
-        None,
-        None,
         env_socket.as_deref(),
         env_backend.as_deref(),
         DEFAULT_SOCKET_CANDIDATES,
-        |path| Path::new(path).exists(),
+        |path| fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket()),
     )
 }
 
 pub(crate) fn detect_backend_from<F>(
-    explicit_socket: Option<&str>,
-    explicit_backend: Option<LxcBackendKind>,
     env_socket: Option<&str>,
     env_backend: Option<&str>,
     candidates: &[(LxcBackendKind, &str)],
@@ -196,52 +181,23 @@ pub(crate) fn detect_backend_from<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let backend_override = match explicit_backend {
-        Some(kind) => Some(kind),
-        None => match non_empty_trimmed(env_backend) {
-            Some(raw) => Some(parse_backend_kind(raw, "CLOUDROOM_LXC_BACKEND")?),
-            None => None,
-        },
-    };
-
-    let socket_override =
-        non_empty_trimmed(explicit_socket).or_else(|| non_empty_trimmed(env_socket));
-
-    if let Some(socket) = socket_override {
-        return Ok(DetectedBackend {
-            backend: backend_override.unwrap_or_else(|| infer_backend_from_socket(socket)),
-            socket_path: socket.to_owned(),
-        });
+    if let Some(raw) = non_empty_trimmed(env_backend)
+        && !raw.eq_ignore_ascii_case("lxd")
+    {
+        return Err(LxcError::Config(format!(
+            "Invalid CLOUDROOM_LXC_BACKEND value {raw:?}: expected \"lxd\"."
+        )));
     }
 
-    if let Some(kind) = backend_override {
-        let mut first: Option<&str> = None;
-        for &(cand_kind, cand_path) in candidates {
-            if cand_kind != kind {
-                continue;
-            }
-            if first.is_none() {
-                first = Some(cand_path);
-            }
-            if exists(cand_path) {
-                return Ok(DetectedBackend {
-                    backend: kind,
-                    socket_path: cand_path.to_owned(),
-                });
-            }
-        }
-        if let Some(fallback) = first {
+    if let Some(socket) = non_empty_trimmed(env_socket) {
+        if exists(socket) {
             return Ok(DetectedBackend {
-                backend: kind,
-                socket_path: fallback.to_owned(),
+                backend: LxcBackendKind::Lxd,
+                socket_path: socket.to_owned(),
             });
         }
         return Err(LxcError::NoSocket {
-            checked: candidates
-                .iter()
-                .map(|(_, p)| *p)
-                .collect::<Vec<_>>()
-                .join(", "),
+            checked: socket.to_owned(),
         });
     }
 
@@ -297,21 +253,9 @@ fn try_parse_error_message(body: &[u8]) -> (String, Option<i64>) {
 }
 
 #[derive(Debug, Clone)]
-enum ClientEndpoint {
-    Ready {
-        backend: LxcBackendKind,
-        socket_path: String,
-    },
-    Misconfigured {
-        backend: LxcBackendKind,
-        socket_path: String,
-        reason: String,
-    },
-}
-
-#[derive(Debug, Clone)]
 pub struct LxcClient {
-    endpoint: ClientEndpoint,
+    backend: LxcBackendKind,
+    socket_path: String,
     default_timeout: Duration,
 }
 
@@ -319,39 +263,15 @@ impl LxcClient {
     #[must_use]
     pub fn new(socket_path: impl Into<String>, backend: LxcBackendKind) -> Self {
         Self {
-            endpoint: ClientEndpoint::Ready {
-                backend,
-                socket_path: socket_path.into(),
-            },
+            backend,
+            socket_path: socket_path.into(),
             default_timeout: DEFAULT_TIMEOUT,
         }
     }
 
-    #[must_use]
-    pub fn auto() -> Self {
-        match detect_backend() {
-            Ok(detected) => Self::new(detected.socket_path, detected.backend),
-            Err(LxcError::Config(reason)) => Self {
-                endpoint: ClientEndpoint::Misconfigured {
-                    backend: LxcBackendKind::Incus,
-                    socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
-                    reason,
-                },
-                default_timeout: DEFAULT_TIMEOUT,
-            },
-            Err(LxcError::NoSocket { .. }) => Self::new(
-                DEFAULT_SOCKET_CANDIDATES[0].1,
-                DEFAULT_SOCKET_CANDIDATES[0].0,
-            ),
-            Err(other) => Self {
-                endpoint: ClientEndpoint::Misconfigured {
-                    backend: LxcBackendKind::Incus,
-                    socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
-                    reason: other.to_string(),
-                },
-                default_timeout: DEFAULT_TIMEOUT,
-            },
-        }
+    pub fn auto() -> Result<Self, LxcError> {
+        let detected = detect_backend()?;
+        Ok(Self::new(detected.socket_path, detected.backend))
     }
 
     #[must_use]
@@ -362,26 +282,17 @@ impl LxcClient {
 
     #[must_use]
     pub fn backend(&self) -> LxcBackendKind {
-        match &self.endpoint {
-            ClientEndpoint::Ready { backend, .. }
-            | ClientEndpoint::Misconfigured { backend, .. } => *backend,
-        }
+        self.backend
     }
 
     #[must_use]
     pub fn socket_path(&self) -> &str {
-        match &self.endpoint {
-            ClientEndpoint::Ready { socket_path, .. }
-            | ClientEndpoint::Misconfigured { socket_path, .. } => socket_path,
-        }
+        &self.socket_path
     }
 
     #[must_use]
     pub fn header_prefix(&self) -> &'static str {
-        match self.backend() {
-            LxcBackendKind::Incus => "X-Incus",
-            LxcBackendKind::Lxd => "X-LXD",
-        }
+        "X-LXD"
     }
 
     #[must_use]
@@ -408,12 +319,7 @@ impl LxcClient {
         path: &str,
         options: LxcRequestOptions,
     ) -> Result<LxcRawResponse, LxcError> {
-        let socket_path = match &self.endpoint {
-            ClientEndpoint::Ready { socket_path, .. } => socket_path.clone(),
-            ClientEndpoint::Misconfigured { reason, .. } => {
-                return Err(LxcError::Config(reason.clone()));
-            }
-        };
+        let socket_path = self.socket_path();
 
         let timeout = options.timeout.unwrap_or(self.default_timeout);
         let method_for_err = method.clone();
@@ -462,13 +368,13 @@ impl LxcClient {
         let req = req_builder.body(Full::new(Bytes::from(payload)))?;
 
         let fut = async move {
-            let stream = UnixStream::connect(&socket_path).await?;
+            let stream = UnixStream::connect(socket_path).await?;
             let io = TokioIo::new(stream);
             let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
 
             tokio::spawn(async move {
                 if let Err(err) = conn.await {
-                    tracing::debug!(error = %err, "LXC Unix socket HTTP connection closed");
+                    tracing::debug!(error = %err, "LXD Unix socket HTTP connection closed");
                 }
             });
 

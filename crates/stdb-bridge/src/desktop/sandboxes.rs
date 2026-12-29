@@ -408,7 +408,13 @@ async fn ensure_sandbox_awake(
             })
             .await
             .map_err(|e| e.to_string())??;
-            let active_template = state.config.resolve_active_sandbox_template()?;
+            let active_template = state
+                .config
+                .resolve_active_sandbox_template()?
+                .ok_or_else(|| {
+                    "No active sandbox template is configured; run cloudroom-self-update --template."
+                        .to_owned()
+                })?;
             let mut claimed = None;
             if !attach_gpu && let Some(spare) = crate::spare::take(state, &active_template) {
                 let activate = async {

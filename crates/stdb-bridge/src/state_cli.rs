@@ -139,7 +139,7 @@ fn req_flag<'a>(kv: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str,
 pub fn run_state_cli(args: &[String]) -> Result<(), String> {
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(
-            "usage: cloudroom-stdb-bridge state <write-spec|validate-spec|seed-legacy|verify-promote|record-failure|rollback|active-template|write-result|show-status> [options]"
+            "usage: cloudroom-stdb-bridge state <write-spec|validate-spec|verify-promote|record-failure|rollback|active-template|write-result|show-status> [options]"
                 .to_owned(),
         );
     };
@@ -150,7 +150,6 @@ pub fn run_state_cli(args: &[String]) -> Result<(), String> {
     match subcmd {
         "write-spec" => cmd_write_spec(&kv, has_flag("gpu")),
         "validate-spec" => cmd_validate_spec(&kv, has_flag("shell")),
-        "seed-legacy" => cmd_seed_legacy(&kv),
         "verify-promote" => cmd_verify_promote(&kv, has_flag("gpu")),
         "record-failure" => cmd_record_failure(&kv),
         "rollback" => cmd_rollback(&kv),
@@ -298,51 +297,6 @@ fn cmd_validate_spec(kv: &BTreeMap<String, String>, as_shell: bool) -> Result<()
     Ok(())
 }
 
-fn cmd_seed_legacy(kv: &BTreeMap<String, String>) -> Result<(), String> {
-    let state_path = PathBuf::from(req_flag(kv, "state")?);
-    let name = TemplateName::new(req_flag(kv, "name")?).map_err(|e| e.to_string())?;
-    if let Some(existing) = read_template_state(&state_path)? {
-        println!(
-            "{}",
-            json!({
-                "seeded": false,
-                "active": existing.active_template_name().as_str(),
-            })
-        );
-        return Ok(());
-    }
-    let seeded =
-        TemplateRegistryState::seed_legacy(name, now_iso8601()).map_err(|e| e.to_string())?;
-    write_json_atomic(&state_path, &seeded, 0o644)?;
-    println!(
-        "{}",
-        json!({
-            "seeded": true,
-            "active": seeded.active_template_name().as_str(),
-        })
-    );
-    Ok(())
-}
-
-fn load_or_seed_legacy(
-    state_path: &Path,
-    seed_legacy_name: Option<&str>,
-    candidate_name: &TemplateName,
-) -> Result<Option<TemplateRegistryState>, String> {
-    if let Some(existing) = read_template_state(state_path)? {
-        return Ok(Some(existing));
-    }
-    if let Some(raw_legacy) = seed_legacy_name.filter(|s| !s.trim().is_empty()) {
-        let legacy_name = TemplateName::new(raw_legacy).map_err(|e| e.to_string())?;
-        if legacy_name != *candidate_name {
-            let seeded = TemplateRegistryState::seed_legacy(legacy_name, now_iso8601())
-                .map_err(|e| e.to_string())?;
-            return Ok(Some(seeded));
-        }
-    }
-    Ok(None)
-}
-
 fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), String> {
     let state_path = PathBuf::from(req_flag(kv, "state")?);
     let request_id = RequestId::new(req_flag(kv, "request-id")?).map_err(|e| e.to_string())?;
@@ -376,12 +330,6 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
         promoted_at: now.clone(),
     };
 
-    let existing = load_or_seed_legacy(
-        &state_path,
-        kv.get("seed-legacy").map(String::as_str),
-        &name,
-    )?;
-
     let phase = TemplatePromotionPhase::Idle
         .begin_build(request_id, name, builder_sha, requested_core_version, gpu)
         .map_err(|e| e.to_string())?
@@ -407,6 +355,7 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
         {
             eprintln!("{}", String::from_utf8_lossy(&journal.stdout));
         }
+        let _template_lock = lock_template_directory(&state_path, true)?;
         if let TemplatePromotionPhase::Failed {
             request_id,
             candidate_name,
@@ -420,7 +369,7 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
                 NonEmptyText::new(reason.clone()).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?
-            && let Some(registry) = existing
+            && let Some(registry) = read_template_state(&state_path)?
         {
             let failed = registry.record_failure(CandidateFailureRecord {
                 request_id,
@@ -435,6 +384,13 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
         }
         return Err(reason);
     }
+
+    let phase = phase.canary_passed().map_err(|e| e.to_string())?;
+    let _template_lock = lock_template_directory(&state_path, true)?;
+    let (_promoted_phase, next_state, evicted) = phase
+        .promote(read_template_state(&state_path)?, now_iso8601())
+        .map_err(|e| e.to_string())?;
+
     let deleted = Command::new(lxc)
         .args(["delete", "--force", canary_name.as_str()])
         .output()
@@ -445,12 +401,6 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
             String::from_utf8_lossy(&deleted.stderr)
         ));
     }
-
-    let phase = phase.canary_passed().map_err(|e| e.to_string())?;
-    let _template_lock = lock_template_directory(&state_path, true)?;
-    let (_promoted_phase, next_state, evicted) = phase
-        .promote(existing, now_iso8601())
-        .map_err(|e| e.to_string())?;
 
     write_json_atomic(&state_path, &next_state, 0o644)?;
     if let Some(name) = &evicted {
@@ -471,7 +421,7 @@ fn cmd_verify_promote(kv: &BTreeMap<String, String>, gpu: bool) -> Result<(), St
         "{}",
         json!({
             "active": next_state.active_template_name().as_str(),
-            "previous": next_state.pointer.previous().map(|s| s.name().as_str()),
+            "previous": next_state.pointer.previous().map(|generation| generation.name.as_str()),
             "evictedTemplate": evicted.as_ref().map(TemplateName::as_str),
         })
     );
@@ -660,14 +610,12 @@ fn cmd_record_failure(kv: &BTreeMap<String, String>) -> Result<(), String> {
     let reason = NonEmptyText::new(req_flag(kv, "reason")?).map_err(|e| e.to_string())?;
     let now = now_iso8601();
 
-    let existing = load_or_seed_legacy(
-        &state_path,
-        kv.get("seed-legacy").map(String::as_str),
-        &candidate_name,
-    )?;
-
-    let Some(current) = existing else {
-        return Ok(());
+    let _template_lock = lock_template_directory(&state_path, true)?;
+    let Some(current) = read_template_state(&state_path)? else {
+        return Err(format!(
+            "cannot record template failure: template state file {} does not exist",
+            state_path.display()
+        ));
     };
 
     let updated = current.record_failure(CandidateFailureRecord {
@@ -708,7 +656,7 @@ fn cmd_rollback(kv: &BTreeMap<String, String>) -> Result<(), String> {
         "{}",
         json!({
             "active": next.active_template_name().as_str(),
-            "previous": next.pointer.previous().map(|s| s.name().as_str()),
+            "previous": next.pointer.previous().map(|generation| generation.name.as_str()),
         })
     );
     Ok(())
@@ -716,14 +664,13 @@ fn cmd_rollback(kv: &BTreeMap<String, String>) -> Result<(), String> {
 
 fn cmd_active_template(kv: &BTreeMap<String, String>) -> Result<(), String> {
     let state_path = PathBuf::from(req_flag(kv, "state")?);
-    let fallback = kv
-        .get("fallback")
-        .map(String::as_str)
-        .unwrap_or("cloudroom-sandbox");
-    match read_template_state(&state_path)? {
-        Some(state) => println!("{}", state.active_template_name()),
-        None => println!("{fallback}"),
-    }
+    let Some(state) = read_template_state(&state_path)? else {
+        return Err(format!(
+            "template state file {} does not exist",
+            state_path.display()
+        ));
+    };
+    println!("{}", state.active_template_name());
     Ok(())
 }
 

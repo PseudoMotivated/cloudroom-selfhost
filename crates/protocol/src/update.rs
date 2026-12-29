@@ -492,59 +492,18 @@ pub struct TemplateGeneration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TemplateSlot {
-    #[serde(rename_all = "camelCase")]
-    Managed {
-        #[serde(flatten)]
-        generation: TemplateGeneration,
-    },
-    #[serde(rename_all = "camelCase")]
-    Legacy {
-        name: TemplateName,
-        seeded_at: NonEmptyText,
-    },
-}
-
-impl TemplateSlot {
-    #[must_use]
-    pub fn name(&self) -> &TemplateName {
-        match self {
-            Self::Managed { generation } => &generation.name,
-            Self::Legacy { name, .. } => name,
-        }
-    }
-
-    #[must_use]
-    pub const fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Managed { .. } => "managed",
-            Self::Legacy { .. } => "legacy",
-        }
-    }
-
-    #[must_use]
-    pub fn generation(&self) -> Option<&TemplateGeneration> {
-        match self {
-            Self::Managed { generation } => Some(generation),
-            Self::Legacy { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TemplatePointerWire", into = "TemplatePointerWire")]
 pub struct TemplatePointer {
-    active: TemplateSlot,
-    previous: Option<TemplateSlot>,
+    active: TemplateGeneration,
+    previous: Option<TemplateGeneration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct TemplatePointerWire {
-    active: TemplateSlot,
+    active: TemplateGeneration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous: Option<TemplateSlot>,
+    previous: Option<TemplateGeneration>,
 }
 
 impl TryFrom<TemplatePointerWire> for TemplatePointer {
@@ -565,15 +524,18 @@ impl From<TemplatePointer> for TemplatePointerWire {
 }
 
 impl TemplatePointer {
-    pub fn new(active: TemplateSlot, previous: Option<TemplateSlot>) -> Result<Self, StateError> {
+    pub fn new(
+        active: TemplateGeneration,
+        previous: Option<TemplateGeneration>,
+    ) -> Result<Self, StateError> {
         if let Some(ref prev) = previous
-            && prev.name() == active.name()
+            && prev.name == active.name
         {
             return Err(StateError::InvalidValue {
                 field: "previous",
                 reason: format!(
                     "previous template '{}' must differ from active template",
-                    prev.name()
+                    prev.name
                 ),
             });
         }
@@ -581,12 +543,12 @@ impl TemplatePointer {
     }
 
     #[must_use]
-    pub fn active(&self) -> &TemplateSlot {
+    pub fn active(&self) -> &TemplateGeneration {
         &self.active
     }
 
     #[must_use]
-    pub fn previous(&self) -> Option<&TemplateSlot> {
+    pub fn previous(&self) -> Option<&TemplateGeneration> {
         self.previous.as_ref()
     }
 
@@ -594,26 +556,17 @@ impl TemplatePointer {
         self,
         candidate: TemplateGeneration,
     ) -> Result<(Self, Option<TemplateName>), StateError> {
-        if candidate.name == *self.active.name() {
+        if candidate.name == self.active.name {
             return Err(StateError::IllegalTransition {
                 from: "active_template",
                 to: "same_active_template",
             });
         }
-        let evicted = self.previous.and_then(|old| {
-            let old_name = old.name().clone();
-            if old_name != candidate.name && old_name != *self.active.name() {
-                Some(old_name)
-            } else {
-                None
-            }
-        });
-        let next = Self::new(
-            TemplateSlot::Managed {
-                generation: candidate,
-            },
-            Some(self.active),
-        )?;
+        let evicted = self
+            .previous
+            .filter(|old| old.name != candidate.name)
+            .map(|old| old.name);
+        let next = Self::new(candidate, Some(self.active))?;
         Ok((next, evicted))
     }
 
@@ -763,25 +716,13 @@ impl From<TemplateRegistryState> for TemplateRegistryStateWire {
 }
 
 impl TemplateRegistryState {
-    pub fn seed_legacy(name: TemplateName, seeded_at: NonEmptyText) -> Result<Self, StateError> {
-        Ok(Self {
-            pointer: TemplatePointer::new(TemplateSlot::Legacy { name, seeded_at }, None)?,
-            last_candidate: None,
-        })
-    }
-
     pub fn bootstrap_managed(
         request_id: RequestId,
         generation: TemplateGeneration,
         finished_at: NonEmptyText,
     ) -> Result<Self, StateError> {
         Ok(Self {
-            pointer: TemplatePointer::new(
-                TemplateSlot::Managed {
-                    generation: generation.clone(),
-                },
-                None,
-            )?,
+            pointer: TemplatePointer::new(generation.clone(), None)?,
             last_candidate: Some(CandidateOutcome::Promoted {
                 request_id,
                 generation,
@@ -792,7 +733,7 @@ impl TemplateRegistryState {
 
     #[must_use]
     pub fn active_template_name(&self) -> &TemplateName {
-        self.pointer.active().name()
+        &self.pointer.active().name
     }
 
     pub fn promote(
@@ -829,7 +770,7 @@ impl TemplateRegistryState {
         finished_at: NonEmptyText,
     ) -> Result<Self, StateError> {
         let pointer = self.pointer.rollback()?;
-        let restored_name = pointer.active().name().clone();
+        let restored_name = pointer.active().name.clone();
         Ok(Self {
             pointer,
             last_candidate: Some(CandidateOutcome::RolledBack {

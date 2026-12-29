@@ -34,6 +34,10 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
     if !executable(&node) {
         return Err("node not found".to_owned());
     }
+    let pnpm = update
+        .runner
+        .find("pnpm")
+        .ok_or_else(|| "pnpm not found".to_owned())?;
 
     let selfhost = update.stage.join("selfhost");
     let upstream = cache.join("upstream");
@@ -107,16 +111,9 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         }
     }
 
-    let pnpm: &[&str] = if runner.find("pnpm").is_some() {
-        &["pnpm"]
-    } else if runner.find("corepack").is_some() {
-        &["corepack", "pnpm"]
-    } else {
-        &["npx", "--yes", "pnpm@10"]
-    };
     let build = || -> Command {
-        let mut command = runner.command(pnpm[0]);
-        command.args(&pnpm[1..]).current_dir(upstream.join("gui"));
+        let mut command = runner.command(&pnpm);
+        command.current_dir(upstream.join("gui"));
         command
     };
     runner.log(format_args!("Building headless GUI + room-runtime..."));

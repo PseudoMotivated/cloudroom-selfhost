@@ -284,6 +284,12 @@ fn download_ci(update: &mut Update<'_>, gh: &Path) -> ApplyResult<(PathBuf, Path
             .arg(&directory),
     )?;
 
+    let bridge = find_artifact(&directory, "release/cloudroom-stdb-bridge")?;
+    let wasm = find_artifact(
+        &directory,
+        "wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm",
+    )?;
+
     let helpers = update.stage.join("ops");
     fs::create_dir(&helpers).map_err(|error| format!("creating {}: {error}", helpers.display()))?;
     for (name, _) in HELPERS {
@@ -313,38 +319,15 @@ fn download_ci(update: &mut Update<'_>, gh: &Path) -> ApplyResult<(PathBuf, Path
         }
     }
 
-    let bridge = find_artifact(
-        &directory,
-        "target/release/cloudroom-stdb-bridge",
-        BRIDGE,
-        update.runner,
-    )?;
-    let wasm = find_artifact(
-        &directory,
-        "target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm",
-        WASM,
-        update.runner,
-    )?;
     Ok((bridge, wasm))
 }
 
-fn find_artifact(
-    directory: &Path,
-    relative: &str,
-    name: &str,
-    runner: &Runner,
-) -> ApplyResult<PathBuf> {
+fn find_artifact(directory: &Path, relative: &str) -> ApplyResult<PathBuf> {
     let expected = directory.join(relative);
     if expected.is_file() {
         return Ok(expected);
     }
-    let found = runner.capture(
-        runner
-            .command("find")
-            .arg(directory)
-            .args(["-name", name, "-type", "f", "-print", "-quit"]),
-    )?;
-    Ok(found.lines().next().map_or(expected, PathBuf::from))
+    Err(format!("missing artifact {}", expected.display()))
 }
 
 fn download_release(update: &mut Update<'_>, gh: &Path) -> ApplyResult<(PathBuf, PathBuf)> {

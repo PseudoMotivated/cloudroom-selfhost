@@ -1,5 +1,5 @@
 use super::{DEFAULT_REPO, O_NOFOLLOW, O_NONBLOCK};
-use cloudroom_selfhost_protocol::update::{GitRepo, SemVer, TemplateName};
+use cloudroom_selfhost_protocol::update::{GitRepo, SemVer};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
@@ -8,7 +8,6 @@ use std::path::Path;
 pub(super) struct Config {
     pub allowed_repos: Vec<GitRepo>,
     pub sandbox_profile: String,
-    pub legacy_template_name: String,
     pub stdb_db: String,
     pub local_selfhost_repo: String,
     pub local_release_dir: String,
@@ -23,10 +22,6 @@ impl Config {
         let mut config = Self {
             allowed_repos: vec![GitRepo::new(DEFAULT_REPO).expect("default repository is valid")],
             sandbox_profile: super::env_value("CLOUDROOM_SANDBOX_PROFILE", "cloudroom-sandbox"),
-            legacy_template_name: super::env_value(
-                "CLOUDROOM_SANDBOX_TEMPLATE",
-                "cloudroom-sandbox",
-            ),
             stdb_db: super::env_value("SPACETIMEDB_DB", "cloudroom"),
             local_selfhost_repo: String::new(),
             local_release_dir: String::new(),
@@ -84,11 +79,6 @@ impl Config {
                 return Ok(());
             }
             "SANDBOX_PROFILE" if identifier(value, "_.-") => &mut self.sandbox_profile,
-            "LEGACY_TEMPLATE_NAME"
-                if TemplateName::new(value).is_ok_and(|name| name.as_str() == value) =>
-            {
-                &mut self.legacy_template_name
-            }
             "STDB_DB" if identifier(value, "_-") => &mut self.stdb_db,
             "LOCAL_SELFHOST_REPO" if optional_path(value) => &mut self.local_selfhost_repo,
             "LOCAL_RELEASE_DIR" if optional_path(value) => &mut self.local_release_dir,
@@ -106,7 +96,6 @@ impl Config {
                 &mut self.template_core_install_dir
             }
             "SANDBOX_PROFILE"
-            | "LEGACY_TEMPLATE_NAME"
             | "STDB_DB"
             | "LOCAL_SELFHOST_REPO"
             | "LOCAL_RELEASE_DIR"
