@@ -257,6 +257,15 @@
         content: "{{ {'schemaVersion': 1, 'agents': cloudroom_acp_agents} | to_nice_json }}\n"
       when: cloudroom_acp_agents | length > 0
 
+    - name: Configure the updater to use the ACP agent manifest
+      ansible.builtin.lineinfile:
+        path: "{{ env_dir }}/self-update.conf"
+        regexp: '^ACP_AGENTS_MANIFEST='
+        line: 'ACP_AGENTS_MANIFEST="{{ env_dir }}/acp-agents.json"'
+        create: true
+        mode: "0600"
+      when: cloudroom_acp_agents | length > 0
+
     - name: Create the journald drop-in directory
       ansible.builtin.file:
         path: /etc/systemd/journald.conf.d

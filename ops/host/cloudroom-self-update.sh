@@ -7,6 +7,16 @@ RESULT_FILE="${REQ_DIR}/result.json"
 TEMPLATE_STATE_FILE="${CLOUDROOM_TEMPLATE_STATE_FILE:-${REQ_DIR}/template-state.json}"
 LOG_FILE="${REQ_DIR}/status.log"
 REPO="${CLOUDROOM_SELFHOST_REPO:-PseudoMotivated/cloudroom-selfhost}"
+
+if [ "$(id -u)" -eq 0 ] && [ -z "${CLOUDROOM_SELF_UPDATE_NO_DROP:-}" ] &&
+  [ "$REQ_DIR" = /var/lib/cloudroom-selfupdate ] && id cloudroom-ctrl >/dev/null 2>&1; then
+  update_env=(CLOUDROOM_SELF_UPDATE_NO_DROP=1 "CLOUDROOM_SELFHOST_REPO=$REPO")
+  if [ "${CLOUDROOM_TEMPLATE_STATE_FILE+x}" = x ]; then
+    update_env+=("CLOUDROOM_TEMPLATE_STATE_FILE=$CLOUDROOM_TEMPLATE_STATE_FILE")
+  fi
+  exec runuser -u cloudroom-ctrl -- env "${update_env[@]}" "$0" "$@"
+fi
+
 SOURCE=""
 REF=""
 CORE_VERSION=""

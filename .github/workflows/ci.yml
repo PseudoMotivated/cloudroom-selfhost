@@ -65,7 +65,7 @@ jobs:
 
       - name: Syntax check bash, Python, Node, and Ansible playbooks
         run: |
-          for f in ops/*/*.sh e2e/*.sh; do
+          for f in install.sh ops/*/*.sh e2e/*.sh; do
             echo "bash -n $f"
             bash -n "$f"
           done
@@ -94,7 +94,7 @@ jobs:
           fi
 
       - name: ShellCheck ops and E2E scripts (errors only)
-        run: shellcheck -S error ops/*/*.sh e2e/*.sh
+        run: shellcheck -S error install.sh ops/*/*.sh e2e/*.sh
 
       - name: Verify patches against live davidondrej/cloudroom
         run: bash ops/release/upstream-check.sh
