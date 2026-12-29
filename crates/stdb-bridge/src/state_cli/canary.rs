@@ -312,5 +312,71 @@ async fn verify_canary(
             "cloudroom-agent passwordless sudo failed in the canary".to_owned(),
         ));
     }
+    if exec(&[
+        "sh",
+        "-c",
+        "test -x /usr/local/bin/room-cli && test -S /run/cloudroom/mac.sock && test -S /run/cloudroom/preview.sock",
+    ])
+    .await
+    .map_err(|error| (CanaryHarness, error.to_string()))?
+    .exit_code()
+        != Some(0)
+    {
+        return Err((
+            CanaryHarness,
+            "room-cli executable or mac.sock/preview.sock sockets are missing in the canary"
+                .to_owned(),
+        ));
+    }
+    for skill in [
+        "room-cli",
+        "cloud-preview",
+        "user-computer",
+        "cloud-mac",
+        "cloud-secrets",
+        "director-scan",
+    ] {
+        let skill_path = format!("/home/cloudroom-agent/.agents/skills/{skill}/SKILL.md");
+        if exec(&["test", "-f", &skill_path])
+            .await
+            .map_err(|error| (CanaryHarness, error.to_string()))?
+            .exit_code()
+            != Some(0)
+        {
+            return Err((
+                CanaryHarness,
+                format!("Core built-in skill is missing in the canary: {skill_path}"),
+            ));
+        }
+    }
+    let providers = exec(&[
+        "runuser",
+        "-u",
+        "cloudroom-agent",
+        "--",
+        "/usr/local/bin/room-cli",
+        "provider",
+        "list",
+        "--json",
+    ])
+    .await
+    .map_err(|error| (CanaryHarness, error.to_string()))?;
+    let provider_list = serde_json::from_str::<serde_json::Value>(providers.stdout())
+        .ok()
+        .filter(|_| providers.exit_code() == Some(0));
+    let has_codex = provider_list
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some("codex"))
+        });
+    if !has_codex {
+        return Err((
+            CanaryHarness,
+            "room-cli provider list did not return codex in the canary".to_owned(),
+        ));
+    }
     Ok(())
 }

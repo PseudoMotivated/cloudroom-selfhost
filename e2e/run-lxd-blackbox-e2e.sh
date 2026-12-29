@@ -224,6 +224,12 @@ lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" POST_PROMO_CT="$POST_P
   test "$GOT_NAME" = "$EXPECTED_TPL"
   test "$GOT_VER" = "0.1.99"
   lxc exec "$POST_PROMO_CT" -- su -s /bin/bash cloudroom-agent -c "sudo -n true"
+  lxc exec "$POST_PROMO_CT" -- test -x /usr/local/bin/room-cli
+  lxc exec "$POST_PROMO_CT" -- test -S /run/cloudroom/mac.sock
+  lxc exec "$POST_PROMO_CT" -- test -S /run/cloudroom/preview.sock
+  lxc exec "$POST_PROMO_CT" -- test -f /home/cloudroom-agent/.agents/skills/room-cli/SKILL.md
+  PROVIDERS_JSON=$(lxc exec "$POST_PROMO_CT" -- runuser -u cloudroom-agent -- /usr/local/bin/room-cli provider list --json)
+  printf "%s" "$PROVIDERS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d,list) and any(isinstance(p,dict) and p.get(\"id\")==\"codex\" for p in d), d"
   echo "Verified new sandbox ${POST_PROMO_CT} cloned from ${GOT_NAME} (core=${GOT_VER}) with working agent sudo."
 '
 

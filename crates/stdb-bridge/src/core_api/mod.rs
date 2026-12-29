@@ -1,5 +1,7 @@
 mod automations;
-mod history;
+pub(crate) mod history;
+mod launch;
+mod query;
 mod relay;
 
 pub use history::{format_chunk_filename, handle_file_upload, parse_chunk_filename};
@@ -15,7 +17,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, Method, StatusCode};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -28,8 +30,6 @@ const UNSUPPORTED_SAAS_OPS: &[&str] = &[
     "snippets",
     "mac",
     "limit",
-    "child",
-    "launch",
 ];
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -107,34 +107,24 @@ pub async fn handle_core_op(
         return history::handle_records(&state, sandbox, &query).await;
     }
 
+    if method == Method::GET && op == "projects" {
+        return query::handle_projects(&state, &query).await;
+    }
+
+    if method == Method::GET && op == "threads" {
+        return query::handle_threads(&state, &query).await;
+    }
+
+    if method == Method::GET && op == "chat" {
+        return query::handle_chat(&state, sandbox, &query).await;
+    }
+
+    if method == Method::GET && op == "usage" {
+        return query::handle_usage().await;
+    }
+
     if method == Method::GET && op == "children" {
-        let include_archived = query.get("archived").map(String::as_str) == Some("1");
-        let children: Vec<Value> = match state.store.list_children(&sandbox.thread_id).await {
-            Ok(items) => items
-                .into_iter()
-                .map(|child| {
-                    json!({
-                        "id": child.thread_id,
-                        "title": null,
-                        "state": "running",
-                        "parent": child.parent_thread_id
-                    })
-                })
-                .collect(),
-            Err(err) => {
-                return json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": err.to_string() }),
-                );
-            }
-        };
-        let mut resp = Map::new();
-        resp.insert("thread".to_owned(), json!(sandbox.thread_id));
-        if include_archived {
-            resp.insert("archived".to_owned(), json!(false));
-        }
-        resp.insert("children".to_owned(), Value::Array(children));
-        return json_response(StatusCode::OK, Value::Object(resp));
+        return query::handle_children(&state, sandbox, &query).await;
     }
 
     if UNSUPPORTED_SAAS_OPS.contains(&op.as_str()) {
@@ -217,6 +207,8 @@ pub async fn handle_core_op(
             }
             json_response(StatusCode::OK, json!({ "sent": true }))
         }
+        "launch" => launch::handle_launch(&state, sandbox, &payload).await,
+        "child" => launch::handle_child(&state, sandbox, &payload).await,
         "thread" => history::handle_thread(&state, sandbox, &payload).await,
         "relay" => {
             let (status, body) = handle_relay(&state, &verified, &payload).await;

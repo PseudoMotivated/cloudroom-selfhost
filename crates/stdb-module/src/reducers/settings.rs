@@ -10,7 +10,7 @@ pub(crate) fn seed_config_if_missing(
     value_json: &str,
     now_ms: i64,
 ) {
-    if ctx.db.config_entry().key().find(&key.to_string()).is_none() {
+    if ctx.db.config_entry().key().find(key.to_string()).is_none() {
         ctx.db.config_entry().insert(ConfigEntry {
             key: key.to_string(),
             value_json: value_json.to_string(),

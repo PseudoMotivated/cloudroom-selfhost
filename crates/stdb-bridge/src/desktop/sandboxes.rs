@@ -3,7 +3,7 @@ pub(super) use super::wake::safe_status;
 use super::wake::{ensure_sandbox_awake, observe_sandbox, observed_lxc_state, wake_lock_for};
 use super::{non_empty_str, unlimited_usage_response};
 use crate::AppState;
-use crate::stdb_client::{SandboxRecord, now_ms, unix_ms_to_iso8601};
+use crate::stdb_client::{SandboxRecord, ThreadLifecycleState, now_ms, unix_ms_to_iso8601};
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::DesiredSandboxState;
 use http::StatusCode;
@@ -419,19 +419,47 @@ pub(super) async fn handle_sandboxes(
         }
         "threads" => {
             let sandboxes = state.store.list_sandboxes().await.map_err(|e| e.to_string())?;
+            let thread_rows = state.store.list_threads().await.unwrap_or_default();
+            let project_rows = state.store.list_projects().await.unwrap_or_default();
+            let mut thread_by_id: std::collections::HashMap<String, crate::stdb_client::ThreadRowRecord> =
+                std::collections::HashMap::new();
+            for row in thread_rows {
+                if let Some(sbx) = row.sandbox_thread_id.clone() {
+                    thread_by_id.insert(sbx, row.clone());
+                }
+                thread_by_id.insert(row.id.clone(), row);
+            }
+            let mut project_by_id: std::collections::HashMap<String, crate::stdb_client::ProjectRecord> =
+                std::collections::HashMap::new();
+            for proj in project_rows {
+                project_by_id.insert(proj.id.clone(), proj);
+            }
             let threads: Vec<Value> = sandboxes
                 .into_iter()
                 .map(|rec| {
                     let created_iso = unix_ms_to_iso8601(rec.created_at_ms);
                     let updated_iso = unix_ms_to_iso8601(rec.updated_at_ms);
+                    let row = thread_by_id.get(&rec.thread_id);
+                    let project_id = row
+                        .map(|r| r.project_id.clone())
+                        .unwrap_or_else(|| "personal".to_owned());
+                    let project_rec = project_by_id.get(&project_id);
+                    let project_name = project_rec.map(|p| p.name.clone());
+                    let repository = project_rec.and_then(|p| p.repo_url.clone());
+                    let title = row.and_then(|r| r.title.clone());
+                    let thread_state = match row.map(|r| r.status) {
+                        Some(ThreadLifecycleState::Archived)
+                        | Some(ThreadLifecycleState::Deleted) => "archived",
+                        _ => "open",
+                    };
                     json!({
                         "thread": rec.thread_id,
                         "session": normalize_session_id(rec.session_id(), &rec.store_id),
-                        "project": "personal",
-                        "project_name": null,
-                        "repository": null,
-                        "title": null,
-                        "state": "open",
+                        "project": project_id,
+                        "project_name": project_name,
+                        "repository": repository,
+                        "title": title,
+                        "state": thread_state,
                         "sandbox": rec.sandbox_name,
                         "harness": null,
                         "model": null,
@@ -457,7 +485,67 @@ pub(super) async fn handle_sandboxes(
                 }),
             ))
         }
-        "records" => Ok((StatusCode::OK, json!({ "records": [], "more": false }))),
+        "records" => {
+            let thread_ref = non_empty_str(body.get("thread"))
+                .or_else(|| non_empty_str(body.get("store")));
+            let Some(thread_ref) = thread_ref else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
+            };
+            let sandbox = match state.store.get_sandbox(&thread_ref).await.map_err(|e| e.to_string())? {
+                Some(rec) => Some(rec),
+                None => state
+                    .store
+                    .get_sandbox_by_store(&thread_ref)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
+            let store_id = match &sandbox {
+                Some(rec) => rec.store_id.clone(),
+                None => non_empty_str(body.get("store"))
+                    .unwrap_or_else(|| make_store_id(&thread_ref)),
+            };
+            let explicit_session = non_empty_str(body.get("session"));
+            let session = explicit_session
+                .clone()
+                .or_else(|| sandbox.as_ref().and_then(|s| s.session_id().map(ToOwned::to_owned)))
+                .unwrap_or_default();
+            let after = body
+                .get("after")
+                .and_then(Value::as_u64)
+                .or_else(|| body.get("after").and_then(Value::as_str).and_then(|s| s.parse().ok()))
+                .unwrap_or(0);
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .or_else(|| body.get("limit").and_then(Value::as_str).and_then(|s| s.parse().ok()))
+                .unwrap_or(1000) as usize;
+            let chunks = if !session.is_empty() {
+                let found = state
+                    .store
+                    .list_history_chunks(&store_id, &session)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if found.is_empty() && explicit_session.is_none() {
+                    state
+                        .store
+                        .list_history_chunks_by_store(&store_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    found
+                }
+            } else {
+                state
+                    .store
+                    .list_history_chunks_by_store(&store_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            match crate::core_api::history::decode_records(chunks, after, limit) {
+                Ok((records, more)) => Ok((StatusCode::OK, json!({ "records": records, "more": more }))),
+                Err(err) => Ok((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": err }))),
+            }
+        }
         "local" => Ok((StatusCode::OK, json!({ "saved": true }))),
         "move" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
@@ -487,6 +575,14 @@ pub(super) async fn handle_sandboxes(
             ))
         }
     }
+}
+
+pub(crate) async fn wake_sandbox_for_thread(
+    state: &AppState,
+    thread: &str,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    ensure_sandbox_awake(state, thread, body).await
 }
 
 pub(super) async fn handle_vps(_state: &AppState, body: &Map<String, Value>) -> Result<Value, String> {

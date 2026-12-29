@@ -89,6 +89,18 @@ impl SpacetimeStore {
         rows.iter().map(row_to_chunk).collect()
     }
 
+    pub async fn list_history_chunks_by_store(
+        &self,
+        store_id: &str,
+    ) -> Result<Vec<HistoryChunk>, StoreError> {
+        let query = format!(
+            "SELECT * FROM history_chunk WHERE store_id = {}",
+            sql_quote(store_id)
+        );
+        let rows = self.sql(&query).await?;
+        rows.iter().map(row_to_chunk).collect()
+    }
+
     pub async fn list_loops(&self) -> Result<Vec<LoopRecord>, StoreError> {
         let rows = self.sql("SELECT * FROM automation_loop").await?;
         rows.iter().map(row_to_loop).collect()
@@ -101,6 +113,24 @@ impl SpacetimeStore {
         );
         let rows = self.sql(&query).await?;
         rows.first().map(row_to_loop).transpose()
+    }
+
+    pub async fn list_loop_runs(&self, loop_id: &str) -> Result<Vec<LoopOutboxItem>, StoreError> {
+        let query = format!(
+            "SELECT * FROM loop_run_outbox WHERE loop_id = {}",
+            sql_quote(loop_id)
+        );
+        let rows = self.sql(&query).await?;
+        let mut out: Vec<LoopOutboxItem> = Vec::new();
+        for row in &rows {
+            out.push(row_to_outbox(row)?);
+        }
+        out.sort_by(|a, b| {
+            b.fired_at_ms
+                .cmp(&a.fired_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(out)
     }
 
     pub async fn list_pending_loop_runs(&self) -> Result<Vec<LoopOutboxItem>, StoreError> {

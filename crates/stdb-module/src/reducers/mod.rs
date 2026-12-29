@@ -7,7 +7,9 @@ pub mod sandboxes;
 pub mod settings;
 pub mod threads;
 
-pub use loops::{ack_loop_run, delete_loop, next_schedule_at, run_scheduled_loop, upsert_loop};
+pub use loops::{
+    ack_loop_run, delete_loop, next_schedule_at, run_scheduled_loop, trigger_loop_now, upsert_loop,
+};
 pub use machines::{
     delete_sandbox_machine, set_sandbox_machine_grant, update_sandbox_machine_state,
     upsert_sandbox_machine,

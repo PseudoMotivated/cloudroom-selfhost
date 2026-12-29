@@ -4,6 +4,7 @@ mod codex;
 mod environment;
 mod logins;
 mod machines;
+mod projects;
 mod sandboxes;
 mod settings;
 mod wake;
@@ -16,7 +17,9 @@ use self::codex::handle_codex_accounts;
 use self::environment::handle_environment;
 use self::logins::handle_logins;
 use self::machines::handle_machines;
+use self::projects::handle_projects;
 use self::sandboxes::{handle_sandboxes, handle_vps};
+pub(crate) use self::sandboxes::wake_sandbox_for_thread;
 use self::settings::{handle_auto_delete, handle_handoff, handle_thread_access};
 pub use self::settings::unlimited_usage_response;
 use crate::AppState;
@@ -46,7 +49,6 @@ const SAAS_STUB_PATHS: &[&str] = &[
     "push",
     "snippets",
     "plugins",
-    "projects",
     "project-shares",
     "connectors",
     "decide",
@@ -177,6 +179,7 @@ pub async fn handle_desktop_route(
     };
 
     let result = match route {
+        "projects" => handle_projects(&state, &payload).await,
         "sandboxes" => handle_sandboxes(&state, &payload).await,
         "machines" => handle_machines(&state, &payload).await,
         "vps" => handle_vps(&state, &payload)

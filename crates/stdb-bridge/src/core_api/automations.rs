@@ -1,7 +1,7 @@
 use crate::AppState;
 use crate::auth::VerifiedCoreSandbox;
 use crate::stdb_client::{LoopRecord, now_ms};
-use cloudroom_selfhost_protocol::{LoopKind, LoopMode};
+use cloudroom_selfhost_protocol::{LoopKind, LoopMode, LoopRunState, compute_next_fire_secs};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -59,14 +59,22 @@ pub(super) async fn handle_automation(
         "create" => {
             let id = Uuid::new_v4().to_string();
             let is_wake = (obj.get("at").and_then(Value::as_str).is_some()
+                || obj.get("run_at").and_then(Value::as_str).is_some()
                 || obj.get("delay").and_then(Value::as_str).is_some())
                 && obj.get("new_thread").and_then(Value::as_bool) != Some(true);
             let mut schedule = Map::new();
+            if let Some(nested) = obj.get("schedule").and_then(Value::as_object) {
+                for (k, v) in nested {
+                    schedule.insert(k.clone(), v.clone());
+                }
+            }
             for key in [
                 "cron",
                 "timezone",
                 "at",
+                "run_at",
                 "delay",
+                "interval_secs",
                 "webhook",
                 "if_changed",
                 "backoff",
@@ -76,6 +84,18 @@ pub(super) async fn handle_automation(
                     schedule.insert(key.to_owned(), v.clone());
                 }
             }
+            let paused = obj.get("paused").and_then(Value::as_bool).unwrap_or(false)
+                || obj.get("enabled").and_then(Value::as_bool) == Some(false);
+            let schedule_json = Value::Object(schedule.clone()).to_string();
+            let next_fire_secs = match compute_next_fire_secs(&schedule_json, now / 1000) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": err.to_string() }),
+                    );
+                }
+            };
             let mut loop_payload = obj.clone();
             loop_payload.insert(
                 "kind".to_owned(),
@@ -116,12 +136,7 @@ pub(super) async fn handle_automation(
                     .to_owned(),
                 schedule,
                 payload: loop_payload,
-                mode: LoopMode::from_parts(
-                    false,
-                    obj.get("interval_secs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                ),
+                mode: LoopMode::from_parts(paused, next_fire_secs.unwrap_or(0)),
                 created_at_ms: now,
                 updated_at_ms: now,
                 last_run_at_ms: None,
@@ -229,30 +244,63 @@ pub(super) async fn handle_automation(
                         ),
                     }
                 }
-                "run" => {
-                    let mut next = existing;
-                    next.mode = LoopMode::from_parts(false, next.mode.interval_secs());
-                    next.last_run_at_ms = Some(now);
-                    next.updated_at_ms = now;
-                    match state.store.upsert_loop(next).await {
-                        Ok(_) => (
-                            StatusCode::OK,
-                            json!({ "id": id, "ok": true, "queued": true }),
-                        ),
-                        Err(err) => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({ "error": err.to_string() }),
-                        ),
+                "run" => match state.store.trigger_loop_now(id).await {
+                    Ok(()) => (
+                        StatusCode::OK,
+                        json!({ "id": id, "ok": true, "queued": true }),
+                    ),
+                    Err(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": err.to_string() }),
+                    ),
+                },
+                "runs" => match state.store.list_loop_runs(id).await {
+                    Ok(items) => {
+                        let runs: Vec<Value> = items
+                            .into_iter()
+                            .map(|item| {
+                                let detail = match &item.state {
+                                    LoopRunState::Done(s)
+                                    | LoopRunState::Skipped(s)
+                                    | LoopRunState::Failed(s) => s.clone(),
+                                    LoopRunState::Dispatched(info) => info.request_id.clone(),
+                                    LoopRunState::Pending => String::new(),
+                                };
+                                json!({
+                                    "id": item.id,
+                                    "loop_id": item.loop_id,
+                                    "fired_at": item.fired_at_ms,
+                                    "fired_at_ms": item.fired_at_ms,
+                                    "state": item.state.label(),
+                                    "detail": detail
+                                })
+                            })
+                            .collect();
+                        (StatusCode::OK, json!({ "id": id, "runs": runs }))
                     }
-                }
-                "runs" => (StatusCode::OK, json!({ "id": id, "runs": [] })),
+                    Err(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": err.to_string() }),
+                    ),
+                },
                 "update" => {
                     let mut next = existing;
+                    if let Some(nested) = obj.get("schedule").and_then(Value::as_object) {
+                        for (k, v) in nested {
+                            if v.is_null() {
+                                next.schedule.remove(k);
+                            } else {
+                                next.schedule.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
                     for key in [
                         "cron",
                         "timezone",
                         "at",
+                        "run_at",
                         "delay",
+                        "interval_secs",
                         "if_changed",
                         "backoff",
                         "max_interval",
@@ -271,6 +319,27 @@ pub(super) async fn handle_automation(
                     if let Some(name) = obj.get("name").and_then(Value::as_str) {
                         next.name = name.to_owned();
                     }
+                    let next_paused =
+                        if let Some(paused) = obj.get("paused").and_then(Value::as_bool) {
+                            paused
+                        } else if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool)
+                        {
+                            !enabled
+                        } else {
+                            next.mode.is_paused()
+                        };
+                    let schedule_json = Value::Object(next.schedule.clone()).to_string();
+                    let next_fire_secs =
+                        match compute_next_fire_secs(&schedule_json, now / 1000) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    json!({ "error": err.to_string() }),
+                                );
+                            }
+                        };
+                    next.mode = LoopMode::from_parts(next_paused, next_fire_secs.unwrap_or(0));
                     next.updated_at_ms = now;
                     match state.store.upsert_loop(next).await {
                         Ok(_) => (StatusCode::OK, json!({ "id": id, "ok": true })),

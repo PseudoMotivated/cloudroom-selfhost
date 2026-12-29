@@ -6,7 +6,10 @@ mod sandbox;
 mod threads;
 pub mod update;
 
-pub use loops::{DispatchedLoopRun, LoopKind, LoopMode, LoopOrigin, LoopRunState};
+pub use loops::{
+    DispatchedLoopRun, LoopKind, LoopMode, LoopOrigin, LoopRunState, compute_next_fire_secs,
+    is_one_shot_loop, next_cron_delay_secs, parse_delay_secs, parse_iso8601_unix_secs,
+};
 pub use machines::*;
 pub use primitives::{
     SANDBOX_PORT_MAX, SANDBOX_PORT_MIN, SandboxPort, StateError, parse_sats_opt, sats_opt,
