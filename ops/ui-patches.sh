@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Manage optional Cloudroom GUI UI patches on the `ui-custom` branch.
-# Keeps custom UI edits cleanly decoupled from `patches/gui-selfhost-bootstrap.patch`
-# and upstream `davidondrej/cloudroom`.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -56,11 +53,9 @@ case "$CMD" in
     [ -n "$NAME" ] || fail "export requires <name> (e.g. 01-compact-sidebar)"
     mkdir -p "$UI_DIR"
     OUT="$UI_DIR/${NAME%.patch}.patch"
-    # Exclude the 4 files managed by patches/gui-selfhost-bootstrap.patch
     git -C "$UP_DIR" diff "$REF" -- \
       gui/ \
       ":!gui/apps/server/src/services/cloudroom/account-auth.ts" \
-      ":!gui/apps/server/src/services/cloudroom/account.ts" \
       ":!gui/apps/server/src/services/cloudroom/commands.ts" \
       ":!gui/apps/server/src/services/cloudroom/delivery.ts" \
       > "$OUT"
