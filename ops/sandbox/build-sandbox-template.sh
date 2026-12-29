@@ -416,6 +416,19 @@ PY
   chmod 644 /etc/cloudroom/template-meta.json
   rm -f /etc/cloudroom/core.env
   rm -rf /var/lib/cloudroom/history/* /tmp/* /var/tmp/*
+  python3 /usr/local/lib/cloudroom/previews.py --tunnel /var/lib/cloudroom/history --binary /usr/local/lib/cloudroom/cloudroom
+  if ! [ -L /usr/local/bin/room-cli ] || ! [ -x /usr/local/bin/room-cli ]; then
+    echo "/usr/local/bin/room-cli is not a valid executable symlink" >&2
+    exit 1
+  fi
+  if ! [ -f /var/lib/cloudroom/history/previews/setup.json ]; then
+    echo "/var/lib/cloudroom/history/previews/setup.json is missing" >&2
+    exit 1
+  fi
+  if ! [ -f /home/cloudroom-agent/.agents/skills/room-cli/SKILL.md ]; then
+    echo "/home/cloudroom-agent/.agents/skills/room-cli/SKILL.md is missing" >&2
+    exit 1
+  fi
   apt-get clean
   rm -rf /var/lib/apt/lists/*
   truncate -s 0 /etc/machine-id
