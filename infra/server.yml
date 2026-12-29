@@ -215,9 +215,19 @@
         - { src: release/stage-release.sh, dest: "{{ lib_dir }}/stage-release.sh" }
         - { src: host/action-graph.sh, dest: /usr/local/bin/cloudroom-action-graph }
         - { src: migrate/consolidate-to-stdb.sh, dest: /usr/local/bin/cloudroom-consolidate }
+        - { src: host/sync-acp-agents.mjs, dest: "{{ lib_dir }}/sync-acp-agents.mjs" }
         - { src: host/tailnet-gui-proxy.mjs, dest: "{{ lib_dir }}/tailnet-gui-proxy.mjs" }
         - { src: host/tailscale-auto-serve.sh, dest: "{{ lib_dir }}/tailscale-auto-serve.sh" }
       diff: false
+
+    - name: Render the configured ACP agent manifest
+      ansible.builtin.copy:
+        dest: "{{ env_dir }}/acp-agents.json"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ {'schemaVersion': 1, 'agents': cloudroom_acp_agents} | to_nice_json }}\n"
+      when: cloudroom_acp_agents | length > 0
 
     - name: Install the updater watcher units
       ansible.builtin.copy:
@@ -239,6 +249,30 @@
 
     - name: Reload changed service definitions
       ansible.builtin.meta: flush_handlers
+
+    - name: Check whether an ACP agent manifest exists
+      ansible.builtin.stat:
+        path: "{{ env_dir }}/acp-agents.json"
+      register: acp_manifest
+
+    - name: Check whether Cloudroom GUI is active
+      ansible.builtin.command: systemctl is-active --quiet cloudroom-gui.service
+      register: acp_gui_active
+      check_mode: false
+      changed_when: false
+      failed_when: acp_gui_active.rc not in [0, 3, 4]
+      when: acp_manifest.stat.exists
+
+    - name: Sync the configured ACP agents
+      ansible.builtin.command:
+        argv: "{{ ['runuser', '-u', service_user, '--', '/opt/cloudroom-gui/node/bin/node', lib_dir ~ '/sync-acp-agents.mjs', '--manifest', env_dir ~ '/acp-agents.json'] + (['--check'] if ansible_check_mode else []) }}"
+      environment:
+        CLOUDROOM_GUI_DATA_DIR: "{{ gui_data_dir }}"
+        CLOUDROOM_GUI_URL: "http://127.0.0.1:{{ gui_port }}"
+      register: acp_sync
+      check_mode: false
+      changed_when: acp_sync.rc == 0 and (acp_sync.stdout | from_json).changed
+      when: acp_manifest.stat.exists and acp_gui_active.rc == 0
 
     - name: Enable recovery of pending update requests at boot
       ansible.builtin.systemd_service:

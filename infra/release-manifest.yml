@@ -29,6 +29,8 @@ bridge_port: 9860
 stdb_url: http://127.0.0.1:3000
 stdb_db: cloudroom
 gui_port: 39886
+machine_gate_port: 39889
+cloudroom_acp_agents: []
 tailnet_proxy_port: 39887
 allowed_selfupdate_repos: PseudoMotivated/cloudroom-selfhost
 sandbox_template_core_version: "0.1.182"

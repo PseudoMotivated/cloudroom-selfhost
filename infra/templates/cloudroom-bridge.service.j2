@@ -10,6 +10,9 @@ Group={{ service_user }}
 SupplementaryGroups={{ socket_group }}
 WorkingDirectory=/var/lib/cloudroom-selfhost
 EnvironmentFile=/etc/cloudroom-selfhost/control-plane.env
+Environment=CLOUDROOM_GUI_DATA_DIR={{ gui_data_dir }}
+Environment=CLOUDROOM_GUI_URL=http://127.0.0.1:{{ gui_port }}
+Environment=CLOUDROOM_MACHINE_GATE_PORT={{ machine_gate_port }}
 ExecStart=/opt/cloudroom/cloudroom-stdb-bridge
 
 NoNewPrivileges=yes
@@ -17,6 +20,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/cloudroom-selfhost
+ReadOnlyPaths={{ gui_data_dir }}
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
 AmbientCapabilities=
