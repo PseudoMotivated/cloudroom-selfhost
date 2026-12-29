@@ -503,6 +503,7 @@ impl Candidate<'_, '_> {
         core_version: &str,
     ) -> String {
         let update = self.update;
+        self.clean_up();
         update.runner.log(format_args!(
             "TEMPLATE UPDATE FAILED [stage={}]: {reason}",
             stage.as_str()
