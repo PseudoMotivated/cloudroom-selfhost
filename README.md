@@ -1,119 +1,159 @@
 # cloudroom-selfhost
 
-Run [Cloudroom](https://github.com/davidondrej/cloudroom) on your own Ubuntu host. Give each agent thread an isolated LXD sandbox, keep thread history in SpacetimeDB, and open the Cloudroom web UI over your private Tailscale network.
-
-[Install](#install) · [Run agents](#run-agents) · [Update and recover](#update-and-recover) · [Architecture](#architecture) · [Contribute](#contribute)
+Run [Cloudroom](https://github.com/davidondrej/cloudroom) on your own Ubuntu server. Each agent thread can run in its own sandbox, with thread history stored on your server and browser access through your private Tailscale network.
 
 ## Install
 
-Use an Ubuntu 24.04 x86-64 host with Ansible Core and LXD 5.21 or newer. LXD needs a `btrfs` or `zfs` storage pool and local Unix socket access for your account. Leave `core.https_address` unset.
-
-Clone the repo and preview the host changes.
+Run the installer on your Ubuntu host.
 
 ```bash
-git clone https://github.com/PseudoMotivated/cloudroom-selfhost.git
-cd cloudroom-selfhost
-bash ops/host/bootstrap-host.sh --dry-run
+curl -fsSL https://raw.githubusercontent.com/PseudoMotivated/cloudroom-selfhost/main/install.sh | bash
 ```
 
-Install the [latest release](https://github.com/PseudoMotivated/cloudroom-selfhost/releases/latest) after reviewing the preview.
+### What your host needs
 
-```bash
-bash ops/host/bootstrap-host.sh --release latest
-```
+- **Ubuntu 24.04 on x86-64** is the supported host for the appliance and its release builds.
+- **LXD 5.21 or newer**, with local socket access for your account, supplies the network controls that isolate threads. A **`btrfs` or `zfs` storage pool** lets LXD start threads from fast, space-efficient copies of the sandbox template.
+- **Ansible Core** applies the host and appliance configuration so it can be reapplied consistently.
+- **A Tailscale network with MagicDNS and HTTPS enabled** gives Cloudroom a named, encrypted address you can open from devices on that network.
 
-The installer creates the `cloudroom-server` appliance, attaches the persistent `cloudroom-data` volume, and builds the initial sandbox template. To pin an installation, pass a tag from [GitHub Releases](https://github.com/PseudoMotivated/cloudroom-selfhost/releases) to `--release`.
+The installer checks LXD, storage, and Ansible Core before provisioning. If one is missing or unsupported, it stops and prints commands you can copy to fix it. Rerun the install command after applying the fix.
 
-### Open Cloudroom
+### What happens during setup
 
-Enable MagicDNS and HTTPS on your tailnet, then sign in to Tailscale from the appliance.
+The installer creates the `cloudroom-server` appliance and attaches the persistent `cloudroom-data` volume. It deploys the Cloudroom web app, SpacetimeDB for thread history, and the bridge that connects Cloudroom to the database and sandboxes. It builds the first sandbox template and checks it by starting a trial sandbox before making the template available.
 
-```bash
-lxc exec cloudroom-server -- tailscale up
-lxc exec cloudroom-server -- systemctl enable --now cloudroom-tailscale-serve.service
-lxc exec cloudroom-server -- tailscale serve status
-```
-
-Open the HTTPS URL shown by `tailscale serve status` from a device on your tailnet.
-
-## Run agents
-
-In Cloudroom, select **LXD Sandbox** when choosing where to run a thread. Cloudroom clones a sandbox from the active template using copy-on-write storage. Idle sandboxes can stop to free capacity. When the retention policy deletes a sandbox, its filesystem is discarded and its thread history stays in SpacetimeDB.
+When the installer prompts you to sign in to Tailscale, open the sign-in link and approve the appliance on your network. Setup then enables HTTPS through Tailscale Serve and prints your private `https://<host>.<tailnet>.ts.net` URL. If no URL appears, check that MagicDNS and HTTPS are enabled and run `lxc exec cloudroom-server -- tailscale serve status` to see whether Cloudroom is being served.
 
 <details>
-<summary>Install custom ACP agents</summary>
+<summary>Preview the install, pin a release, or set up Tailscale without a prompt</summary>
 
-1. In the appliance, declare agents under `cloudroom_acp_agents` in `/etc/cloudroom-selfhost/local.yml`. Use the [ACP agent recipe](ops/sandbox/acp-recipes/muse.json) as a starting point.
-2. Run `cloudroom-self-update --apply` to render `/etc/cloudroom-selfhost/acp-agents.json` and register the agents in Cloudroom.
-3. Set `ACP_AGENTS_MANIFEST="/etc/cloudroom-selfhost/acp-agents.json"` in `/etc/cloudroom-selfhost/self-update.conf`.
-4. Run `cloudroom-self-update --template main` to build and verify a template containing those agents. Choose the agent and **LXD Sandbox** in Cloudroom.
+Clone the repository to inspect the script and preview the host changes.
+
+```bash
+git clone https://github.com/PseudoMotivated/cloudroom-selfhost.git && cd cloudroom-selfhost
+./install.sh --dry-run
+```
+
+Run `./install.sh` from the checkout when you're ready. The default uses the latest release. To pin it, replace `vX.Y.Z` in `./install.sh --release vX.Y.Z` with a tag from [GitHub Releases](https://github.com/PseudoMotivated/cloudroom-selfhost/releases).
+
+For unattended setup, supply a Tailscale auth key through the `TS_AUTHKEY` environment variable or pass it as `--tailscale-authkey KEY`. If you manage access separately, pass `--skip-tailscale` to skip Tailscale setup and the private HTTPS URL.
 
 </details>
 
-## Update and recover
+## Open Cloudroom and run a thread
 
-Run `cloudroom-self-update` inside the appliance as `cloudroom-ctrl`. Preview the server changes and inspect the Ansible diff in the status log.
+1. Open the URL printed by the installer from a device signed in to the same Tailscale network. When the Cloudroom app loads, you're ready to set up a thread.
+2. Open or create a project, start a thread, and choose an agent. If the provider asks you to sign in, complete its sign-in flow in Cloudroom.
+3. Choose **LXD Sandbox** as the machine and send a prompt. Cloudroom starts an isolated container in seconds using copy-on-write storage, which shares the template's files and saves each sandbox's changes separately. When the agent replies, you've verified your first thread works.
 
-```bash
-cloudroom-self-update --plan
-cloudroom-self-update --status
-```
-
-After reviewing the diff, apply the update and check the active template and last update result.
-
-```bash
-cloudroom-self-update --apply
-cloudroom-self-update --status
-```
-
-`--apply` converges the services and promotes the release template. To pin an update, pass the same release tag to `--plan` and `--apply`.
+Idle sandboxes can stop to free capacity. If your retention settings delete a sandbox, its files are discarded and the thread history stays available in Cloudroom.
 
 <details>
-<summary>Update individual components or roll back a template</summary>
+<summary>Add custom agents with ACP</summary>
 
-- `cloudroom-self-update --release` installs the bridge and SpacetimeDB module from the latest GitHub release. Pass a release tag to pin it.
-- `cloudroom-self-update --ci main` installs the bridge and module from the latest passing CI build on `main`.
-- `cloudroom-self-update --gui ui-custom` builds and installs the GUI from the `ui-custom` branch.
-- `cloudroom-self-update --template main` stages a sandbox template and promotes it only after the canary passes.
-- `cloudroom-self-update --template-rollback` restores the previous template as active.
+1. In the appliance, create or edit `/etc/cloudroom-selfhost/local.yml` and declare your agents as a YAML list under `cloudroom_acp_agents`. Use the fields from the `agents` list in the [example ACP recipe](ops/sandbox/acp-recipes/muse.json).
+2. Apply the configuration from the Ubuntu host.
+
+   ```bash
+   lxc exec cloudroom-server -- cloudroom-self-update --apply
+   ```
+
+   The update renders `/etc/cloudroom-selfhost/acp-agents.json`, syncs the agents to the `provider-acp` plugin's `customAgents` setting, and sets `ACP_AGENTS_MANIFEST` in `/etc/cloudroom-selfhost/self-update.conf`. It builds a template and promotes it after a trial sandbox passes. Then choose your custom agent and **LXD Sandbox** in a new thread.
 
 </details>
 
-### Back up and restore
+## Update and back up
 
-Back up `cloudroom-data` from the outer LXD host. The volume holds SpacetimeDB data and publishing identity, Cloudroom data, configuration, and Tailscale identity. Set `POOL` to the LXD storage pool that holds the volume. Stopping the appliance pauses Cloudroom while the export runs.
-
-```bash
-lxc stop cloudroom-server --timeout 120
-lxc storage volume export "$POOL" cloudroom-data cloudroom-data.tar.gz --volume-only
-lxc start cloudroom-server
-```
-
-Keep the archive off-host. On the replacement host, set `POOL` to the destination pool and `RELEASE` to the release tag you want to restore. Import the volume before provisioning the appliance.
+From the Ubuntu host, apply the latest release with one command.
 
 ```bash
-lxc storage volume import "$POOL" cloudroom-data.tar.gz cloudroom-data
-bash ops/host/bootstrap-host.sh --release "$RELEASE" -e "host_storage_pool=$POOL"
+lxc exec cloudroom-server -- cloudroom-self-update --apply
 ```
+
+The updater switches to the appliance's service account automatically, applies the release configuration, and verifies the new sandbox template before making it active.
+
+To review what would change before applying, run `--plan`. Use `--status` to read the plan and, after applying, check the last update result, logs, and active template.
+
+```bash
+lxc exec cloudroom-server -- cloudroom-self-update --plan
+lxc exec cloudroom-server -- cloudroom-self-update --status
+```
+
+To pin an update, append the same release tag to `--plan` and `--apply`. If a template causes trouble, switch back to the previous verified template immediately.
+
+```bash
+lxc exec cloudroom-server -- cloudroom-self-update --template-rollback
+```
+
+<details>
+<summary>Update the web app, database module, or sandbox template separately</summary>
+
+- Install the bridge and database module from the latest GitHub release. Append a tag to pin it.
+
+  `lxc exec cloudroom-server -- cloudroom-self-update --release`
+- Install those same components from the latest passing CI build on `main`.
+
+  `lxc exec cloudroom-server -- cloudroom-self-update --ci main`
+- Build and install the web app from `ui-custom`.
+
+  `lxc exec cloudroom-server -- cloudroom-self-update --gui ui-custom`
+- Build and verify a new sandbox template before making it active.
+
+  `lxc exec cloudroom-server -- cloudroom-self-update --template main`
+
+</details>
+
+<details>
+<summary>Back up or restore Cloudroom data</summary>
+
+Back up `cloudroom-data` from the Ubuntu host. This volume contains your thread history, Cloudroom configuration, and the identities used by SpacetimeDB and Tailscale. Set `POOL` to the LXD storage pool that holds the volume. Cloudroom pauses while the appliance is stopped for the export.
+
+```bash
+if lxc stop cloudroom-server --timeout 120; then
+  lxc storage volume export "$POOL" cloudroom-data cloudroom-data.tar.gz --volume-only
+  lxc start cloudroom-server
+fi
+```
+
+Once the export succeeds, keep the archive on a separate machine or backup service. To restore, stop the original appliance before reusing its Tailscale identity. From a repository checkout on the replacement host, set `POOL` to the destination pool and `RELEASE` to the release tag you want to restore. Import the volume before provisioning the appliance.
+
+```bash
+lxc storage volume import "$POOL" cloudroom-data.tar.gz cloudroom-data &&
+  bash ops/host/bootstrap-host.sh --release "$RELEASE" -e "host_storage_pool=$POOL"
+```
+
+Open Cloudroom on the replacement host and check that your projects and thread history are present.
+
+</details>
 
 <details>
 <summary>Import history from an existing Cloudroom installation</summary>
 
-The [migration tools](ops/migrate/) read from existing Cloudroom data, merge into a destination SQLite database, and then import into SpacetimeDB. Run the first command on the machine with the existing Cloudroom Connect credentials. Copy the staging database and your local SQLite backup to the appliance before running the merge and import there.
+Back up the appliance before importing. From a repository checkout on the machine with your existing Cloudroom Connect credentials, download your remote history into a staging database.
 
 ```bash
 node ops/migrate/migrate-pull-remote.mjs --db ~/.gui-cloudroom/cloudroom.db --out ./migrate-staging
 ```
 
+On the Ubuntu host, put your existing SQLite backup at `./local-backup.db` and copy the staging directory into the repository checkout. The [migration tools](ops/migrate/) merge both copies of your history into the appliance's database and then import records into SpacetimeDB.
+
 ```bash
-python3 ops/migrate/migrate-merge-sqlite.py \
-  /var/lib/cloudroom-gui/cloudroom.db ./local-backup.db ./migrate-staging/remote-staging.db
-cloudroom-consolidate --db /var/lib/cloudroom-gui/cloudroom.db --batch-size 50 --limit-events 500
+lxc file push --mode 0600 ./local-backup.db cloudroom-server/root/local-backup.db
+lxc file push --mode 0600 ./migrate-staging/remote-staging.db cloudroom-server/root/remote-staging.db
+lxc exec cloudroom-server -- python3 - /var/lib/cloudroom-gui/cloudroom.db \
+  /root/local-backup.db /root/remote-staging.db < ops/migrate/migrate-merge-sqlite.py &&
+  lxc exec cloudroom-server -- cloudroom-consolidate --db /var/lib/cloudroom-gui/cloudroom.db \
+    --batch-size 50 --limit-events 500
 ```
+
+Open Cloudroom and check for the imported threads.
 
 </details>
 
 ## Architecture
+
+![Modularity standard: cohesive domain modules on the left, tangled monolith on the right](assets/modularity-good-bad.jpg)
 
 Ansible provisions a persistent Cloudroom appliance on the outer LXD host. Inside the appliance, a stateless bridge implements Cloudroom's APIs, SpacetimeDB stores control-plane state, and nested LXD runs disposable agent sandboxes.
 
@@ -132,14 +172,14 @@ Report vulnerabilities through [GitHub Security Advisories](https://github.com/P
 - The [Cloudroom plugin](plugin/) mirrors projects, threads, and events into SpacetimeDB and registers the LXD providers. The [GUI bootstrap patch](patches/gui-selfhost-bootstrap.patch) adds self-hosted startup and headless Codex device-code login.
 - The [architecture decision register](isnad/index/INDEX.md) records the project's architectural and operational decisions.
 
-![Diagram comparing cohesive domain modules with a monolith that mixes responsibilities](assets/modularity-good-bad.jpg)
-
 </details>
 
 ## Contribute
 
+All tests except E2E black-box tests are banned.
+
 <details>
-<summary>Verify changes</summary>
+<summary>Run end-to-end checks on LXD</summary>
 
 Run the [black-box suites](e2e/) on real LXD instances. For the appliance suite, stage the release files in `./dist` and set `POOL` to the outer LXD storage pool name.
 
@@ -147,7 +187,7 @@ Run the [black-box suites](e2e/) on real LXD instances. For the appliance suite,
 bash e2e/run-lxd-blackbox-e2e.sh
 bash e2e/run-appliance-blackbox-e2e.sh ./dist "$POOL"
 bash ops/release/upstream-check.sh
-python3 ops/release/comment-lint.py --check
+python3 ops/release/comment-lint.py --check --strict-ratchet
 python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
 ```
 
