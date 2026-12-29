@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Provision the outer LXD appliance and converge the selected release inside it.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -74,8 +73,6 @@ lxc exec "$CONTAINER" -- env CLOUDROOM_RELEASE_STAGE="$remote_stage" CLOUDROOM_R
         -e "cloudroom_artifacts=$CLOUDROOM_RELEASE_STAGE" -e "cloudroom_builder_sha=$CLOUDROOM_RELEASE_SHA" \
         -e "{\"cloudroom_require_data_mount\":true}"
 
-    # First boot and replacement have no registered generation. The same
-    # updater event used on day two builds and verifies the initial generation.
     if [ ! -e /var/lib/cloudroom-selfupdate/template-state.json ]; then
       bridge=/opt/cloudroom/cloudroom-stdb-bridge
       request_file="$CLOUDROOM_RELEASE_STAGE/initial-template.json"

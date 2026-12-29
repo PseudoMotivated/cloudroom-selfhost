@@ -1,11 +1,4 @@
 ---
-# Outer host playbook: verifies host prerequisites, ensures the persistent
-# `cloudroom-data` LXD volume, and launches/converges the `cloudroom-server`
-# appliance container with nesting enabled.
-#
-# Run:
-#   ansible-playbook -i localhost, -c local infra/host.yml --check --diff
-#   ansible-playbook -i localhost, -c local infra/host.yml
 - name: Provision outer cloudroom-server LXD appliance boundary
   hosts: localhost
   connection: local

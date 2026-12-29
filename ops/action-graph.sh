@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# CLI for the self-hosted Cloudroom control-plane action graph:
-#   bootstrap -> wake/stop/archive/delete -> relay -> loops -> consolidate -> upstream-check
 set -euo pipefail
 
 OPS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -117,7 +115,6 @@ print(json.dumps(out))
 PY
 }
 
-# Parse global options
 while [ $# -gt 0 ]; do
   case "$1" in
     --bridge-url) BRIDGE_URL="${2%/}"; shift 2 ;;

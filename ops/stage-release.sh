@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Stage the same checksum-verified bundle for first boot and upgrades.
 set -euo pipefail
 
 [ "$#" -eq 3 ] || { echo "Usage: stage-release.sh OWNER/REPO TAG_OR_DIRECTORY DEST" >&2; exit 2; }

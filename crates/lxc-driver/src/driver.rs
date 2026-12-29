@@ -111,7 +111,6 @@ struct LxcExecMetadata {
     output: BTreeMap<String, String>,
 }
 
-/// Validates a Cloudroom sandbox name against `^room-[a-z0-9-]{1,57}$`.
 pub fn validate_sandbox_name(name: &str) -> Result<(), LxcError> {
     let Some(suffix) = name.strip_prefix("room-") else {
         return Err(LxcError::InvalidInput(format!(
@@ -162,8 +161,6 @@ fn is_safe_env_value(value: &str) -> bool {
         })
 }
 
-/// Serialize key/value pairs for `/etc/cloudroom/core.env`.
-/// Validates keys against `[A-Za-z_][A-Za-z0-9_]*` and rejects `\r`, `\n`, or `\0` in values.
 pub fn serialize_env_file(env: &BTreeMap<String, String>) -> Result<String, LxcError> {
     let mut lines = Vec::with_capacity(env.len());
     for (key, value) in env {
@@ -331,7 +328,6 @@ async fn can_bind_loopback_port(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).await.is_ok()
 }
 
-/// LXD/Incus Unix-socket sandbox driver implementing [`SandboxDriver`].
 #[derive(Debug, Clone)]
 pub struct LxcSandboxDriver {
     client: LxcClient,
@@ -631,7 +627,6 @@ impl SandboxDriver for LxcSandboxDriver {
                 )));
             }
 
-            // Pre-validate and serialize core.env before cloning so failures leave no orphan.
             let serialized_env = match options.bootstrap {
                 SandboxBootstrap::Thread(env) => Some(serialize_env_file(&env)?),
                 SandboxBootstrap::Spare => None,
@@ -654,7 +649,6 @@ impl SandboxDriver for LxcSandboxDriver {
                 config.insert("limits.cpu".to_owned(), Value::String(cpu));
             }
 
-            // Apply mandatory safety and identity keys last so labels cannot override them.
             config.insert(
                 "security.privileged".to_owned(),
                 Value::String("false".to_owned()),
@@ -923,7 +917,6 @@ impl SandboxDriver for LxcSandboxDriver {
             }
             .await;
 
-            // Best-effort cleanup of recorded exec logs even if reading failed.
             if let Some(p) = stdout_path.as_deref() {
                 let _ = self
                     .client

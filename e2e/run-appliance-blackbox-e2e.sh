@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Verify first boot, release convergence, and off-host volume restore in disposable LXD appliances.
 set -euo pipefail
 umask 077
 
@@ -82,7 +81,6 @@ bootstrap "$fixture" "$volume"
 fixture_data "$fixture" seed
 lxc exec "$fixture" -- /snap/bin/lxc exec room-thr-appliance-e2e -- sh -c 'echo retained > /code/appliance-e2e'
 
-# Feed the same bundle through the production root watcher without a GitHub dependency.
 lxc exec "$fixture" -- install -d -m 0700 /var/tmp/e2e-releases/local
 tar -C "$artifacts" -cf - . | lxc exec "$fixture" -- tar --no-same-owner -xf - -C /var/tmp/e2e-releases/local
 lxc exec "$fixture" -- sh -c 'printf "%s\n" "LOCAL_RELEASE_DIR=/var/tmp/e2e-releases" >> /etc/cloudroom-selfhost/self-update.conf'

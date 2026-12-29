@@ -1,6 +1,3 @@
-//! Domain types and state machines shared between `cloudroom-stdb-module` (WASM)
-//! and `cloudroom-stdb-bridge` (native server).
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -18,11 +15,6 @@ pub enum StateError {
     Decode { ty: &'static str, reason: String },
 }
 
-// ---------------------------------------------------------------------------
-// Validated domain primitives
-// ---------------------------------------------------------------------------
-
-/// Loopback host port allocated to a sandbox Core proxy (`20_000..=29_999`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct SandboxPort(u16);
@@ -58,7 +50,6 @@ impl From<SandboxPort> for u16 {
     }
 }
 
-/// Validated non-empty trimmed string helper.
 pub fn validate_non_empty(field: &'static str, value: &str) -> Result<(), StateError> {
     if value.trim().is_empty() {
         return Err(StateError::InvalidValue {
@@ -69,7 +60,6 @@ pub fn validate_non_empty(field: &'static str, value: &str) -> Result<(), StateE
     Ok(())
 }
 
-/// Strict environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 pub fn validate_env_key(key: &str) -> Result<(), StateError> {
     let mut chars = key.chars();
     let Some(first) = chars.next() else {
@@ -103,10 +93,6 @@ pub fn validate_env_value(value: &str) -> Result<(), StateError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 1. Sandbox Lifecycle State Machine
-// ---------------------------------------------------------------------------
-
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -126,7 +112,6 @@ impl DesiredSandboxState {
         }
     }
 
-    /// Idle sleep preserves `Archived`; any other desired state transitions to `Stopped`.
     #[must_use]
     pub const fn after_idle_sleep(self) -> Self {
         match self {
@@ -173,8 +158,6 @@ impl DesiredSandboxState {
     }
 }
 
-/// Runtime lifecycle of an LXD sandbox.
-/// Only `Running` and `Stopped` carry an optional `session_id`.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxLifecycle {
@@ -208,7 +191,6 @@ impl SandboxLifecycle {
         matches!(self, Self::Running(_))
     }
 
-    /// Updates `session_id` only for variants that can hold one (`Running`, `Stopped`).
     #[must_use]
     pub fn with_session(self, session_id: Option<String>) -> Self {
         match self {
@@ -219,7 +201,6 @@ impl SandboxLifecycle {
         }
     }
 
-    /// Computes lifecycle after a stop attempt given the observed LXD state.
     #[must_use]
     pub fn after_stop(self, observed: LxcObservedState) -> Self {
         match observed {
@@ -230,8 +211,6 @@ impl SandboxLifecycle {
         }
     }
 
-    /// Enforce legal sandbox lifecycle transitions:
-    /// - `Missing` cannot jump directly to `Stopped` without provisioning or running.
     pub fn transition(self, next: Self) -> Result<Self, StateError> {
         match (&self, &next) {
             (Self::Missing, Self::Stopped(_)) => Err(StateError::IllegalTransition {
@@ -281,10 +260,6 @@ impl SandboxLifecycle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Cross-Sandbox Relay State Machine
-// ---------------------------------------------------------------------------
-
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -316,7 +291,6 @@ impl RelayAction {
         }
     }
 
-    /// `Pin` is recorded in diagnostics without waking or forwarding to Core.
     #[must_use]
     pub const fn is_forwarded(self) -> bool {
         !matches!(self, Self::Pin)
@@ -382,9 +356,6 @@ impl RelayAction {
     }
 }
 
-/// Relay message delivery state.
-/// Delivery state of a cross-sandbox relay message.
-/// `Failed` and `TargetGone` require a non-empty reason; terminal states cannot transition again.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayDeliveryState {
@@ -460,12 +431,6 @@ impl RelayDeliveryState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Automation Loop Mode State Machine
-// ---------------------------------------------------------------------------
-
-/// Loop scheduling mode.
-/// Scheduling mode for an automation loop (`Active` requires `interval_secs >= 1`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopMode {
@@ -546,10 +511,6 @@ impl LoopMode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Loop Run Outbox State Machine
-// ---------------------------------------------------------------------------
-
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchedLoopRun {
@@ -557,12 +518,6 @@ pub struct DispatchedLoopRun {
     pub woke_sandbox: bool,
 }
 
-/// Outbox execution state for a single scheduled loop firing.
-///
-/// Legal transitions:
-/// - `Pending -> Dispatched | Skipped | Failed`
-/// - `Dispatched -> Done | Failed`
-/// - `Done`, `Skipped`, `Failed` are strictly terminal.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopRunState {
@@ -662,10 +617,6 @@ impl LoopRunState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 5. Thread Lifecycle State Machine (Phase-2 ready)
-// ---------------------------------------------------------------------------
-
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -712,7 +663,6 @@ impl ThreadLifecycleState {
         }
     }
 
-    /// `Deleted` is terminal: a deleted thread cannot transition back to any live state.
     pub fn transition(self, next: Self) -> Result<Self, StateError> {
         if self == Self::Deleted && next != Self::Deleted {
             return Err(StateError::IllegalTransition {
@@ -763,11 +713,6 @@ impl ThreadLifecycleState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 6. Ordered Thread Access Policy & Auto-Delete Retention Policy
-// ---------------------------------------------------------------------------
-
-/// Monotonically ordered thread access level (`Off < Read < Full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThreadAccessLevel {
@@ -798,14 +743,12 @@ impl ThreadAccessLevel {
         }
     }
 
-    /// Monotone lowering: never raises access above `self`.
     #[must_use]
     pub fn lower_to(self, requested: Self) -> Self {
         self.min(requested)
     }
 }
 
-/// Allowed auto-delete retention windows. Invalid day counts cannot be represented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AutoDeletePolicy {
     Never,
@@ -858,7 +801,6 @@ impl AutoDeletePolicy {
     }
 }
 
-/// Pure reaper decision for a tracked sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaperAction {
     Keep,
@@ -866,7 +808,6 @@ pub enum ReaperAction {
     Delete,
 }
 
-/// Observed LXD container state used for explicit wake/stop planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LxcObservedState {
     Missing,
@@ -874,8 +815,6 @@ pub enum LxcObservedState {
     Running,
 }
 
-/// Explicit wake plan derived from `(has_record, LxcObservedState)`.
-/// Unregistered containers that already exist in LXD cannot fall through to `CreateFromTemplate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxWakePlan {
     Reuse,
@@ -894,7 +833,6 @@ pub const fn resolve_wake_plan(has_record: bool, observed: LxcObservedState) -> 
     }
 }
 
-/// Outcome of calling Core `POST /v1/drain {"hold": true}` before stopping a sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrainOutcome {
     Drained,
@@ -903,14 +841,12 @@ pub enum DrainOutcome {
 }
 
 impl DrainOutcome {
-    /// Only an explicitly `Busy` Core blocks stopping; drained or dead containers are stoppable.
     #[must_use]
     pub const fn is_stoppable(&self) -> bool {
         !matches!(self, Self::Busy)
     }
 }
 
-/// Explicit kind for automation records (`loop` vs one-shot `wake`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LoopKind {
@@ -937,7 +873,6 @@ impl LoopKind {
     }
 }
 
-/// Explicit origin for automation records (`app` vs `agent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LoopOrigin {
@@ -966,8 +901,6 @@ impl LoopOrigin {
 
 const MS_PER_DAY: i64 = 86_400_000;
 
-/// Pure lifecycle policy: evaluates retention TTL (`AutoDeletePolicy`) before idle sleep.
-/// Callers must still drain a running sandbox via Core `/v1/drain` before executing `Sleep` or `Delete`.
 #[must_use]
 pub fn decide_reaper_action(
     desired: DesiredSandboxState,
@@ -992,12 +925,6 @@ pub fn decide_reaper_action(
     ReaperAction::Keep
 }
 
-// ---------------------------------------------------------------------------
-// 7. Phase-2A Consolidation State Machines (SQLite -> SpacetimeDB)
-// ---------------------------------------------------------------------------
-
-/// Lifecycle of a project workspace environment (consolidating SQLite `environments`).
-/// Lifecycle of a workspace environment (`Ready` and `Parked` require a workspace path; `Removed` is terminal).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvironmentLifecycle {
@@ -1125,8 +1052,6 @@ pub struct ClaimedMessage {
     pub claimed_at_ms: i64,
 }
 
-/// Queue state for a deferred/queued thread message (consolidating SQLite `queued_thread_messages`).
-/// Lifecycle of a queued thread message (`Waiting -> Claimed -> Dispatched | Failed | Cancelled`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedMessageState {
@@ -1233,8 +1158,6 @@ impl QueuedMessageState {
     }
 }
 
-/// Resolution state for a pending user interaction (consolidating SQLite `pending_interactions`).
-/// Lifecycle of a pending user interaction (`Pending -> Resolved | Expired | Cancelled`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InteractionState {
@@ -1343,7 +1266,6 @@ impl InteractionState {
     }
 }
 
-/// Exhaustive Cloudroom command kind (matches `cloudroom_commands.command` in `gui/packages/db/src/schema.ts`).
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1481,12 +1403,6 @@ impl CloudCommandKind {
     }
 }
 
-/// Execution state for a cloudroom command (consolidating SQLite `cloudroom_commands`).
-///
-/// Legal transitions:
-/// - `Sending -> Sending | Accepted | Applied | Failed(reason) | Cancelled`
-/// - `Accepted -> Applied | Failed(reason) | Cancelled`
-/// - `Applied`, `Failed`, `Cancelled` are strictly terminal.
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloudCommandState {
@@ -1593,10 +1509,6 @@ impl CloudCommandState {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// SATS-JSON helpers
-// ---------------------------------------------------------------------------
 
 pub fn sats_opt<T: Serialize>(value: Option<T>) -> Value {
     match value {
@@ -1779,7 +1691,6 @@ mod tests {
 
     #[test]
     fn phase2a_consolidation_state_machines_enforce_invariants() {
-        // EnvironmentLifecycle: Ready requires non-empty path; Removed is terminal
         assert!(EnvironmentLifecycle::Ready("   ".into()).validate().is_err());
         let env = EnvironmentLifecycle::Provisioning
             .transition(EnvironmentLifecycle::Ready("/work/repo".into()))
@@ -1791,7 +1702,6 @@ mod tests {
         let removed = env.transition(EnvironmentLifecycle::Removed).unwrap();
         assert!(removed.transition(EnvironmentLifecycle::Ready("/x".into())).is_err());
 
-        // QueuedMessageState: Waiting -> Dispatched forbidden (must claim first); Dispatched terminal
         assert!(
             QueuedMessageState::Waiting(None)
                 .transition(QueuedMessageState::Dispatched)
@@ -1810,7 +1720,6 @@ mod tests {
         let dispatched = claimed.transition(QueuedMessageState::Dispatched).unwrap();
         assert!(dispatched.transition(QueuedMessageState::Waiting(None)).is_err());
 
-        // InteractionState: Resolved requires non-empty JSON and is terminal
         assert!(
             InteractionState::Pending
                 .transition(InteractionState::Resolved("".into()))
@@ -1821,7 +1730,6 @@ mod tests {
             .unwrap();
         assert!(resolved.transition(InteractionState::Expired).is_err());
 
-        // CloudCommandState: Applied is terminal; Failed requires reason
         assert!(
             CloudCommandState::Sending
                 .transition(CloudCommandState::Failed("".into()))

@@ -51,8 +51,6 @@ async fn load_auto_delete_policy(state: &AppState) -> AutoDeletePolicy {
         .unwrap_or(AutoDeletePolicy::Never)
 }
 
-/// Calls Core `POST /v1/drain {"hold": true}` before stopping a running sandbox.
-/// Distinguishes `Drained` (history flushed), `Busy` (active turn/report), and `Unreachable`.
 async fn drain_before_stop(state: &AppState, rec: &SandboxRecord) -> DrainOutcome {
     let url = format!("{}/v1/drain", rec.core_url.trim_end_matches('/'));
     let resp = state
@@ -96,7 +94,6 @@ async fn drain_before_stop(state: &AppState, rec: &SandboxRecord) -> DrainOutcom
 
 async fn try_sleep_sandbox(state: &AppState, rec: &SandboxRecord) -> bool {
     if !drain_before_stop(state, rec).await.is_stoppable() {
-        // Active turn/report: bump updated_at_ms so the next cycle respects real activity.
         let mut refreshed = rec.clone();
         refreshed.updated_at_ms = now_ms();
         let _ = state.store.upsert_sandbox(refreshed).await;
@@ -226,8 +223,6 @@ pub async fn reap_sandboxes_once(state: &AppState) -> (usize, usize) {
     (slept, deleted)
 }
 
-/// LRU backpressure: before waking `exclude_thread`, sleeps the oldest idle running sandboxes
-/// until fewer than `sandbox_max_running` remain running.
 pub async fn enforce_max_running(state: &AppState, exclude_thread: &str) {
     let max_running = state.config.sandbox_max_running;
     if max_running == 0 {

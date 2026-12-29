@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Build self-hosted Cloudroom artifacts:
-#   - target/release/cloudroom-stdb-bridge
-#   - target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm
-#   - Optional: --upstream-dir PATH with --with-core and/or --with-gui
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -37,10 +33,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Optional command wrapper (e.g. nice/ionice/systemd-run) via BUILD_WRAPPER env var.
 run_build() {
   if [ -n "${BUILD_WRAPPER:-}" ]; then
-    # shellcheck disable=SC2086
     $BUILD_WRAPPER "$@"
   else
     "$@"

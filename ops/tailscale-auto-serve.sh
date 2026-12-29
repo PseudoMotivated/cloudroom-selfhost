@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Wait for Tailscale authentication, then bind `tailscale serve` to the local
-# tailnet-gui-proxy and record ROOM_APP_URL for Cloudroom GUI.
 set -euo pipefail
 
 PROXY_PORT="${TAILNET_PROXY_LISTEN_PORT:-39887}"

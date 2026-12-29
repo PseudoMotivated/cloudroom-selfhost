@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Idempotently configure an isolated LXD bridge, ACL, and profile for Cloudroom sandboxes.
-# Blocks container-to-container traffic and host/LAN RFC1918 traffic while
-# permitting outbound internet, bridge DNS, and control-plane callbacks on the bridge gateway.
 set -euo pipefail
 
 BRIDGE="cloudroom-br0"
@@ -87,7 +84,6 @@ run() {
   "$@"
 }
 
-# Validate subnet and derive gateway IP, bridge CIDR, reject complements, and blocked gateway ports.
 IFS='|' read -r GW_IP BRIDGE_CIDR BLOCKED_CIDRS BLOCKED_TCP_PORTS BLOCKED_UDP_PORTS < <(
   python3 - "$SUBNET" "$CALLBACK_PORT" <<'PY'
 import ipaddress, sys
@@ -98,8 +94,6 @@ gw = iface.ip
 net = iface.network
 gw_net = ipaddress.ip_network(f"{gw}/32")
 
-# Ranges that must be blocked for sandbox egress (except the bridge gateway IP itself,
-# which is restricted further by explicit port-reject rules below).
 private_ranges = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -117,7 +111,6 @@ for outer in private_ranges:
     else:
         parts = [outer]
     for p in parts:
-        # Skip duplicates when net is already inside an RFC1918 range.
         if p in seen:
             continue
         if any(p != o and p.subnet_of(o) for o in blocked):
@@ -238,7 +231,6 @@ if [ -z "$POOL" ]; then
   if [ "$DRY_RUN" = 1 ]; then
     POOL="default"
   else
-    # Prefer CoW storage drivers (btrfs/zfs) over dir so sandbox clones store only deltas.
     POOL=$($CLI storage list --format=csv | awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' || true)
     [ -n "$POOL" ] || POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
     [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
@@ -255,7 +247,6 @@ fi
 
 echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=${POOL_DRIVER:-unknown})"
 
-# 1. Isolated IPv4 NAT bridge (IPv6 disabled so no IPv6 lateral bypass occurs).
 if [ "$DRY_RUN" = 0 ] && $CLI network show "$BRIDGE" >/dev/null 2>&1; then
   echo "Bridge $BRIDGE already exists; reconciling key settings..."
   run "$CLI" network set "$BRIDGE" \
@@ -273,17 +264,11 @@ else
     ipv6.nat=false
 fi
 
-# 2. Network ACL.
-# NOTE: In LXD ACLs, drop/reject rules take precedence over allow rules.
-# Therefore we exclude GW_IP/32 via CIDR complements in the RFC1918/bridge reject rules,
-# explicitly reject all gateway TCP/UDP ports except DNS (53) and CALLBACK_PORT, and
-# include an explicit allow rule for outbound internet.
 if [ "$DRY_RUN" = 0 ] && ! $CLI network acl show "$ACL" >/dev/null 2>&1; then
   run "$CLI" network acl create "$ACL"
 elif [ "$DRY_RUN" = 1 ]; then
   run "$CLI" network acl create "$ACL"
 fi
-
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "[dry-run] $CLI network acl edit $ACL <<EOF"
@@ -293,10 +278,8 @@ else
   printf '%s\n' "$ACL_YAML" | $CLI network acl edit "$ACL"
 fi
 
-# Attach ACL at the managed bridge level (required on Linux bridges in LXD 5.21+).
 run "$CLI" network set "$BRIDGE" security.acls="$ACL"
 
-# 3. Sandbox profile.
 if [ "$DRY_RUN" = 0 ] && ! $CLI profile show "$PROFILE" >/dev/null 2>&1; then
   run "$CLI" profile create "$PROFILE"
 elif [ "$DRY_RUN" = 1 ]; then

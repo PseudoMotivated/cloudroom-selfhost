@@ -51,9 +51,15 @@ On violation, amend/rewrite before pushing; never patch forward.
 - On `ui-custom`, place modular UI patches in `patches/ui/*.patch` via `ops/ui-patches.sh`; keep `ui-custom` merged with `main`. Verify patches with `bash ops/upstream-check.sh`.
 - **No custom OAuth**: mirror upstream auth (`gh` / `/api/desktop/logins`, `agy acp --login --disable-telemetry`, OpenAI Device Code for Codex, standard Claude token/key files).
 
+## Documentation, ADRs, & Code Comments
+
+- **Single doc file**: `README.md` is the only documentation file in the repository (do not add `docs/`, `CONTRIBUTING.md`, `SECURITY.md`, or standalone markdown guides).
+- **Isnad ADR register (`isnad/`)**: record non-obvious architecture and operational decisions as append-only entries in `isnad/entries/NNNN.md` using `python3 isnad/scripts/reglint compose --dir isnad/entries ...`, map them in `isnad/index/INDEX.md`, and validate with `python3 isnad/scripts/reglint check --dir isnad/entries --strict`.
+- **Zero-comment ratchet (`ops/comment-lint.py`)**: code comments are banned and enforced in CI against `.comment-ratchet.json`. Use `/delete-comment` (`.agents/skills/delete-comment/SKILL.md`) to audit and delete comments: delete tautologies and stale comments, delete excuses and file a GitHub issue to fix the hack, and move decision records into `isnad/entries/`.
+
 ## Build, Deploy, & Verification
 
-- **Testing**: blackbox E2E via `bash e2e/run-lxd-blackbox-e2e.sh` (`cr-e2e-server` / `cr-e2e-client`). No mock-based unit or smoke tests.
+- **Testing**: **all tests except E2E black-box tests are banned.** Verify via real LXD black-box E2E (`bash e2e/run-lxd-blackbox-e2e.sh` on `cr-e2e-server`/`cr-e2e-client`, and `bash e2e/run-appliance-blackbox-e2e.sh`). Never add unit, mock, or smoke tests.
 - **CI**: `gh workflow run ci.yml --ref <branch> && gh run watch <run-id>` for Rust/WASM release artifacts.
 - **Atomic self-update** (from `cloudroom-server`, no `sudo`, automatic rollback on health-check failure):
 

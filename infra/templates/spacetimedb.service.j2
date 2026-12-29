@@ -10,10 +10,8 @@ Group={{ service_user }}
 WorkingDirectory=/var/lib/cloudroom-stdb
 Environment=HOME=/var/lib/cloudroom-stdb
 Environment=XDG_DATA_HOME=/var/lib/cloudroom-stdb/data
-# Strictly loopback-only: never expose SpacetimeDB on LAN, WAN, tailnet, or cloudroom-br0.
 ExecStart=/opt/cloudroom/spacetimedb/spacetimedb-standalone start --listen-addr 127.0.0.1:3000 --data-dir /var/lib/cloudroom-stdb --jwt-key-dir /var/lib/cloudroom-stdb
 
-# Hardening (MemoryDenyWriteExecute omitted intentionally for Wasmtime JIT)
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
@@ -51,6 +53,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -65,10 +69,21 @@ jobs:
             echo "bash -n $f"
             bash -n "$f"
           done
-          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate-merge-sqlite.py
+          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate-merge-sqlite.py ops/comment-lint.py
           node --check ops/tailnet-gui-proxy.mjs
           node --check ops/migrate-pull-remote.mjs
           ANSIBLE_CONFIG=infra/ansible.cfg ansible-playbook -i localhost, --syntax-check infra/host.yml infra/server.yml
+
+      - name: Enforce zero-comment ratchet
+        run: python3 ops/comment-lint.py --check --strict-ratchet
+
+      - name: Validate isnad ADR register
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 isnad/scripts/reglint check --dir isnad/entries --strict --git-base "origin/${{ github.base_ref }}" --format human
+          else
+            python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
+          fi
 
       - name: ShellCheck ops and E2E scripts (errors only)
         run: shellcheck -S error ops/*.sh e2e/*.sh

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Install the CLI adapters from Cloudroom's public core and desktop sources.
-# Run during the image build, before granting the disposable agent account sudo.
 set -euo pipefail
 
 agent_home=$(getent passwd cloudroom-agent | cut -d: -f6)
@@ -134,7 +132,6 @@ vendor_setup a0lite https://raw.githubusercontent.com/agent0ai/a0lite/v0.21.0/in
   1b7012d600eb0277227c421ebb3ad9ef3a113d5facb8a831bcfb89e3385bb56a env A0LITE_VERSION=0.21.0 sh
 rm -rf -- "$agent_home/.cache/uv"
 
-# These paths and homes are the discovery contract in upstream core/src/config.rs.
 while read -r executable home; do
   as_agent sh -c 'command -v "$1" >/dev/null' sh "$executable" ||
     { echo "Harness binary is missing: $executable" >&2; exit 1; }

@@ -17,10 +17,8 @@ import sys
 import time
 from typing import Any
 
-
 def now_ms() -> int:
     return int(time.time() * 1000)
-
 
 def as_int(v: Any, default: int | None = None) -> int | None:
     if v is None:
@@ -36,12 +34,10 @@ def as_int(v: Any, default: int | None = None) -> int | None:
             pass
     return default
 
-
 def as_bool_int(v: Any, default: int = 0) -> int:
     if v is None:
         return default
     return 1 if bool(v) else 0
-
 
 def norm_status(st: Any) -> str:
     s = str(st or "idle").strip().lower()
@@ -51,10 +47,8 @@ def norm_status(st: Any) -> str:
         return s
     return "idle"
 
-
 def table_cols(conn: sqlite3.Connection, table: str) -> list[str]:
     return [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
-
 
 def copy_sqlite_table(dst: sqlite3.Connection, src_alias: str, table: str, *, normalize_thread_status: bool = False) -> int:
     dst_cols = table_cols(dst, table)
@@ -78,7 +72,6 @@ def copy_sqlite_table(dst: sqlite3.Connection, src_alias: str, table: str, *, no
     after = dst.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
     return after - before
 
-
 def main() -> None:
     if len(sys.argv) != 4:
         print(f"Usage: {sys.argv[0]} <target_db> <source_db> <remote_staging_db>", file=sys.stderr)
@@ -97,7 +90,6 @@ def main() -> None:
 
     cur_now = now_ms()
 
-    # --- 1. Merge Source host local SQLite snapshot ---
     print("\n=== Merging Source host snapshot ===")
     dst.execute("ATTACH DATABASE ? AS overkill", (source_db,))
     dst.execute("BEGIN IMMEDIATE")
@@ -121,13 +113,11 @@ def main() -> None:
     dst.execute("COMMIT")
     dst.execute("DETACH DATABASE overkill")
 
-    # --- 2. Merge remote machines from remote-staging.db ---
     print("\n=== Merging remote machines (remote-staging.db) ===")
     rem = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True)
 
     dst.execute("BEGIN IMMEDIATE")
 
-    # 2a. Hosts
     hosts_added = 0
     for source_handle, hid, raw in rem.execute("SELECT source_handle, id, json FROM remote_hosts"):
         h = json.loads(raw)
@@ -162,7 +152,6 @@ def main() -> None:
         hosts_added += res.rowcount
     print(f"  remote.hosts: +{hosts_added}")
 
-    # 2b. Projects + project_sources
     projs_added = 0
     srcs_added = 0
     for source_handle, pid, raw in rem.execute("SELECT source_handle, id, json FROM remote_projects"):
@@ -198,7 +187,6 @@ def main() -> None:
             shid = src.get("hostId")
             spath = src.get("path")
             if sid and shid and spath:
-                # Ensure host exists for FK
                 dst.execute(
                     "INSERT OR IGNORE INTO hosts (id, name, type, created_at, updated_at) VALUES (?, ?, 'persistent', ?, ?)",
                     (shid, f"migrated-{source_handle}", created, updated),
@@ -223,7 +211,6 @@ def main() -> None:
                 srcs_added += r2.rowcount
     print(f"  remote.projects: +{projs_added}, project_sources: +{srcs_added}")
 
-    # 2c. Environments
     envs_added = 0
     for source_handle, eid, raw in rem.execute("SELECT source_handle, id, json FROM remote_environments"):
         e = json.loads(raw)
@@ -275,7 +262,6 @@ def main() -> None:
         envs_added += res.rowcount
     print(f"  remote.environments: +{envs_added}")
 
-    # 2d. Threads
     threads_added = 0
     thread_env_map: dict[str, str | None] = {}
     remote_thread_titles: list[tuple[str, str, int, int]] = []
@@ -332,7 +318,7 @@ def main() -> None:
                 updated,
                 t.get("sourceThreadId"),
                 t.get("originKind"),
-                None,  # section_id may belong to source-only sections
+                None,
                 t.get("originPluginId"),
                 t.get("visibility") or "visible",
                 startup_str,
@@ -354,7 +340,6 @@ def main() -> None:
         thread_env_map[tid] = eid
     print(f"  remote.threads: +{threads_added}")
 
-    # Clean any dangling nullable FKs on threads before inserting events
     dst.execute("UPDATE threads SET environment_id = NULL WHERE environment_id IS NOT NULL AND environment_id NOT IN (SELECT id FROM environments)")
     dst.execute("UPDATE threads SET parent_thread_id = NULL WHERE parent_thread_id IS NOT NULL AND parent_thread_id NOT IN (SELECT id FROM threads)")
     dst.execute("UPDATE threads SET source_thread_id = NULL WHERE source_thread_id IS NOT NULL AND source_thread_id NOT IN (SELECT id FROM threads)")
@@ -362,7 +347,6 @@ def main() -> None:
     valid_envs = {r[0] for r in dst.execute("SELECT id FROM environments")}
     valid_threads = {r[0] for r in dst.execute("SELECT id FROM threads")}
 
-    # 2e. Events (streamed in chunks to keep RAM low)
     events_added = 0
     batch = []
     BATCH_SIZE = 5000
@@ -423,7 +407,6 @@ def main() -> None:
         batch.clear()
     print(f"  remote.events: +{events_added}")
 
-    # 2f. Search segments for remote thread titles (trigger updates FTS automatically)
     segs_added = 0
     for tid, title_txt, created, updated in remote_thread_titles:
         r = dst.execute(
@@ -440,7 +423,6 @@ def main() -> None:
     dst.execute("COMMIT")
     rem.close()
 
-    # --- 3. Verify integrity & foreign keys ---
     dst.execute("PRAGMA foreign_keys = ON")
     ic = dst.execute("PRAGMA integrity_check").fetchall()
     fk = dst.execute("PRAGMA foreign_key_check").fetchall()
@@ -458,7 +440,6 @@ def main() -> None:
         cnt = dst.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
         print(f"  {tbl}: {cnt}")
     dst.close()
-
 
 if __name__ == "__main__":
     main()
