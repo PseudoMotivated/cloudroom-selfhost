@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Standalone read-only upstream drift & patch compatibility checker against davidondrej/cloudroom.
-# Works locally or in GitHub Actions with zero monorepo coupling.
-#
-# Checks:
-#   1. Dry-run apply check of patches/gui-selfhost-bootstrap.patch on upstream davidondrej/cloudroom
-#   2. Dry-run apply check of any optional UI patches under patches/ui/*.patch
-#   3. SQLite -> SpacetimeDB consolidation ledger (gui/packages/db/src/schema.ts vs crates/stdb-module/src/tables.rs)
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -63,7 +56,6 @@ BOOTSTRAP_PATCH="$REPO_ROOT/patches/gui-selfhost-bootstrap.patch"
 
 WORK_TMP=$(mktemp -d)
 
-# Archive only tracked gui/ sources (fast, zero node_modules, never mutates UPSTREAM_DIR)
 git -C "$UPSTREAM_DIR" archive "$UPSTREAM_REF" -- gui/ | tar -x -C "$WORK_TMP"
 git -C "$WORK_TMP" init --quiet
 

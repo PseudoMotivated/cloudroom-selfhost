@@ -86,8 +86,6 @@ pub struct ExecOptions {
     pub user: Option<u32>,
 }
 
-/// Result of executing a command inside an LXC sandbox.
-/// Outcome of executing a command inside a container (a timed-out command has no exit code).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "lowercase")]
 pub enum ExecOutcome {

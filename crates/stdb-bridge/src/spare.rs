@@ -1,4 +1,3 @@
-//! One booted, unassigned sandbox per bridge. Thread mappings remain in SpacetimeDB.
 use crate::AppState;
 use cloudroom_lxc_driver::{CreateSandboxOptions, ExecOptions, SandboxBootstrap, SandboxState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +54,6 @@ async fn clean_unassigned(state: &AppState) -> Result<(), String> {
     let assigned: BTreeSet<_> = state.store.list_sandboxes().await.map_err(|e| e.to_string())?
         .into_iter().map(|record| record.sandbox_name).collect();
     for instance in state.driver.list(Some(PREFIX)).await.map_err(|e| e.to_string())? {
-        // Only this bridge's reserved, UUID-shaped names belong to the spare worker.
         let owned = instance.name.strip_prefix(PREFIX)
             .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok());
         if owned && !assigned.contains(&instance.name) {
@@ -93,7 +91,6 @@ async fn refill(state: &AppState) -> Result<(), String> {
     state.driver.create(&name, clone_options(state, template.clone(), port, SandboxBootstrap::Spare, false, BTreeMap::new()))
         .await.map_err(|e| e.to_string())?;
 
-    // A booted container can accept lxc exec before its system manager is ready.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let status = state.driver.exec(&name, vec![
@@ -134,7 +131,6 @@ pub fn spawn_worker(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -
             }
             if let Err(error) = refill(&state).await {
                 tracing::warn!(%error, "could not prepare sandbox spare");
-                // Refills are retried by the next timer or composer request.
             }
         }
         if let Some(spare) = state.spare.lock().await.take()

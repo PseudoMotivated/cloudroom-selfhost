@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Consolidate Cloudroom's local SQLite state into SpacetimeDB via cloudroom-stdb-bridge
-# (/api/stdb/consolidate/batch). Strictly opens SQLite in read-only mode — never mutates
-# or locks a live Cloudroom GUI database.
-#
-# Phase 2A tables consolidated:
-#   projects, environments, threads, events, queued_thread_messages,
-#   pending_interactions, cloudroom_commands
 set -euo pipefail
 
 BRIDGE_URL="${CLOUDROOM_WEBSITE_URL:-http://127.0.0.1:9860}"

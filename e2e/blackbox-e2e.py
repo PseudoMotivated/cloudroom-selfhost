@@ -33,7 +33,6 @@ PARENT_ON_COMPUTER = (
 
 passed: list[str] = []
 
-
 def req(
     method: str,
     path_or_url: str,
@@ -64,11 +63,9 @@ def req(
         except json.JSONDecodeError:
             return err.code, None, text
 
-
 def expect(cond: bool, msg: str) -> None:
     if not cond:
         raise AssertionError(msg)
-
 
 def run_step(name: str, fn) -> Any:
     t0 = time.monotonic()
@@ -79,11 +76,9 @@ def run_step(name: str, fn) -> Any:
     print(f"    PASS ({dt:.2f}s)", flush=True)
     return res
 
-
 def gzip_jsonl(records: list[dict[str, Any]]) -> bytes:
     raw = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
     return gzip.compress(raw)
-
 
 def main() -> None:
     run_id = str(int(time.time()))
@@ -94,7 +89,6 @@ def main() -> None:
         "child_session_2": f"cr_e2e_child2_{run_id}",
     }
 
-    # 1. Health & Auth Boundaries (BootstrapAuthPolicy + DesktopPrincipal)
     def step_health_and_auth() -> None:
         code, data, raw = req("GET", "/health")
         expect(code == 200, f"/health returned {code}: {raw}")
@@ -104,15 +98,12 @@ def main() -> None:
         expect(data["lxc"]["ok"] is True, f"LXD unhealthy: {data}")
         expect(data["lxc"]["backend"] == "lxd", f"Expected LXD backend, got: {data['lxc']}")
 
-        # Unauthenticated handoff rejected
         code, _, _ = req("GET", "/api/desktop/handoff")
         expect(code == 401, f"Expected 401 unauth handoff, got {code}")
 
-        # Wrong bootstrap token rejected
         code, _, _ = req("GET", "/api/desktop/handoff", headers={"Authorization": "Bearer wrong"})
         expect(code == 401, f"Expected 401 bad bootstrap token, got {code}")
 
-        # Valid bootstrap token succeeds
         code, handoff, raw = req(
             "GET",
             "/api/desktop/handoff",
@@ -127,13 +118,11 @@ def main() -> None:
         state["basic_auth"] = "Basic " + base64.b64encode(f"{acct_id}:{dtok}".encode()).decode()
         state["bearer_auth"] = f"Bearer {dtok}"
 
-        # Unauthenticated desktop & stdb endpoints rejected
         code, _, _ = req("POST", "/api/desktop/sandboxes", body={"action": "mode"})
         expect(code == 401, f"Expected 401 unauth sandboxes, got {code}")
         code, _, _ = req("GET", "/api/stdb/snapshot")
         expect(code == 401, f"Expected 401 unauth snapshot, got {code}")
 
-        # Basic & Bearer auth work + self-hosted unlimited plan
         code, mode, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -154,11 +143,9 @@ def main() -> None:
 
     run_step("Health, LXD backend, BootstrapAuthPolicy & DesktopPrincipal", step_health_and_auth)
 
-    # 2. Secrets, Logins, Policy Lattices (ThreadAccessLevel + AutoDeletePolicy)
     def step_settings_and_policies() -> None:
         auth = {"Authorization": state["bearer_auth"]}
 
-        # Env secret stored in real SpacetimeDB and returned masked (hint only)
         code, env_res, raw = req(
             "POST",
             "/api/desktop/environment",
@@ -170,7 +157,6 @@ def main() -> None:
         expect("E2E_API_KEY" in vars_map, f"Missing E2E_API_KEY in {vars_map}")
         expect("secret-val" not in vars_map["E2E_API_KEY"], f"Raw secret leaked: {vars_map}")
 
-        # ThreadAccessLevel monotone lowering: full -> read -> lower(full) stays read!
         code, r1, _ = req("POST", "/api/desktop/thread-access", headers=auth, body={"action": "set", "level": "read"})
         expect(code == 200 and r1["level"] == "read", f"set read failed: {r1}")
         code, r2, _ = req("POST", "/api/desktop/thread-access", headers=auth, body={"action": "lower", "level": "full"})
@@ -178,7 +164,6 @@ def main() -> None:
         code, _, _ = req("POST", "/api/desktop/thread-access", headers=auth, body={"action": "set", "level": "godmode"})
         expect(code == 400, f"Expected 400 for invalid access level, got {code}")
 
-        # AutoDeletePolicy rejects invalid days (42) and accepts 90
         code, _, _ = req("POST", "/api/desktop/auto-delete", headers=auth, body={"action": "set", "days": 42})
         expect(code == 400, f"Expected 400 for invalid auto-delete days=42, got {code}")
         code, ad, _ = req("POST", "/api/desktop/auto-delete", headers=auth, body={"action": "set", "days": 90})
@@ -186,15 +171,12 @@ def main() -> None:
 
     run_step("Secrets, ThreadAccessLevel lattice & AutoDeletePolicy", step_settings_and_policies)
 
-    # 3. Real LXD Sandbox Lifecycle (Template -> Awake -> Reuse -> Stop -> Resume -> Archive -> Delete)
     def step_real_lxd_lifecycle() -> None:
         auth = {"Authorization": state["basic_auth"]}
 
-        # Clean up any leftover test sandboxes from prior runs first
         for tid in ("thr_e2e_parent", "thr_e2e_child", "thr_e2e_ephem"):
             req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": tid})
 
-        # Wake parent -> clones real LXD template, pushes core.env, attaches proxy, boots real Core!
         code, wake1, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -210,7 +192,6 @@ def main() -> None:
         state["parent_token"] = wake1["token"]
         state["parent_origin"] = wake1["origin"]
 
-        # Second wake -> Reuse
         code, wake2, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -219,13 +200,11 @@ def main() -> None:
         )
         expect(code == 200 and wake2["startup"]["source"] == "reuse", f"Expected reuse ({code}): {raw}")
 
-        # Awake list contains parent
         code, awake, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "awake"})
         expect(code == 200, f"awake failed ({code}): {raw}")
         awake_ids = [s["thread"] for s in awake["sandboxes"]]
         expect("thr_e2e_parent" in awake_ids, f"parent missing from awake: {awake_ids}")
 
-        # Stop -> Asleep -> Resume
         code, stopped, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -250,7 +229,6 @@ def main() -> None:
         )
         expect(code == 200 and resumed["startup"]["source"] == "resume", f"Expected resume ({code}): {raw}")
 
-        # Ephemeral sandbox: wake -> archive -> delete -> lookup == new
         code, eph, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -281,7 +259,6 @@ def main() -> None:
         )
         expect(code == 200 and lk2["state"] == "new", f"lookup after delete expected new: {lk2}")
 
-        # Verify action-graph.sh CLI from client LXC against server LXC
         cli_out = subprocess.check_output(
             [ACTION_GRAPH, "--bridge-url", SERVER_URL, "--token", state["desktop_token"], "lookup", "thr_e2e_parent"],
             text=True,
@@ -289,7 +266,6 @@ def main() -> None:
         cli_json = json.loads(cli_out)
         expect(cli_json["state"] == "awake", f"action-graph.sh lookup failed: {cli_json}")
 
-        # Also extract parent store_id via desktop children/threads or snapshot -> check child creation
         code, child, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -314,7 +290,6 @@ def main() -> None:
         expect(code == 200 and len(children["children"]) == 1, f"children mismatch ({code}): {raw}")
         state["child_store_id"] = children["children"][0]["storeId"]
 
-        # Retrieve parent storeId via threads list or children
         code, threads_page, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -326,14 +301,12 @@ def main() -> None:
 
     run_step("Real LXD Sandbox Lifecycle (Template/Reuse/Stop/Resume/Archive/Delete + action-graph.sh)", step_real_lxd_lifecycle)
 
-    # 4. Real Core API: VerifiedCoreSandbox, History Gzip + 412 Dedup + Session Continue + Relay
     def step_core_protocol_and_relay() -> None:
         core_hdrs = {
             "Authorization": f"Bearer {state['child_token']}",
             "X-Cloudroom-Store": state["child_store_id"],
         }
 
-        # Bad core token rejected
         code, _, _ = req(
             "GET",
             "/api/core/children",
@@ -341,7 +314,6 @@ def main() -> None:
         )
         expect(code == 401, f"Expected 401 bad core token, got {code}")
 
-        # /api/core/uploads -> presigned PUT -> real SpacetimeDB history_chunk
         code, up, raw = req(
             "POST",
             "/api/core/uploads",
@@ -363,7 +335,6 @@ def main() -> None:
         )
         expect(code == 200, f"PUT chunk1 failed ({code}): {raw}")
 
-        # Duplicate PUT with If-None-Match: * MUST return 412 from real SpacetimeDB chunk_exists!
         code, _, raw = req(
             "PUT",
             put_url,
@@ -372,7 +343,6 @@ def main() -> None:
         )
         expect(code == 412, f"Expected 412 on duplicate history chunk, got {code}: {raw}")
 
-        # Overlapping chunk 2..3 -> GET /api/core/records deduplicates (first wins)
         code, up2, raw = req(
             "POST",
             "/api/core/uploads",
@@ -402,7 +372,6 @@ def main() -> None:
         expect(seqs == [1, 2, 3], f"Expected sequences [1,2,3], got {seqs}")
         expect(recs["records"][1]["text"] == "beta", f"Dedup first-wins broken: {recs['records'][1]}")
 
-        # /api/core/thread mismatch -> 409; valid continue -> 200 and updates SandboxLifecycle
         code, _, _ = req(
             "POST",
             "/api/core/thread",
@@ -418,7 +387,6 @@ def main() -> None:
         )
         expect(code == 200 and cont["applied"] is True, f"thread continue failed ({code}): {raw}")
 
-        # Stop parent, then verify `pin` relay does NOT wake stopped parent!
         auth = {"Authorization": state["basic_auth"]}
         code, _, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "stop", "thread": "thr_e2e_parent"})
         expect(code == 200, "stop parent failed")
@@ -433,9 +401,6 @@ def main() -> None:
         code, lk, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
         expect(lk["state"] == "asleep", f"pin relay woke stopped parent! state={lk}")
 
-        # `tell` relay from child -> stopped parent wakes real LXD parent and forwards to real Core!
-        # Note: real Core returns 404 when no agent session `cr_e2e_parent_1` has been created yet,
-        # which proves the bridge woke the LXC, reached real Core on 127.0.0.1:200xx, and got Core's HTTP response!
         code, relay_res, raw = req(
             "POST",
             "/api/core/relay",
@@ -450,12 +415,10 @@ def main() -> None:
             },
             timeout=90.0,
         )
-        # Either 200 (if session exists) or 404/409 from real Core (proving real Core HTTP answered, NOT 502/503!)
         expect(code in (200, 404, 409), f"Relay failed to reach woken real Core ({code}): {raw}")
         code, lk_after, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "lookup", "thread": "thr_e2e_parent"})
         expect(lk_after["state"] == "awake", f"tell relay did not wake parent LXC! state={lk_after}")
 
-        # Orphan child with missing local parent -> 410 verbatim PARENT_ON_COMPUTER
         code, orph, raw = req(
             "POST",
             "/api/desktop/sandboxes",
@@ -478,20 +441,16 @@ def main() -> None:
             body={"action": "tell", "thread": "parent", "parent": True, "request_id": "e2e_gone_1", "text": "ping"},
         )
         expect(code == 410 and gone["error"] == PARENT_ON_COMPUTER, f"Expected 410 PARENT_ON_COMPUTER, got ({code}): {raw}")
-        # Clean up orphan container
         req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": "thr_e2e_orphan"})
 
     run_step("Core API (History Gzip + 412 Dedup + Session Continue + Real Woken-Core Relay + 410)", step_core_protocol_and_relay)
 
-    # 5. Real SpacetimeDB Native ScheduleAt Cloud Loop Execution
     def step_native_stdb_scheduled_loop() -> None:
         auth = {"Authorization": state["bearer_auth"]}
 
-        # Stop parent so we prove SpacetimeDB's ScheduleAt timer + outbox worker wakes it autonomously!
         code, _, _ = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "stop", "thread": "thr_e2e_parent"})
         expect(code == 200, "stop parent before loop test failed")
 
-        # Create a 2-second native SpacetimeDB loop
         code, created, raw = req(
             "POST",
             "/api/desktop/automations",
@@ -510,7 +469,6 @@ def main() -> None:
         loop_id = created["automation"]["id"]
         state["loop_id"] = loop_id
 
-        # Wait up to 12s for SpacetimeDB ScheduleAt reducer to fire AND outbox worker to wake parent!
         fired = False
         woken = False
         for _ in range(12):
@@ -528,7 +486,6 @@ def main() -> None:
         expect(fired, "SpacetimeDB native ScheduleAt reducer never updated last_run_at within 12s!")
         expect(woken, "Outbox worker did not autonomously wake stopped LXC sandbox on loop tick!")
 
-        # Pause loop -> verify enabled == False, then delete cleanly
         code, paused, raw = req(
             "POST",
             "/api/desktop/automations",
@@ -546,11 +503,9 @@ def main() -> None:
 
     run_step("Real SpacetimeDB Native ScheduleAt Loop Autonomous Tick + Outbox Wake", step_native_stdb_scheduled_loop)
 
-    # 6. Phase-2A SQLite -> SpacetimeDB Consolidation + Real State-Machine Rejection Blackbox Tests
     def step_phase2a_consolidation_and_state_machines() -> None:
         auth = {"Authorization": state["bearer_auth"]}
 
-        # Use unique per-run IDs so re-runs against persistent SpacetimeDB test fresh transitions
         rid = state["run_id"]
         state["live_thread_id"] = f"thr_e2e_live_{rid}"
         dead_tid = f"thr_e2e_dead_{rid}"
@@ -588,7 +543,6 @@ def main() -> None:
             c.commit()
             c.close()
 
-            # Execute real consolidate-to-stdb.sh from cr-e2e-client -> cr-e2e-server -> real SpacetimeDB!
             out = subprocess.check_output(
                 [CONSOLIDATE_SH, "--db", db_path, "--bridge-url", SERVER_URL, "--token", state["desktop_token"]],
                 text=True,
@@ -603,7 +557,6 @@ def main() -> None:
             expect(res["synced"]["interactions"] == 1, f"Bad interactions synced: {res}")
             expect(res["synced"]["commands"] == 1, f"Bad commands synced: {res}")
 
-        # Verify live SpacetimeDB snapshot reflects ALL consolidated tables
         code, snap, raw = req("GET", "/api/stdb/snapshot", headers=auth)
         expect(code == 200 and snap["consolidationPhase"] == "2A", f"snapshot failed ({code}): {raw}")
         expect(snap["counts"]["projects"] >= 1, f"snapshot missing projects: {snap['counts']}")
@@ -613,26 +566,20 @@ def main() -> None:
         expect(snap["counts"]["pendingInteractions"] >= 1, f"snapshot missing interactions: {snap['counts']}")
         expect(snap["counts"]["cloudCommands"] >= 1, f"snapshot missing commands: {snap['counts']}")
 
-        # Verify thread events endpoint reads back from real SpacetimeDB
         code, evs, raw = req("GET", f"/api/stdb/threads/{state['live_thread_id']}/events", headers=auth)
         expect(code == 200 and len(evs["events"]) == 2, f"thread events failed ({code}): {raw}")
 
-        # --- Blackbox Negative State-Machine Enforcement Against Real SpacetimeDB WASM Reducers ---
-        # A. Invalid thread status -> 400
         code, _, _ = req("POST", "/api/stdb/sync/thread", headers=auth, body={"id": "thr_x", "projectId": "proj_e2e_1", "status": "banana"})
         expect(code == 400, f"Expected 400 invalid thread status, got {code}")
 
-        # B. Resurrect Deleted thread -> 409 Conflict from real SpacetimeDB WASM reducer!
         code, _, raw = req("POST", "/api/stdb/sync/thread", headers=auth, body={"id": dead_tid, "projectId": "proj_e2e_1", "status": "active"})
         expect(code == 409 and "illegal transition" in raw.lower(), f"Expected 409 resurrecting Deleted thread, got ({code}): {raw}")
 
-        # C. Environment Ready with empty path -> 400; Removed -> Ready -> 409 from real SpacetimeDB WASM!
         code, _, _ = req("POST", "/api/stdb/sync/environment", headers=auth, body={"id": "env_bad", "projectId": "proj_e2e_1", "status": "ready", "path": ""})
         expect(code == 400, f"Expected 400 Ready with empty path, got {code}")
         code, _, raw = req("POST", "/api/stdb/sync/environment", headers=auth, body={"id": env_rem_id, "projectId": "proj_e2e_1", "status": "ready", "path": "/revived"})
         expect(code == 409 and "illegal transition" in raw.lower(), f"Expected 409 reviving Removed env, got ({code}): {raw}")
 
-        # D. QueuedMessage: Waiting -> Dispatched 409; Waiting -> Claimed -> Dispatched 200; Dispatched -> Waiting 409!
         code, _, raw = req("POST", "/api/stdb/sync/queued-message", headers=auth, body={"id": qm_id, "threadId": state["live_thread_id"], "content": "queued msg", "sortKey": "0001", "state": "dispatched"})
         expect(code == 409 and "illegal transition" in raw.lower(), f"Expected 409 Waiting->Dispatched, got ({code}): {raw}")
         code, _, raw = req("POST", "/api/stdb/sync/queued-message", headers=auth, body={"id": qm_id, "threadId": state["live_thread_id"], "content": "queued msg", "sortKey": "0001", "state": "claimed", "claimToken": "claim_tok_1"})
@@ -642,13 +589,11 @@ def main() -> None:
         code, _, raw = req("POST", "/api/stdb/sync/queued-message", headers=auth, body={"id": qm_id, "threadId": state["live_thread_id"], "content": "queued msg", "sortKey": "0001", "state": "waiting"})
         expect(code == 409 and "illegal transition" in raw.lower(), f"Expected 409 Dispatched->Waiting, got ({code}): {raw}")
 
-        # E. PendingInteraction: Pending -> Resolved 200; Resolved -> Expired 409!
         code, _, raw = req("POST", "/api/stdb/sync/interaction", headers=auth, body={"id": int_id, "threadId": state["live_thread_id"], "status": "resolved", "resolution": "{\"approved\":true}"})
         expect(code == 200, f"Pending->Resolved failed ({code}): {raw}")
         code, _, raw = req("POST", "/api/stdb/sync/interaction", headers=auth, body={"id": int_id, "threadId": state["live_thread_id"], "status": "expired"})
         expect(code == 409 and "illegal transition" in raw.lower(), f"Expected 409 Resolved->Expired, got ({code}): {raw}")
 
-        # F. CloudCommand: Sending -> Accepted -> Applied 200; Applied -> Cancelled 409!
         code, _, raw = req("POST", "/api/stdb/sync/command", headers=auth, body={"id": cmd_id, "threadId": state["live_thread_id"], "command": "prompt", "state": "accepted"})
         expect(code == 200, f"Sending->Accepted failed ({code}): {raw}")
         code, _, raw = req("POST", "/api/stdb/sync/command", headers=auth, body={"id": cmd_id, "threadId": state["live_thread_id"], "command": "prompt", "state": "applied"})
@@ -658,12 +603,10 @@ def main() -> None:
 
     run_step("Phase-2A SQLite Consolidation + Real SpacetimeDB WASM State-Machine Enforcement", step_phase2a_consolidation_and_state_machines)
 
-    # Save state for post-restart durability check
     with open("/tmp/e2e_state.json", "w", encoding="utf-8") as f:
         json.dump(state, f)
 
     print(f"\nALL {len(passed)} BLACKBOX E2E SCENARIOS PASSED.", flush=True)
-
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--verify-persistence":

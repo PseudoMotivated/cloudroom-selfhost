@@ -37,8 +37,6 @@ sandbox_template_core_version: "0.1.182"
 sandbox_template_core_archive_sha256: 175c3f5d0374fb8284d34836e5014aa9a7b90614903316786fb37d85b9766c0d
 sandbox_template_gpu: false
 
-
-# Build inputs for the verified release bundle.
 spacetimedb_release: 2.19.0
 spacetimedb_archive_sha256: 11d3974a5c95ba54788fb905a82df3d3a210a55c9e5c7f6c6444c757007fcb77
 node_release: 24.24.0

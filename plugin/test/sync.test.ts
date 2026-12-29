@@ -42,7 +42,6 @@ describe("stdb-plugin sync normalizers and client", () => {
         reason: null,
       },
     );
-    // Ready without path downgrades to provisioning so invalid state is never sent
     assert.equal(normalizeEnvironment({ id: "env_2", projectId: "proj_1", status: "ready" })?.status, "provisioning");
 
     assert.deepEqual(

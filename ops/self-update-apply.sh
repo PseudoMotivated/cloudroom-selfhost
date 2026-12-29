@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Root-side atomic updater invoked by cloudroom-selfupdate.service when
-# /var/lib/cloudroom-selfupdate/inbox/spec.json changes.
-#
-# All request validation, template pointer transitions, and result writes are
-# delegated to the closed Rust state machines in `cloudroom-stdb-bridge state`.
-#
-# Supported operations (allowlisted in crates/protocol/src/update.rs):
-#   - ci / release:       swaps cloudroom-stdb-bridge + SpacetimeDB WASM, verifies /health, rolls back on failure.
-#   - gui:                builds patched room-runtime on-server, swaps /opt/cloudroom-gui, verifies HTTP, rolls back.
-#   - template:           stages immutable LXD template generation, verifies ephemeral canary (systemd + Core /v1/health
-#                         + agent sudo), atomically flips template-state.json pointer, prunes N-2 generation.
-#   - template_rollback:  atomically swaps template-state.json pointer back to previous generation.
-#   - infra_plan:         runs `ansible-playbook -c local --check --diff infra/server.yml` for drift preview.
-#   - infra_apply:        converges durable server state via `ansible-playbook -c local infra/server.yml`.
 set -euo pipefail
 
 export HOME="${HOME:-/root}"
@@ -44,7 +30,6 @@ TEMPLATE_CORE_BIN=""
 TEMPLATE_CORE_INSTALL_DIR=""
 
 if [ -r "$CONF_FILE" ]; then
-  # shellcheck disable=SC1090
   source "$CONF_FILE"
 fi
 
@@ -101,9 +86,6 @@ fail_update() {
   exit 1
 }
 
-# Strictly validate spec.json via the Rust closed state machine.
-# The submission directory is writable by the service user. Open the request
-# without following symlinks or blocking on special files, then use a private snapshot.
 SPEC_SNAPSHOT=$(mktemp)
 trap 'rm -f -- "$SPEC_SNAPSHOT"' EXIT
 if ! python3 - "$SPEC_FILE" >"$SPEC_SNAPSHOT" <<'PYTHON'
@@ -121,7 +103,6 @@ then
   exit 1
 fi
 if ! SPEC_ENV=$("$BRIDGE_BIN" state validate-spec --file "$SPEC_SNAPSHOT" --allowed-repos "$ALLOWED_REPOS" --shell 2>&1); then
-  # Extract a safe id if present so waiting callers receive the typed error.
   REQ_ID=$(python3 - "$SPEC_SNAPSHOT" <<'PY' 2>/dev/null || true
 import json, re, sys
 try:
@@ -136,7 +117,6 @@ PY
 fi
 eval "$SPEC_ENV"
 
-# Skip duplicate triggers for an already-completed request id.
 if [ -r "$RESULT_FILE" ]; then
   PREV_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RESULT_FILE" 2>/dev/null || true)
   [ "$PREV_ID" = "$REQ_ID" ] && exit 0
@@ -167,7 +147,6 @@ cleanup_template() {
     CANARY_NAME=""
   fi
   if [ -n "$CANDIDATE_NAME" ]; then
-    # The pointer may have been renamed before an interrupted result write.
     local active
     active=$("$BRIDGE_BIN" state active-template --state "$TEMPLATE_STATE_FILE") || return 0
     if [ "$active" != "$CANDIDATE_NAME" ]; then
@@ -212,9 +191,6 @@ clone_pinned_repo() {
   [[ "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve 40-char commit SHA for $REF" >&2; return 1; }
 }
 
-# ---------------------------------------------------------------------------
-# Operation: template (staged immutable build + ephemeral canary + atomic flip)
-# ---------------------------------------------------------------------------
 prune_interrupted_templates() {
   local templates
   templates=$("$LXC_BIN" query '/1.0/instances?recursion=1') || return 1
@@ -239,7 +215,6 @@ for instance in json.load(sys.stdin):
 run_template() {
   [ -x "$LXC_BIN" ] || fail_update "lxc (LXD) CLI not found"
 
-  # Seed existing legacy template before touching anything so rollback & failure recording preserve it.
   if [ ! -f "$TEMPLATE_STATE_FILE" ] && "$LXC_BIN" info "$LEGACY_TEMPLATE_NAME" >/dev/null 2>&1; then
     "$BRIDGE_BIN" state seed-legacy --state "$TEMPLATE_STATE_FILE" --name "$LEGACY_TEMPLATE_NAME"
   fi
@@ -341,7 +316,6 @@ PY
   [ -n "$BUILT_CORE_VER" ] && [ -n "$BUILT_CORE_SHA" ] \
     || fail_template "build" "template metadata missing coreVersion/coreSha256" "$CORE_VERSION"
 
-  # Boot a canary with the production sandbox profile and verify Core, Codex, callback, and agent sudo.
   CANARY_NAME="room-canary-${SHORT_SHA}-$$"
   echo "Launching ephemeral canary '${CANARY_NAME}' from '${CANDIDATE_NAME}'..."
   if ! "$LXC_BIN" copy "$CANDIDATE_NAME" "$CANARY_NAME" --instance-only --ephemeral --profile "$SANDBOX_PROFILE" -c user.cloudroom.canary=true; then
@@ -374,7 +348,6 @@ EOF
     fail_template "canary_launch" "failed to start canary container" "$BUILT_CORE_VER"
   fi
 
-  # The bridge CLI verifies the running canary before committing the typed transition.
   PROMOTE_ARGS=(
     state verify-promote
     --state "$TEMPLATE_STATE_FILE"
@@ -401,7 +374,6 @@ EOF
 }
 
 if [ "$SOURCE" = "template" ]; then
-  # A restart can happen after the registry commit and before the result write.
   if python3 - "$TEMPLATE_STATE_FILE" "$REQ_ID" <<'PYTHON'
 import json, sys
 try:
@@ -422,9 +394,6 @@ PYTHON
   exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Operation: template_rollback (O(1) pointer swap to previous generation)
-# ---------------------------------------------------------------------------
 if [ "$SOURCE" = "template_rollback" ]; then
   [ -x "$LXC_BIN" ] || fail_update "lxc (LXD) CLI not found"
   [ -f "$TEMPLATE_STATE_FILE" ] || fail_update "no template-state.json exists to roll back"
@@ -447,9 +416,6 @@ PY
   exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Operation: infra_plan / infra_apply (declarative Ansible server convergence)
-# ---------------------------------------------------------------------------
 if [ "$SOURCE" = "infra_plan" ] || [ "$SOURCE" = "infra_apply" ]; then
   ANSIBLE_BIN=$(command -v ansible-playbook || true)
   [ -x "${ANSIBLE_BIN:-}" ] || fail_update "ansible-playbook not found (install ansible-core)"
@@ -498,9 +464,6 @@ if [ "$SOURCE" = "infra_plan" ] || [ "$SOURCE" = "infra_apply" ]; then
   exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Operation: gui (on-server patched room-runtime build + atomic swap)
-# ---------------------------------------------------------------------------
 if [ "$SOURCE" = "gui" ]; then
   if [ -x "$GUI_DIR/node/bin/node" ]; then export PATH="$GUI_DIR/node/bin:$PATH"; fi
   NODE_BIN=$(command -v node || echo /usr/local/bin/node)
@@ -624,9 +587,6 @@ if [ "$SOURCE" = "gui" ]; then
   exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Operation: ci / release (bridge + SpacetimeDB WASM swap + health rollback)
-# ---------------------------------------------------------------------------
 [ -x "$GH_BIN" ] || fail_update "gh CLI not found"
 [ -x "${SPACETIME[0]}" ] || fail_update "spacetime CLI not found"
 

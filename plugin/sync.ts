@@ -1,9 +1,3 @@
-/**
- * Zero-dependency sync core for room-plugin-selfhost-stdb.
- * Mirrors Cloudroom projects, threads, and events into SpacetimeDB via cloudroom-stdb-bridge
- * (/api/stdb/sync/*), keeping SpacetimeDB (:3000) isolated behind the bridge.
- */
-
 export interface BridgeClientConfig {
   bridgeUrl: string;
   token: string;

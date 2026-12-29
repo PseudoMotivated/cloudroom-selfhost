@@ -1,9 +1,3 @@
-//! Typed CLI for self-update specs, results, and atomic template pointer state.
-//!
-//! Invoked via `cloudroom-stdb-bridge state <subcommand>` so host update scripts
-//! share the exact closed state machines in `cloudroom-selfhost-protocol` with
-//! zero duplicated parsers or implicit state transitions.
-
 use crate::stdb_client::{now_ms, unix_ms_to_iso8601};
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureRecord, CandidateFailureStage, GitRef, GitRepo, GitSha, NonEmptyText,
@@ -63,7 +57,6 @@ fn state_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-// Holding a shared lock while LXD clones prevents pruning an in-flight source.
 pub fn lock_template_directory(path: &Path, exclusive: bool) -> Result<Option<File>, String> {
     let dir = state_directory(path);
     let lock = match File::open(dir) {
@@ -579,7 +572,6 @@ fn verify_canary(
         .iter()
         .filter_map(|harness| Some((harness["id"].as_str()?, harness)))
         .collect();
-    // This is the native harness set from the pinned upstream Core. GUI aliases reuse Pi.
     let missing: Vec<_> = [
         "codex",
         "pi",
@@ -675,7 +667,6 @@ fn cmd_record_failure(kv: &BTreeMap<String, String>) -> Result<(), String> {
     )?;
 
     let Some(current) = existing else {
-        // No active template existed yet; do not invent a fake active pointer.
         return Ok(());
     };
 

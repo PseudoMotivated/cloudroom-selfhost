@@ -1,8 +1,3 @@
-/**
- * Cloudroom headless plugin: mirrors projects, threads, and thread events into
- * SpacetimeDB via cloudroom-stdb-bridge without modifying upstream gui/ files.
- */
-
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -82,7 +77,6 @@ function readPersistedDesktopToken(): string {
         return parsed.desktopToken.trim();
       }
     } catch {
-      // Ignore unreadable candidates; user can configure token in plugin settings.
     }
   }
   return "";

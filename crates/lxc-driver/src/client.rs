@@ -74,7 +74,6 @@ pub struct LxcRawResponse {
     pub body: Vec<u8>,
 }
 
-/// Mutually exclusive HTTP request body (prevents supplying both JSON and raw bytes).
 #[derive(Debug, Clone, Default)]
 pub enum RequestBody {
     #[default]
@@ -90,7 +89,6 @@ pub struct LxcRequestOptions {
     pub timeout: Option<Duration>,
 }
 
-/// Percent-encode a string for use in a URL path segment or query value (RFC 3986 unreserved set).
 pub(crate) fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -174,7 +172,6 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Resolve backend and socket path using explicit arguments, env vars, and filesystem probing.
 pub fn detect_backend() -> Result<DetectedBackend, LxcError> {
     let env_socket = std::env::var("CLOUDROOM_LXC_SOCKET").ok();
     let env_backend = std::env::var("CLOUDROOM_LXC_BACKEND").ok();
@@ -299,7 +296,6 @@ fn try_parse_error_message(body: &[u8]) -> (String, Option<i64>) {
     (trimmed.chars().take(500).collect(), None)
 }
 
-/// Explicit client endpoint state: a misconfigured client cannot accidentally dial a socket.
 #[derive(Debug, Clone)]
 enum ClientEndpoint {
     Ready {
@@ -313,7 +309,6 @@ enum ClientEndpoint {
     },
 }
 
-/// Low-level HTTP/1.1 client over the Incus/LXD Unix domain socket (`/1.0/...`).
 #[derive(Debug, Clone)]
 pub struct LxcClient {
     endpoint: ClientEndpoint,
