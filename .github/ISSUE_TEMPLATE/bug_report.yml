@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a defect in the bridge, SpacetimeDB module, LXD driver, updater, or Ansible playbooks
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release or commit
+      placeholder: v0.1.0 or git SHA
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands, configuration overrides, and environment details (OS, LXD version, storage pool driver).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Output from journalctl, cloudroom-self-update --status, or /health (redact tokens and hostnames).
+      render: text

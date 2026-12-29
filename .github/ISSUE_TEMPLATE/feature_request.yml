@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a change to the control plane, sandbox lifecycle, or deployment tooling
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What limitation or failure mode are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the target behavior, affected components, and trade-offs.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Verification criteria
+      description: How should this change be verified (unit tests, Ansible check/diff, LXD E2E)?
