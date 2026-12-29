@@ -122,7 +122,7 @@ pub async fn handle_file_upload(
     }
 }
 
-fn decode_records(
+pub(crate) fn decode_records(
     chunks: Vec<HistoryChunk>,
     after: u64,
     limit: usize,

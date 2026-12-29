@@ -2,7 +2,9 @@ use super::settings::{get_settings, patch_settings};
 use super::{json_response, non_empty_str};
 use crate::stdb_client::{LoopRecord, SpacetimeStore, now_ms, unix_ms_to_iso8601};
 use axum::response::Response;
-use cloudroom_selfhost_protocol::{LoopKind, LoopMode, LoopOrigin};
+use cloudroom_selfhost_protocol::{
+    LoopKind, LoopMode, LoopOrigin, LoopRunState, compute_next_fire_secs,
+};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -88,7 +90,15 @@ pub(super) async fn handle_automations(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            for key in ["cron", "timezone", "run_at", "next_run_at"] {
+            for key in [
+                "cron",
+                "timezone",
+                "run_at",
+                "next_run_at",
+                "at",
+                "delay",
+                "interval_secs",
+            ] {
                 if let Some(v) = body.get(key) {
                     schedule.insert(key.to_owned(), v.clone());
                 }
@@ -159,12 +169,17 @@ pub(super) async fn handle_automations(
             let name = non_empty_str(body.get("name")).unwrap_or_else(|| "Loop".to_owned());
             let paused = body.get("enabled").and_then(Value::as_bool) == Some(false)
                 || body.get("paused").and_then(Value::as_bool) == Some(true);
-            let interval_secs = body
-                .get("interval_secs")
-                .and_then(Value::as_u64)
-                .or_else(|| schedule.get("interval_secs").and_then(Value::as_u64));
-
-            let mode = LoopMode::from_parts(paused, interval_secs.unwrap_or(0));
+            let schedule_json = Value::Object(schedule.clone()).to_string();
+            let next_fire_secs = match compute_next_fire_secs(&schedule_json, now / 1000) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok((
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": err.to_string() }),
+                    ));
+                }
+            };
+            let mode = LoopMode::from_parts(paused, next_fire_secs.unwrap_or(0));
 
             let rec = store
                 .upsert_loop(LoopRecord {
@@ -191,12 +206,28 @@ pub(super) async fn handle_automations(
             };
             if let Some(sched) = body.get("schedule").and_then(Value::as_object) {
                 for (k, v) in sched {
-                    existing.schedule.insert(k.clone(), v.clone());
+                    if v.is_null() {
+                        existing.schedule.remove(k);
+                    } else {
+                        existing.schedule.insert(k.clone(), v.clone());
+                    }
                 }
             }
-            for key in ["cron", "timezone", "run_at", "next_run_at"] {
+            for key in [
+                "cron",
+                "timezone",
+                "run_at",
+                "next_run_at",
+                "at",
+                "delay",
+                "interval_secs",
+            ] {
                 if let Some(v) = body.get(key) {
-                    existing.schedule.insert(key.to_owned(), v.clone());
+                    if v.is_null() {
+                        existing.schedule.remove(key);
+                    } else {
+                        existing.schedule.insert(key.to_owned(), v.clone());
+                    }
                 }
             }
             if let Some(pl) = body.get("payload").and_then(Value::as_object) {
@@ -216,11 +247,17 @@ pub(super) async fn handle_automations(
             } else {
                 existing.mode.is_paused()
             };
-            let next_interval = body
-                .get("interval_secs")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| existing.mode.interval_secs());
-            existing.mode = LoopMode::from_parts(next_paused, next_interval);
+            let schedule_json = Value::Object(existing.schedule.clone()).to_string();
+            let next_fire_secs = match compute_next_fire_secs(&schedule_json, now_ms() / 1000) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok((
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": err.to_string() }),
+                    ));
+                }
+            };
+            existing.mode = LoopMode::from_parts(next_paused, next_fire_secs.unwrap_or(0));
             if let Some(name) = non_empty_str(body.get("name")) {
                 existing.name = name;
             }
@@ -245,23 +282,52 @@ pub(super) async fn handle_automations(
             let Some(id) = non_empty_str(body.get("id")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing loop id." })));
             };
-            let Some(mut existing) = store.get_loop(&id).await.map_err(|e| e.to_string())? else {
+            let Some(existing) = store.get_loop(&id).await.map_err(|e| e.to_string())? else {
                 return Ok((StatusCode::NOT_FOUND, json!({ "error": "Loop not found." })));
             };
-            let now = now_ms();
-            let prev_runs = existing
-                .payload
-                .get("runs")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            existing.payload.insert("runs".to_owned(), json!(prev_runs + 1));
-            existing.last_run_at_ms = Some(now);
-            existing.updated_at_ms = now;
-            let updated = store.upsert_loop(existing).await.map_err(|e| e.to_string())?;
+            store
+                .trigger_loop_now(&id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let updated = store
+                .get_loop(&id)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or(existing);
             Ok((
                 StatusCode::OK,
-                json!({ "ok": true, "automation": format_loop_for_api(&updated) }),
+                json!({ "ok": true, "queued": true, "automation": format_loop_for_api(&updated) }),
             ))
+        }
+        "runs" => {
+            let Some(id) = non_empty_str(body.get("id")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing loop id." })));
+            };
+            if store.get_loop(&id).await.map_err(|e| e.to_string())?.is_none() {
+                return Ok((StatusCode::NOT_FOUND, json!({ "error": "Loop not found." })));
+            }
+            let items = store.list_loop_runs(&id).await.map_err(|e| e.to_string())?;
+            let runs: Vec<Value> = items
+                .into_iter()
+                .map(|item| {
+                    let detail = match &item.state {
+                        LoopRunState::Done(s)
+                        | LoopRunState::Skipped(s)
+                        | LoopRunState::Failed(s) => s.clone(),
+                        LoopRunState::Dispatched(info) => info.request_id.clone(),
+                        LoopRunState::Pending => String::new(),
+                    };
+                    json!({
+                        "id": item.id,
+                        "loop_id": item.loop_id,
+                        "fired_at": item.fired_at_ms,
+                        "fired_at_ms": item.fired_at_ms,
+                        "state": item.state.label(),
+                        "detail": detail
+                    })
+                })
+                .collect();
+            Ok((StatusCode::OK, json!({ "id": id, "runs": runs })))
         }
         "archived" => {
             let thread = body.get("thread").and_then(Value::as_str).unwrap_or("");
@@ -302,7 +368,7 @@ pub(super) async fn handle_automations(
             }
             Ok((StatusCode::OK, Value::Object(current)))
         }
-        "runs" | "tokens" => Ok((StatusCode::OK, json!({ "runs": [] }))),
+        "tokens" => Ok((StatusCode::OK, json!({ "runs": [] }))),
         "history" => Ok((StatusCode::OK, json!({ "history": [] }))),
         "events" => Ok((StatusCode::OK, json!({ "events": [] }))),
         "reports" => Ok((StatusCode::OK, json!({ "reports": [] }))),

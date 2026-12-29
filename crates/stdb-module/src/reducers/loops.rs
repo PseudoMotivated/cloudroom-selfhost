@@ -1,4 +1,6 @@
-use cloudroom_selfhost_protocol::{LoopMode, LoopRunState};
+use cloudroom_selfhost_protocol::{
+    LoopMode, LoopRunState, compute_next_fire_secs, is_one_shot_loop,
+};
 use spacetimedb::{ReducerContext, ScheduleAt, Table, TimeDuration, Timestamp};
 
 use super::{map_err, timestamp_to_ms, validate_non_empty};
@@ -30,7 +32,7 @@ fn clear_loop_schedules(ctx: &ReducerContext, loop_id: &str) {
         .map(|row| row.scheduled_id)
         .collect();
     for scheduled_id in ids {
-        ctx.db.loop_schedule().scheduled_id().delete(&scheduled_id);
+        ctx.db.loop_schedule().scheduled_id().delete(scheduled_id);
     }
 }
 
@@ -106,9 +108,9 @@ pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
     let Some(loop_row) = ctx.db.automation_loop().loop_id().find(&arg.loop_id) else {
         return;
     };
-    let Some(interval_secs) = loop_row.mode.active_interval_secs() else {
+    if matches!(loop_row.mode, LoopMode::Paused(_)) {
         return;
-    };
+    }
 
     let now_ms = timestamp_to_ms(ctx.timestamp);
     ctx.db.loop_run_outbox().insert(LoopRunOutbox {
@@ -118,24 +120,76 @@ pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
         state: LoopRunState::Pending,
     });
 
+    if is_one_shot_loop(&loop_row.schedule_json, &loop_row.payload_json) {
+        ctx.db.automation_loop().loop_id().update(AutomationLoop {
+            last_run_at_ms: Some(now_ms),
+            updated_at_ms: now_ms,
+            mode: LoopMode::ManualOnly,
+            ..loop_row
+        });
+        return;
+    }
+
+    match compute_next_fire_secs(&loop_row.schedule_json, now_ms / 1000) {
+        Ok(Some(next_secs)) => {
+            ctx.db.automation_loop().loop_id().update(AutomationLoop {
+                last_run_at_ms: Some(now_ms),
+                updated_at_ms: now_ms,
+                mode: LoopMode::Active(next_secs),
+                ..loop_row
+            });
+            match next_schedule_at(ctx.timestamp, next_secs) {
+                Ok(scheduled_at) => {
+                    ctx.db.loop_schedule().insert(LoopSchedule {
+                        scheduled_id: 0,
+                        scheduled_at,
+                        loop_id: arg.loop_id,
+                    });
+                }
+                Err(err) => {
+                    log::error!("failed to reschedule loop {}: {err}", arg.loop_id);
+                }
+            }
+        }
+        Ok(None) => {
+            ctx.db.automation_loop().loop_id().update(AutomationLoop {
+                last_run_at_ms: Some(now_ms),
+                updated_at_ms: now_ms,
+                mode: LoopMode::ManualOnly,
+                ..loop_row
+            });
+        }
+        Err(err) => {
+            log::error!("failed to compute next fire for loop {}: {err}", arg.loop_id);
+            ctx.db.automation_loop().loop_id().update(AutomationLoop {
+                last_run_at_ms: Some(now_ms),
+                updated_at_ms: now_ms,
+                mode: LoopMode::ManualOnly,
+                ..loop_row
+            });
+        }
+    }
+}
+
+#[spacetimedb::reducer]
+pub fn trigger_loop_now(ctx: &ReducerContext, loop_id: String) -> Result<(), String> {
+    validate_non_empty("loop_id", &loop_id).map_err(map_err)?;
+    let Some(loop_row) = ctx.db.automation_loop().loop_id().find(&loop_id) else {
+        return Err("loop_not_found".to_string());
+    };
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    ctx.db.loop_run_outbox().insert(LoopRunOutbox {
+        id: 0,
+        loop_id: loop_id.clone(),
+        fired_at_ms: now_ms,
+        state: LoopRunState::Pending,
+    });
     ctx.db.automation_loop().loop_id().update(AutomationLoop {
         last_run_at_ms: Some(now_ms),
         updated_at_ms: now_ms,
         ..loop_row
     });
-
-    match next_schedule_at(ctx.timestamp, interval_secs) {
-        Ok(scheduled_at) => {
-            ctx.db.loop_schedule().insert(LoopSchedule {
-                scheduled_id: 0,
-                scheduled_at,
-                loop_id: arg.loop_id,
-            });
-        }
-        Err(err) => {
-            log::error!("failed to reschedule loop {}: {err}", arg.loop_id);
-        }
-    }
+    Ok(())
 }
 
 #[spacetimedb::reducer]
@@ -148,7 +202,7 @@ pub fn ack_loop_run(
         .db
         .loop_run_outbox()
         .id()
-        .find(&id)
+        .find(id)
         .ok_or_else(|| "loop_run_not_found".to_string())?;
     let transitioned = existing.state.transition(next_state).map_err(map_err)?;
     ctx.db.loop_run_outbox().id().update(LoopRunOutbox {

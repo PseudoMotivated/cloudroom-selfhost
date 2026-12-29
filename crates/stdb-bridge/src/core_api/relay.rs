@@ -4,7 +4,7 @@ use crate::auth::VerifiedCoreSandbox;
 use crate::stdb_client::{SandboxRecord, StoreError, now_ms};
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, RelayAction, RelayDeliveryState, SandboxLifecycle,
+    DesiredSandboxState, RelayAction, RelayDeliveryState, SandboxLifecycle, ThreadAccessLevel,
 };
 use http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -67,6 +67,82 @@ async fn resolve_relay_target(
     }
 }
 
+fn relay_is_write(action: RelayAction) -> bool {
+    matches!(
+        action,
+        RelayAction::Tell
+            | RelayAction::Stop
+            | RelayAction::Compact
+            | RelayAction::QueueDelete
+            | RelayAction::QueueClear
+            | RelayAction::Archive
+    )
+}
+
+async fn relay_access_allowed(
+    state: &AppState,
+    sender: &SandboxRecord,
+    target: &SandboxRecord,
+    action: RelayAction,
+) -> bool {
+    if sender.thread_id == target.thread_id {
+        return true;
+    }
+    let parent_child = target.parent_thread_id.as_deref() == Some(sender.thread_id.as_str())
+        || sender.parent_thread_id.as_deref() == Some(target.thread_id.as_str());
+    if action == RelayAction::Report
+        && sender.parent_thread_id.as_deref() == Some(target.thread_id.as_str())
+    {
+        return true;
+    }
+    let raw = match state.store.get_config("settings").await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    let settings: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let Some(level_raw) = settings.get("threadAccessLevel") else {
+        return true;
+    };
+    let Some(level_str) = level_raw.as_str() else {
+        return false;
+    };
+    let lowered = level_str.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "full" | "all" => true,
+        "off" | "none" | "own" => false,
+        "project" => {
+            if parent_child {
+                return true;
+            }
+            let Ok(threads) = state.store.list_threads().await else {
+                return false;
+            };
+            let sender_row = threads.iter().find(|t| t.id == sender.thread_id);
+            let target_row = threads.iter().find(|t| t.id == target.thread_id);
+            match (sender_row, target_row) {
+                (Some(s), Some(t)) => {
+                    !s.project_id.is_empty() && s.project_id == t.project_id
+                        || t.parent_thread_id.as_deref() == Some(sender.thread_id.as_str())
+                        || s.parent_thread_id.as_deref() == Some(target.thread_id.as_str())
+                }
+                _ => false,
+            }
+        }
+        "read" => parent_child || !relay_is_write(action),
+        "children" => parent_child,
+        _ => match ThreadAccessLevel::parse(&lowered) {
+            Ok(ThreadAccessLevel::Full) => true,
+            Ok(ThreadAccessLevel::Off) => false,
+            Ok(ThreadAccessLevel::Read) => parent_child || !relay_is_write(action),
+            Err(_) => false,
+        },
+    }
+}
+
 pub(super) async fn handle_relay(
     state: &AppState,
     verified: &VerifiedCoreSandbox,
@@ -121,6 +197,13 @@ pub(super) async fn handle_relay(
             );
         }
     };
+
+    if !relay_access_allowed(state, sender, &target, action).await {
+        return (
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Thread access is disabled in settings." }),
+        );
+    }
 
     if !action.is_forwarded() {
         let diag = json!({

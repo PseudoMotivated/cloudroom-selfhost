@@ -828,6 +828,129 @@ print(hit("GET", "/internal/../internal/hosts/enroll-key", {"x-room-connect-mach
 
     run_step("General ACP Sandbox Machine Lifecycle & Fail-Closed Machine Gate", step_general_acp_sandbox_machine_and_gate)
 
+    def step_p0_parity_callbacks_wakes_and_access() -> None:
+        auth = {"Authorization": state["basic_auth"]}
+        child_hdrs = {
+            "Authorization": f"Bearer {state['child_token']}",
+            "X-Cloudroom-Store": state["child_store_id"],
+        }
+
+        code, synced, raw = req(
+            "POST",
+            "/api/desktop/projects",
+            headers=auth,
+            body={
+                "action": "sync",
+                "projects": [
+                    {
+                        "project_id": "proj_e2e_catalog",
+                        "name": "E2E Catalog Project",
+                        "repository": "PseudoMotivated/cloudroom-selfhost",
+                        "folder": "cloudroom-selfhost",
+                        "workspace": "ws_e2e_catalog",
+                        "default_harness": "codex",
+                        "default_model": "gpt-6.2-sol",
+                        "default_reasoning": "medium",
+                    }
+                ],
+            },
+        )
+        expect(code == 200, f"desktop projects sync failed ({code}): {raw}")
+
+        code, projs, raw = req("GET", "/api/core/projects?include_personal=1", headers=child_hdrs)
+        expect(code == 200 and isinstance(projs.get("projects"), list), f"core projects failed ({code}): {raw}")
+        matched_proj = [p for p in projs["projects"] if p.get("id") == "proj_e2e_catalog"]
+        expect(
+            len(matched_proj) == 1
+            and matched_proj[0].get("default_harness") == "codex"
+            and matched_proj[0].get("default_model") == "gpt-6.2-sol",
+            f"synced project missing from /api/core/projects: {projs}",
+        )
+
+        code, found_threads, raw = req("GET", "/api/core/threads?search=e2e&archived=1", headers=child_hdrs)
+        expect(code == 200 and isinstance(found_threads.get("threads"), list) and len(found_threads["threads"]) >= 1, f"core threads search failed ({code}): {raw}")
+
+        code, usage, raw = req("GET", "/api/core/usage", headers=child_hdrs)
+        expect(code == 200 and isinstance(usage, dict), f"core usage failed ({code}): {raw}")
+
+        code, chat, raw = req("GET", "/api/core/chat?thread=thr_e2e_child&after=0&limit=10", headers=child_hdrs)
+        expect(code == 200 and len(chat.get("records", [])) == 3, f"core chat self-read failed ({code}): {raw}")
+
+        code, desk_recs, raw = req(
+            "POST",
+            "/api/desktop/sandboxes",
+            headers=auth,
+            body={
+                "action": "records",
+                "thread": "thr_e2e_child",
+                "session": state["child_session_1"],
+                "after": 0,
+                "limit": 10,
+            },
+        )
+        expect(code == 200 and len(desk_recs.get("records", [])) == 3, f"desktop sandboxes records failed ({code}): {raw}")
+
+        code, bad_cron, raw = req(
+            "POST",
+            "/api/core/automation",
+            headers=child_hdrs,
+            body={"action": "create", "name": "Bad Cron", "cron": "not-a-cron", "prompt": "nope"},
+        )
+        expect(code == 400, f"expected 400 for invalid cron, got ({code}): {raw}")
+
+        code, wake_created, raw = req(
+            "POST",
+            "/api/core/automation",
+            headers=child_hdrs,
+            body={"action": "create", "name": "E2E One-Shot Wake", "delay": "5m", "prompt": "wake ping"},
+        )
+        expect(code == 200 and wake_created.get("ok") is True and wake_created.get("id"), f"core wake create failed ({code}): {raw}")
+        wake_id = wake_created["id"]
+
+        code, run_now, raw = req(
+            "POST",
+            "/api/core/automation",
+            headers=child_hdrs,
+            body={"action": "run", "id": wake_id},
+        )
+        expect(code == 200 and run_now.get("queued") is True, f"core automation run failed ({code}): {raw}")
+
+        code, runs_resp, raw = req(
+            "POST",
+            "/api/core/automation",
+            headers=child_hdrs,
+            body={"action": "runs", "id": wake_id},
+        )
+        expect(code == 200 and len(runs_resp.get("runs", [])) >= 1, f"expected >= 1 real outbox run, got ({code}): {raw}")
+
+        code, cron_created, raw = req(
+            "POST",
+            "/api/core/automation",
+            headers=child_hdrs,
+            body={"action": "create", "name": "E2E Cron Loop", "cron": "*/15 * * * *", "prompt": "cron tick"},
+        )
+        expect(code == 200 and cron_created.get("ok") is True and cron_created.get("id"), f"core cron create failed ({code}): {raw}")
+
+        for aid in (wake_id, cron_created["id"]):
+            code, _, raw = req("POST", "/api/core/automation", headers=child_hdrs, body={"action": "delete", "id": aid})
+            expect(code == 200, f"delete automation {aid} failed ({code}): {raw}")
+
+        code, off_set, raw = req("POST", "/api/desktop/thread-access", headers=auth, body={"action": "set", "level": "off"})
+        expect(code == 200 and off_set.get("level") == "off", f"set thread-access off failed ({code}): {raw}")
+
+        code, denied, raw = req(
+            "POST",
+            "/api/core/relay",
+            headers=child_hdrs,
+            body={"action": "tell", "parent": True, "request_id": f"e2e_denied_{state['run_id']}", "text": "blocked"},
+        )
+        expect(code == 403, f"expected 403 when threadAccessLevel=off, got ({code}): {raw}")
+
+        code, full_set, raw = req("POST", "/api/desktop/thread-access", headers=auth, body={"action": "set", "level": "full"})
+        expect(code == 200 and full_set.get("level") == "full", f"restore thread-access full failed ({code}): {raw}")
+
+    run_step("P0 Parity (Core Projects/Threads/Chat/Usage, Desktop Records, Wake/Cron Runs & ThreadAccessLevel)", step_p0_parity_callbacks_wakes_and_access)
+
     with open("/tmp/e2e_state.json", "w", encoding="utf-8") as f:
         json.dump(state, f)
 

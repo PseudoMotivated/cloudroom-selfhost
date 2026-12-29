@@ -130,6 +130,158 @@ async fn build_core_env(
     Ok(env)
 }
 
+async fn read_sandbox_json(state: &AppState, sandbox_name: &str, path: &str) -> Value {
+    let Ok(bytes) = state.driver.pull_file(sandbox_name, path).await else {
+        return Value::Object(Map::new());
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+pub(super) async fn apply_cloud_environment(
+    state: &AppState,
+    sandbox_name: &str,
+    is_fresh_sandbox: bool,
+) {
+    let Ok(settings) = super::settings::get_settings(state.store.as_ref()).await else {
+        return;
+    };
+    if let Some(email) = settings
+        .get("envCommitEmail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '\\' | '`' | '$' | ';' | '&' | '|' | '<' | '>' | '(' | ')' ))
+        })
+    {
+        let email = email.to_owned();
+        let _ = state
+            .driver
+            .exec(
+                sandbox_name,
+                vec![
+                    "runuser".to_owned(),
+                    "-u".to_owned(),
+                    "cloudroom-agent".to_owned(),
+                    "--".to_owned(),
+                    "git".to_owned(),
+                    "config".to_owned(),
+                    "--global".to_owned(),
+                    "user.email".to_owned(),
+                    email,
+                ],
+                ExecOptions::default(),
+            )
+            .await;
+    }
+    if let Some(mcp) = settings
+        .get("envMcp")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        for path in [
+            "/home/cloudroom-agent/.claude.json",
+            "/home/cloudroom-agent/.mcp.json",
+        ] {
+            let mut root = read_sandbox_json(state, sandbox_name, path).await;
+            let Some(root_obj) = root.as_object_mut() else {
+                continue;
+            };
+            let entry = root_obj
+                .entry("mcpServers".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(Map::new());
+            }
+            if let Some(servers) = entry.as_object_mut() {
+                for (k, v) in mcp {
+                    servers.insert(k.clone(), v.clone());
+                }
+            }
+            let Ok(text) = serde_json::to_string_pretty(&root) else {
+                continue;
+            };
+            let _ = state
+                .driver
+                .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
+                .await;
+        }
+        let _ = state
+            .driver
+            .exec(
+                sandbox_name,
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "chown cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.claude.json /home/cloudroom-agent/.mcp.json 2>/dev/null || true; chmod 0600 /home/cloudroom-agent/.claude.json /home/cloudroom-agent/.mcp.json 2>/dev/null || true".to_owned(),
+                ],
+                ExecOptions::default(),
+            )
+            .await;
+    }
+    if is_fresh_sandbox
+        && let Some(script) = settings
+            .get("envSetup")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        let _ = state
+            .driver
+            .exec(
+                sandbox_name,
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "install -d -m 0755 /var/lib/cloudroom-setup".to_owned(),
+                ],
+                ExecOptions::default(),
+            )
+            .await;
+        let setup_script = format!("#!/usr/bin/env bash\nset -euo pipefail\n{script}");
+        if state
+            .driver
+            .push_file(
+                sandbox_name,
+                "/var/lib/cloudroom-setup/setup.sh",
+                setup_script.into_bytes(),
+                Some("0755"),
+                Some(0),
+                Some(0),
+            )
+            .await
+            .is_ok()
+        {
+            let _ = state
+                .driver
+                .push_file(
+                    sandbox_name,
+                    "/var/lib/cloudroom-setup/status",
+                    b"running\n".to_vec(),
+                    Some("0644"),
+                    Some(0),
+                    Some(0),
+                )
+                .await;
+            let _ = state
+                .driver
+                .exec(
+                    sandbox_name,
+                    vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "nohup sh -c 'runuser -u cloudroom-agent -- /usr/bin/env bash /var/lib/cloudroom-setup/setup.sh > /var/lib/cloudroom-setup/setup.log 2>&1; code=$?; if [ \"$code\" -eq 0 ]; then printf \"ok\\n\" > /var/lib/cloudroom-setup/status.tmp; else printf \"failed (exit %s)\\n\" \"$code\" > /var/lib/cloudroom-setup/status.tmp; fi; mv /var/lib/cloudroom-setup/status.tmp /var/lib/cloudroom-setup/status' >/dev/null 2>&1 < /dev/null &".to_owned(),
+                    ],
+                    ExecOptions::default(),
+                )
+                .await;
+        }
+    }
+}
+
 pub(super) async fn wake_lock_for(state: &AppState, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = state.wake_locks.lock().await;
     map.entry(thread.to_owned())
@@ -194,6 +346,7 @@ pub(super) async fn ensure_sandbox_awake(
                 .await
                 .map_err(|e| e.to_string())?;
             inject_saved_logins(state, &sandbox_name).await;
+            apply_cloud_environment(state, &sandbox_name, false).await;
             let next_session = non_empty_str(body.get("session"))
                 .or_else(|| rec.session_id().map(ToOwned::to_owned));
             if let Some(p) = non_empty_str(body.get("parent")) {
@@ -280,6 +433,7 @@ pub(super) async fn ensure_sandbox_awake(
                         .await
                         .map_err(|e| e.to_string())?;
                     inject_saved_logins(state, &spare.name).await;
+                    apply_cloud_environment(state, &spare.name, true).await;
                     let start = state
                         .driver
                         .exec(
@@ -338,6 +492,7 @@ pub(super) async fn ensure_sandbox_awake(
                     .await
                     .map_err(|e| e.to_string())?;
                 inject_saved_logins(state, &name).await;
+                apply_cloud_environment(state, &name, true).await;
                 (name, port, WakeSource::Template)
             };
             drop(template_lock);
