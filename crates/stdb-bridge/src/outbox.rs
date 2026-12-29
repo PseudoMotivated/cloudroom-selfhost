@@ -3,7 +3,8 @@ use crate::core_api::percent_encode_segment;
 use crate::stdb_client::LoopOutboxItem;
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, DispatchedLoopRun, LoopMode, LoopRunState, SandboxLifecycle,
+    DesiredSandboxState, DispatchedLoopRun, LoopKind, LoopMode, LoopRunState, SandboxLifecycle,
+    is_one_shot_loop,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -91,6 +92,19 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         .and_then(Value::as_str)
         .or_else(|| loop_rec.payload.get("prompt").and_then(Value::as_str))
         .filter(|s| !s.trim().is_empty());
+    let schedule_json = Value::Object(loop_rec.schedule.clone()).to_string();
+    let payload_json = Value::Object(loop_rec.payload.clone()).to_string();
+    let is_wake = LoopKind::from_opt_str(loop_rec.payload.get("kind").and_then(Value::as_str))
+        == LoopKind::Wake
+        || is_one_shot_loop(&schedule_json, &payload_json);
+    let new_thread = loop_rec
+        .payload
+        .get("new_thread")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if new_thread {
+        debug!(outbox_id = item.id, loop_id = %item.loop_id, "new_thread loop relayed to target thread session");
+    }
 
     let Some(thread_id) = thread_id else {
         let _ = state
@@ -177,11 +191,21 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         sandbox.core_url.trim_end_matches('/'),
         percent_encode_segment(session_id)
     );
-    let body = json!({
-        "request_id": request_id,
-        "action": "tell",
-        "text": prompt_text
-    });
+    let text = prompt_text.trim().to_owned();
+    let body = if is_wake {
+        json!({
+            "request_id": request_id,
+            "action": "tell",
+            "kind": "wake",
+            "text": text
+        })
+    } else {
+        json!({
+            "request_id": request_id,
+            "action": "tell",
+            "text": text
+        })
+    };
 
     let max_attempts = if woke {
         state.wake_retry_count.max(1)
@@ -215,6 +239,13 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
+                if woke
+                    && attempt + 1 < max_attempts
+                    && matches!(code, 502..=504)
+                {
+                    tokio::time::sleep(state.wake_retry_delay).await;
+                    continue;
+                }
                 let reason = if text.trim().is_empty() {
                     format!("http_{code}")
                 } else {
@@ -226,7 +257,7 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
                     .await;
                 return;
             }
-            Err(err) if attempt + 1 < max_attempts && !err.is_timeout() => {
+            Err(_) if attempt + 1 < max_attempts => {
                 tokio::time::sleep(state.wake_retry_delay).await;
             }
             Err(err) => {

@@ -164,6 +164,12 @@ impl SpacetimeStore {
         Ok(existed)
     }
 
+    pub async fn trigger_loop_now(&self, loop_id: &str) -> Result<(), StoreError> {
+        self.call_reducer("trigger_loop_now", json!([loop_id]))
+            .await?;
+        Ok(())
+    }
+
     pub async fn ack_loop_run(&self, id: u64, next_state: LoopRunState) -> Result<(), StoreError> {
         self.call_reducer("ack_loop_run", json!([id, next_state.to_sats_json()]))
             .await?;
