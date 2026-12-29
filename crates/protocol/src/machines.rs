@@ -3,7 +3,56 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{StateError, validate_env_key, validate_non_empty};
+use crate::{AutoDeletePolicy, ReaperAction, StateError, validate_env_key, validate_non_empty};
+
+const STALE_ALLOCATING_REAP_MS: i64 = 15 * 60 * 1_000;
+const STALE_REMOVING_REAP_MS: i64 = 5 * 60 * 1_000;
+
+#[must_use]
+pub fn decide_machine_reaper_action(
+    lifecycle: MachineLifecycle,
+    container_running: bool,
+    idle_ms: i64,
+    idle_sleep_ms: Option<i64>,
+    auto_delete: AutoDeletePolicy,
+) -> ReaperAction {
+    let delete_after = auto_delete
+        .days()
+        .map(|days| days.saturating_mul(86_400_000));
+    match lifecycle {
+        MachineLifecycle::Removed => ReaperAction::Delete,
+        MachineLifecycle::Removing => {
+            if !container_running || idle_ms >= STALE_REMOVING_REAP_MS {
+                ReaperAction::Delete
+            } else {
+                ReaperAction::Keep
+            }
+        }
+        MachineLifecycle::Allocating => {
+            if idle_ms >= STALE_ALLOCATING_REAP_MS {
+                ReaperAction::Delete
+            } else {
+                ReaperAction::Keep
+            }
+        }
+        MachineLifecycle::Suspended => {
+            if delete_after.is_some_and(|threshold| idle_ms >= threshold) {
+                ReaperAction::Delete
+            } else {
+                ReaperAction::Keep
+            }
+        }
+        MachineLifecycle::Running => {
+            if delete_after.is_some_and(|threshold| idle_ms >= threshold) {
+                return ReaperAction::Delete;
+            }
+            if container_running && idle_sleep_ms.is_some_and(|threshold| idle_ms >= threshold) {
+                return ReaperAction::Sleep;
+            }
+            ReaperAction::Keep
+        }
+    }
+}
 
 #[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -70,8 +70,16 @@ jobs:
             bash -n "$f"
           done
           python3 -m py_compile e2e/blackbox-e2e.py ops/migrate/migrate-merge-sqlite.py ops/release/comment-lint.py
-          node --check ops/host/tailnet-gui-proxy.mjs
-          node --check ops/migrate/migrate-pull-remote.mjs
+          for f in ops/*/*.mjs; do
+            echo "node --check $f"
+            node --check "$f"
+          done
+          for f in plugin/*.ts; do
+            echo "node --experimental-strip-types --check $f"
+            node --experimental-strip-types --check "$f"
+          done
+          npm install --no-save --no-audit --no-fund --prefix /tmp/ts-check typescript@5.8.3 @types/node@22.15.3
+          /tmp/ts-check/node_modules/.bin/tsc -p plugin/tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types --noEmit
           ANSIBLE_CONFIG=infra/ansible.cfg ansible-playbook -i localhost, --syntax-check infra/host.yml infra/server.yml
 
       - name: Enforce zero-comment ratchet

@@ -33,6 +33,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub started_at: Instant,
     pub wake_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) proof_client: Arc<machine_gate::CallerProofClient>,
+    pub(crate) machine_activity: Arc<tokio::sync::Mutex<HashMap<String, i64>>>,
     pub(crate) spare: Arc<tokio::sync::Mutex<Option<spare::Spare>>>,
     pub(crate) refill_spare: Arc<tokio::sync::Notify>,
     pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
@@ -52,6 +54,11 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client");
+        let proof_client = Arc::new(machine_gate::CallerProofClient::new(
+            config.gui_url.clone(),
+            &config.gui_data_dir,
+            http.clone(),
+        ));
         let core_ready_timeout = Duration::from_secs(config.core_ready_timeout_secs);
         Self {
             config: Arc::new(config),
@@ -60,6 +67,8 @@ impl AppState {
             http,
             started_at: Instant::now(),
             wake_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            proof_client,
+            machine_activity: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             spare: Arc::new(tokio::sync::Mutex::new(None)),
             refill_spare: Arc::new(tokio::sync::Notify::new()),
             agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -67,6 +76,30 @@ impl AppState {
             core_ready_timeout,
             wake_retry_count: 20,
             wake_retry_delay: Duration::from_millis(300),
+        }
+    }
+
+    pub(crate) async fn touch_machine_activity(&self, key_or_host: &str) {
+        let now = stdb_client::now_ms();
+        let mut map = self.machine_activity.lock().await;
+        map.insert(key_or_host.to_owned(), now);
+    }
+
+    pub(crate) async fn last_machine_activity(&self, launch_key: &str, host_id: Option<&str>) -> Option<i64> {
+        let map = self.machine_activity.lock().await;
+        let by_key = map.get(launch_key).copied();
+        let by_host = host_id.and_then(|id| map.get(id).copied());
+        match (by_key, by_host) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(crate) async fn forget_machine_activity(&self, launch_key: &str, host_id: Option<&str>) {
+        let mut map = self.machine_activity.lock().await;
+        map.remove(launch_key);
+        if let Some(id) = host_id {
+            map.remove(id);
         }
     }
 }
