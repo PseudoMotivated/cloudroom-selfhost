@@ -108,8 +108,11 @@ async function main() {
   requireOk(response, "read provider-acp settings");
   const { values } = await response.json();
   if (!isObject(values)) throw new Error("provider-acp settings response has no values object");
-  const rawAgents = Object.hasOwn(values, "customAgents") ? values.customAgents : "[]";
-  if (typeof rawAgents !== "string") throw new Error("provider-acp customAgents must be a JSON string");
+  const rawValue = Object.hasOwn(values, "customAgents") ? values.customAgents : undefined;
+  if (rawValue !== undefined && typeof rawValue !== "string") {
+    throw new Error("provider-acp customAgents must be a JSON string");
+  }
+  const rawAgents = rawValue && rawValue.trim() ? rawValue : "[]";
   const existing = JSON.parse(rawAgents);
   if (!Array.isArray(existing) || !existing.every((entry) => isObject(entry) && typeof entry.id === "string")) {
     throw new Error("provider-acp customAgents must be a JSON array of agents");

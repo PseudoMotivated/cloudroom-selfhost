@@ -16,6 +16,7 @@ pub(super) struct Config {
     pub core_version_default: String,
     pub template_core_bin: String,
     pub template_core_install_dir: String,
+    pub acp_agents_manifest: String,
 }
 
 impl Config {
@@ -30,6 +31,7 @@ impl Config {
             core_version_default: String::new(),
             template_core_bin: String::new(),
             template_core_install_dir: String::new(),
+            acp_agents_manifest: String::new(),
         };
         let open = || {
             OpenOptions::new()
@@ -96,6 +98,7 @@ impl Config {
             "TEMPLATE_CORE_INSTALL_DIR" if optional_path(value) => {
                 &mut self.template_core_install_dir
             }
+            "ACP_AGENTS_MANIFEST" if optional_path(value) => &mut self.acp_agents_manifest,
             "SANDBOX_PROFILE"
             | "STDB_DB"
             | "LOCAL_SELFHOST_REPO"
@@ -103,7 +106,8 @@ impl Config {
             | "TEMPLATE_BASE_IMAGE"
             | "CORE_VERSION_DEFAULT"
             | "TEMPLATE_CORE_BIN"
-            | "TEMPLATE_CORE_INSTALL_DIR" => return Err(invalid()),
+            | "TEMPLATE_CORE_INSTALL_DIR"
+            | "ACP_AGENTS_MANIFEST" => return Err(invalid()),
             _ => return Err("unallowlisted configuration key".to_owned()),
         };
         *target = value.to_owned();

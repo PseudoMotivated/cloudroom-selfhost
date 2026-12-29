@@ -1,12 +1,13 @@
 use super::sats::{
     parse_optional_rows, row_str, row_to_chunk, row_to_cloud_command, row_to_env_secret,
     row_to_environment, row_to_interaction, row_to_login, row_to_loop, row_to_outbox,
-    row_to_project, row_to_queued_message, row_to_sandbox, row_to_thread, row_to_thread_event,
+    row_to_project, row_to_queued_message, row_to_sandbox, row_to_sandbox_machine, row_to_thread,
+    row_to_thread_event,
 };
 use super::{
     CloudCommandRecord, EnvironmentRowRecord, HistoryChunk, LoopOutboxItem, LoopRecord,
-    PendingInteractionRecord, ProjectRecord, QueuedMessageRecord, SandboxRecord, SpacetimeStore,
-    StoreError, ThreadEventRecord, ThreadRowRecord, sql_quote,
+    PendingInteractionRecord, ProjectRecord, QueuedMessageRecord, SandboxMachineRecord,
+    SandboxRecord, SpacetimeStore, StoreError, ThreadEventRecord, ThreadRowRecord, sql_quote,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -171,5 +172,44 @@ impl SpacetimeStore {
             .sql("SELECT id, thread_id, kind, input_json, state, created_at_ms, updated_at_ms FROM cloud_command")
             .await?;
         parse_optional_rows(&rows, row_to_cloud_command)
+    }
+
+    pub async fn list_sandbox_machines(&self) -> Result<Vec<SandboxMachineRecord>, StoreError> {
+        let rows = self.sql("SELECT * FROM sandbox_machine").await?;
+        rows.iter().map(row_to_sandbox_machine).collect()
+    }
+
+    pub async fn get_sandbox_machine(
+        &self,
+        launch_key: &str,
+    ) -> Result<Option<SandboxMachineRecord>, StoreError> {
+        let query = format!(
+            "SELECT * FROM sandbox_machine WHERE launch_key = {}",
+            sql_quote(launch_key)
+        );
+        let rows = self.sql(&query).await?;
+        rows.first().map(row_to_sandbox_machine).transpose()
+    }
+
+    pub async fn get_sandbox_machine_by_name(
+        &self,
+        sandbox_name: &str,
+    ) -> Result<Option<SandboxMachineRecord>, StoreError> {
+        let query = format!(
+            "SELECT * FROM sandbox_machine WHERE sandbox_name = {}",
+            sql_quote(sandbox_name)
+        );
+        let rows = self.sql(&query).await?;
+        rows.first().map(row_to_sandbox_machine).transpose()
+    }
+
+    pub async fn get_sandbox_machine_by_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Option<SandboxMachineRecord>, StoreError> {
+        let machines = self.list_sandbox_machines().await?;
+        Ok(machines
+            .into_iter()
+            .find(|machine| machine.host_id.as_deref() == Some(host_id)))
     }
 }

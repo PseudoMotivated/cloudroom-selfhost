@@ -1,9 +1,9 @@
 use super::sats::row_u64;
 use super::{
     CloudCommandRecord, DesiredSandboxState, EnvironmentRowRecord, HistoryChunk, LoopRecord,
-    LoopRunState, PendingInteractionRecord, ProjectRecord, QueuedMessageRecord, RelayAction,
-    RelayDeliveryState, SandboxLifecycle, SandboxRecord, SpacetimeStore, StoreError,
-    ThreadRowRecord, sats_opt, sql_quote,
+    LoopRunState, MachineLifecycle, PendingInteractionRecord, ProjectRecord, QueuedMessageRecord,
+    RelayAction, RelayDeliveryState, SandboxLifecycle, SandboxMachineRecord, SandboxRecord,
+    SpacetimeStore, StoreError, ThreadRowRecord, sats_opt, sql_quote,
 };
 use serde_json::json;
 
@@ -303,5 +303,60 @@ impl SpacetimeStore {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn upsert_sandbox_machine(
+        &self,
+        record: SandboxMachineRecord,
+    ) -> Result<SandboxMachineRecord, StoreError> {
+        self.call_reducer(
+            "upsert_sandbox_machine",
+            json!([
+                record.launch_key,
+                record.sandbox_name,
+                sats_opt(record.host_id.clone()),
+                sats_opt(record.gate_token_hash.clone()),
+                record.template_name,
+                record.lifecycle.to_sats_json(),
+            ]),
+        )
+        .await?;
+        Ok(record)
+    }
+
+    pub async fn update_sandbox_machine_state(
+        &self,
+        launch_key: &str,
+        lifecycle: MachineLifecycle,
+    ) -> Result<(), StoreError> {
+        self.call_reducer(
+            "update_sandbox_machine_state",
+            json!([launch_key, lifecycle.to_sats_json()]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_sandbox_machine_grant(
+        &self,
+        launch_key: &str,
+        host_id: Option<String>,
+        gate_token_hash: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.call_reducer(
+            "set_sandbox_machine_grant",
+            json!([launch_key, sats_opt(host_id), sats_opt(gate_token_hash)]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_sandbox_machine(&self, launch_key: &str) -> Result<bool, StoreError> {
+        let existed = self.get_sandbox_machine(launch_key).await?.is_some();
+        if existed {
+            self.call_reducer("delete_sandbox_machine", json!([launch_key]))
+                .await?;
+        }
+        Ok(existed)
     }
 }

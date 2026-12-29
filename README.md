@@ -4,14 +4,14 @@ Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudro
 
 ## What's Inside
 
-- **`crates/stdb-module`** — SpacetimeDB WebAssembly module (17 tables, scheduled loops, transactional state-machine reducers).
-- **`crates/stdb-bridge`** — Stateless HTTP server implementing Cloudroom's `/api/desktop/*`, `/api/core/*`, `/files/*`, and `/api/stdb/*` APIs, outbox/reaper/spare workers, and typed self-update state CLI.
+- **`crates/stdb-module`** — SpacetimeDB WebAssembly module (18 tables, scheduled loops, transactional state-machine reducers).
+- **`crates/stdb-bridge`** — Stateless HTTP server implementing Cloudroom's `/api/desktop/*`, `/api/core/*`, `/files/*`, and `/api/stdb/*` APIs, fail-closed sandbox machine gate (`127.0.0.1:39889`), outbox/reaper/spare workers, and typed self-update state CLI.
 - **`crates/lxc-driver`** — LXD Unix-socket client for copy-on-write sandbox cloning, loopback port proxies, and container lifecycle management.
 - **`crates/protocol`** — Shared domain types and closed state machines compiled into both the WASM module and the bridge.
 - **`infra/`** — Declarative Ansible playbooks (`host.yml`, `server.yml`, `release-manifest.yml`), systemd units, and templates for the outer `cloudroom-server` appliance, persistent `cloudroom-data` volume, and day-2 convergence.
 - **`ops/`** — Lifecycle-grouped tooling: `ops/host/` (host bootstrap, self-update CLI/shim, Tailscale caller-proof proxy, action graph), `ops/sandbox/` (LXD bridge/ACL setup, template builder, harness installer), `ops/release/` (builds, release packaging/staging, upstream drift check, comment lint), and `ops/migrate/` (read-only SQLite migration and consolidation).
 - **`patches/gui-selfhost-bootstrap.patch`** — Three-file patch for upstream `davidondrej/cloudroom` `gui/` enabling self-hosted bootstrap and headless Codex device-code login (`core/` has zero diff).
-- **`plugin/`** — Optional Cloudroom plugin mirroring local projects, threads, and events into SpacetimeDB.
+- **`plugin/`** — Cloudroom plugin mirroring local projects, threads, and events into SpacetimeDB and registering the native `lxd-sandbox` machine and server-access providers for running any built-in or custom ACP agent inside isolated LXD containers.
 - **`isnad/`** — Append-only architecture decision register (`isnad/entries/`) and living index ([isnad/index/INDEX.md](isnad/index/INDEX.md)).
 - **`e2e/`** — Black-box end-to-end test suites across real LXD containers.
 
@@ -44,6 +44,15 @@ cloudroom-self-update --status               # inspect active template, last res
 ```
 
 Local installation overrides live in `/etc/cloudroom-selfhost/local.yml`.
+
+## Custom ACP Agents & LXD Sandbox Machines
+
+Any ACP-compatible CLI can run inside isolated LXD sandboxes without modifying upstream Cloudroom:
+
+1. Declare agents under `cloudroom_acp_agents` in `/etc/cloudroom-selfhost/local.yml` (see `ops/sandbox/acp-recipes/muse.json` for the manifest schema supporting `npm`, `binary`, `tarball`, and `manifest` SHA-256-verified installers).
+2. Converge the server (`infra/server.yml`) to render `/etc/cloudroom-selfhost/acp-agents.json` and merge entries into Cloudroom's `provider-acp` `customAgents` setting via `ops/host/sync-acp-agents.mjs` without overwriting user entries.
+3. Point `ACP_AGENTS_MANIFEST="/etc/cloudroom-selfhost/acp-agents.json"` in `/etc/cloudroom-selfhost/self-update.conf` and run `cloudroom-self-update --template main` to bake declared ACP agents into immutable template generations.
+4. Select the **LXD Sandbox** machine or environment provider (registered by `plugin/`). Each sandbox connects back exclusively through the per-machine bridge gate (`127.0.0.1:39889`, attached via an LXD `bind=instance` proxy device) with constant-time SHA-256 token verification and upstream `x-room-gate-auth: machine` isolation.
 
 ## Backup, Restore & Migration
 
