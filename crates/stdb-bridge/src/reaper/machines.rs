@@ -1,12 +1,10 @@
+use super::{WakeTarget, enforce_running_limit, wake_lock};
 use crate::AppState;
 use crate::stdb_client::{MachineLifecycle, SandboxMachineRecord, now_ms};
 use cloudroom_lxc_driver::SandboxState;
-use cloudroom_selfhost_protocol::{
-    AutoDeletePolicy, ReaperAction, decide_machine_reaper_action,
-};
+use cloudroom_selfhost_protocol::{AutoDeletePolicy, ReaperAction, decide_machine_reaper_action};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -57,19 +55,14 @@ async fn fetch_busy_machine_hosts(state: &AppState) -> Option<HashSet<String>> {
                 return None;
             }
         };
-        let mut busy = HashSet::new();
-        if let Some(items) = body.as_array() {
-            for item in items {
-                if let Some(host_id) = item
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    busy.insert(host_id.to_owned());
-                }
-            }
-        }
-        return Some(busy);
+        return Some(
+            body.as_array()?
+                .iter()
+                .filter_map(|item| item.get("hostId")?.as_str())
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+        );
     }
     None
 }
@@ -181,12 +174,7 @@ pub async fn reap_machines_once(
     let mut deleted = 0usize;
 
     for rec in machines {
-        let lock = {
-            let mut map = state.wake_locks.lock().await;
-            map.entry(format!("machine:{}", rec.launch_key))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let lock = wake_lock(state, format!("machine:{}", rec.launch_key)).await;
         let Ok(_guard) = lock.try_lock() else {
             continue;
         };
@@ -196,11 +184,7 @@ pub async fn reap_machines_once(
             .status(&rec.sandbox_name)
             .await
             .unwrap_or(SandboxState::Missing);
-        let last_active = state
-            .last_machine_activity(&rec.launch_key, rec.host_id.as_deref())
-            .await
-            .map_or(rec.updated_at_ms, |ts| ts.max(rec.updated_at_ms));
-        let idle_ms = now.saturating_sub(last_active);
+        let idle_ms = now.saturating_sub(last_active(state, &rec).await);
 
         let action = decide_machine_reaper_action(
             rec.lifecycle,
@@ -253,75 +237,63 @@ pub async fn reap_machines_once(
 }
 
 pub async fn enforce_max_running_machines(state: &AppState, exclude_key: &str) {
+    enforce_running_limit(state, WakeTarget::Machine(exclude_key)).await;
+}
+
+async fn last_active(state: &AppState, rec: &SandboxMachineRecord) -> i64 {
+    state
+        .last_machine_activity(&rec.launch_key, rec.host_id.as_deref())
+        .await
+        .map_or(rec.updated_at_ms, |ts| ts.max(rec.updated_at_ms))
+}
+
+pub(super) async fn evict_machines(
+    state: &AppState,
+    running: Vec<SandboxMachineRecord>,
+    remaining: &mut usize,
+) {
     let max_running = state.config.sandbox_max_running;
-    if max_running == 0 {
+    if *remaining < max_running {
         return;
     }
 
-    let Ok(machines) = state.store.list_sandbox_machines().await else {
-        return;
-    };
-    let core_running = match state.driver.list(None).await {
-        Ok(list) => list
-            .into_iter()
-            .filter(|item| {
-                item.status == SandboxState::Running && !item.name.starts_with("room-mach-")
-            })
-            .count(),
-        Err(_) => 0,
-    };
-
-    let mut running: Vec<(i64, SandboxMachineRecord)> = Vec::new();
-    for rec in machines {
-        if rec.launch_key == exclude_key {
-            continue;
-        }
-        if state
-            .driver
-            .status(&rec.sandbox_name)
-            .await
-            .unwrap_or(SandboxState::Missing)
-            == SandboxState::Running
-        {
-            let last_active = state
-                .last_machine_activity(&rec.launch_key, rec.host_id.as_deref())
-                .await
-                .map_or(rec.updated_at_ms, |ts| ts.max(rec.updated_at_ms));
-            running.push((last_active, rec));
-        }
+    let mut candidates = Vec::with_capacity(running.len());
+    for rec in running {
+        candidates.push((last_active(state, &rec).await, rec));
     }
+    candidates.sort_by_key(|(last_active, _)| *last_active);
 
-    let mut total_running = core_running + running.len();
-    if total_running < max_running {
-        return;
-    }
-
-    let busy_hosts = fetch_busy_machine_hosts(state).await;
-    running.sort_by_key(|(last_active, _)| *last_active);
-    for (_, victim) in running {
-        if total_running < max_running {
+    for (observed_activity, victim) in candidates {
+        if *remaining < max_running {
             break;
         }
-        if let Some(host_id) = victim.host_id.as_deref() {
-            match &busy_hosts {
-                None => continue,
-                Some(set) if set.contains(host_id) => continue,
-                Some(_) => {}
-            }
-        }
-        let lock = {
-            let mut map = state.wake_locks.lock().await;
-            map.entry(format!("machine:{}", victim.launch_key))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let lock = wake_lock(state, format!("machine:{}", victim.launch_key)).await;
         let Ok(_guard) = lock.try_lock() else {
             continue;
         };
-        if try_suspend_machine(state, &victim).await {
-            total_running = total_running.saturating_sub(1);
+        let Ok(Some(current)) = state.store.get_sandbox_machine(&victim.launch_key).await else {
+            continue;
+        };
+        if current.sandbox_name != victim.sandbox_name
+            || last_active(state, &current).await != observed_activity
+            || !matches!(
+                state.driver.status(&current.sandbox_name).await,
+                Ok(SandboxState::Running)
+            )
+        {
+            continue;
+        }
+        if let Some(host_id) = current.host_id.as_deref()
+            && fetch_busy_machine_hosts(state)
+                .await
+                .is_none_or(|hosts| hosts.contains(host_id))
+        {
+            continue;
+        }
+        if try_suspend_machine(state, &current).await {
+            *remaining -= 1;
             info!(
-                evicted_machine = %victim.launch_key,
+                evicted_machine = %current.launch_key,
                 max_running,
                 "LRU-suspended idle sandbox machine to satisfy max_running cap"
             );

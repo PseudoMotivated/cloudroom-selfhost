@@ -4,6 +4,8 @@ After=network-online.target cloudroom-gui.service
 Wants=cloudroom-gui.service
 
 [Service]
+MemoryMax={{ tailnet_proxy_memory_max }}
+TasksMax={{ tailnet_proxy_tasks_max }}
 Type=simple
 User={{ service_user }}
 Group={{ service_user }}

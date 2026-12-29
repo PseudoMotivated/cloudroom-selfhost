@@ -13,6 +13,16 @@
     cloudroom_builder_sha: ""
     cloudroom_require_data_mount: false
     cloudroom_install_gui: true
+    stdb_memory_max: "2G"
+    stdb_tasks_max: 1024
+    bridge_memory_max: "1G"
+    bridge_tasks_max: 512
+    gui_memory_max: "4G"
+    gui_tasks_max: 2048
+    tailnet_proxy_memory_max: "512M"
+    tailnet_proxy_tasks_max: 256
+    journald_max_use: "256M"
+    journald_max_retention: "14day"
     cloudroom_install_tailscale: "{{ cloudroom_install_gui }}"
     env_dir: /etc/cloudroom-selfhost
     data_dir: /var/lib/cloudroom-selfhost
@@ -37,6 +47,11 @@
       ansible.builtin.systemd_service:
         name: cloudroom-selfupdate.path
         state: restarted
+    - name: Restart systemd-journald
+      ansible.builtin.systemd_service:
+        name: systemd-journald.service
+        state: restarted
+      when: not ansible_check_mode
   tasks:
     - name: Check for the appliance data mount
       ansible.builtin.command: "mountpoint -q {{ data_mount_path }}"
@@ -241,6 +256,26 @@
         mode: "0644"
         content: "{{ {'schemaVersion': 1, 'agents': cloudroom_acp_agents} | to_nice_json }}\n"
       when: cloudroom_acp_agents | length > 0
+
+    - name: Create the journald drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Set Cloudroom journal retention limits
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/cloudroom-selfhost.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Journal]
+          SystemMaxUse={{ journald_max_use }}
+          MaxRetentionSec={{ journald_max_retention }}
+      notify: Restart systemd-journald
 
     - name: Install the updater watcher units
       ansible.builtin.copy:

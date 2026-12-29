@@ -50,36 +50,93 @@ pub(crate) fn take(state: &AppState, template: &str) -> Option<Spare> {
     spare
 }
 
-async fn clean_unassigned(state: &AppState) -> Result<(), String> {
-    let assigned: BTreeSet<_> = state.store.list_sandboxes().await.map_err(|e| e.to_string())?
-        .into_iter().map(|record| record.sandbox_name).collect();
-    for instance in state.driver.list(Some(PREFIX)).await.map_err(|e| e.to_string())? {
-        let owned = instance.name.strip_prefix(PREFIX)
-            .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok());
-        if owned && !assigned.contains(&instance.name) {
-            state.driver.delete(&instance.name).await.map_err(|e| e.to_string())?;
+async fn assigned_names(state: &AppState) -> Result<BTreeSet<String>, String> {
+    Ok(state
+        .store
+        .list_sandboxes()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|rec| rec.sandbox_name)
+        .collect())
+}
+
+async fn clean_unassigned(state: &AppState, active: Option<&Spare>) -> Result<(), String> {
+    let instances = state
+        .driver
+        .list(Some(PREFIX))
+        .await
+        .map_err(|e| e.to_string())?;
+    let assigned = assigned_names(state).await?;
+    let candidates: Vec<_> = instances
+        .into_iter()
+        .map(|instance| instance.name)
+        .filter(|name| {
+            name.strip_prefix(PREFIX).is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) && active.is_none_or(|spare| spare.name != *name)
+                && !assigned.contains(name)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let pending_wakes: Vec<_> = state
+        .wake_locks
+        .lock()
+        .await
+        .values()
+        .filter(|lock| lock.try_lock().is_err())
+        .cloned()
+        .collect();
+    for lock in pending_wakes {
+        let _guard = lock.lock().await;
+    }
+
+    let assigned = assigned_names(state).await?;
+    let mut failure = Ok(());
+    for name in candidates {
+        if !assigned.contains(&name)
+            && let Err(error) = state.driver.delete(&name).await
+        {
+            tracing::warn!(sandbox = %name, %error, "could not delete unassigned sandbox spare");
+            failure = Err(error.to_string());
         }
     }
-    Ok(())
+    failure
 }
 
 async fn refill(state: &AppState) -> Result<(), String> {
     let mut slot = state.spare.lock().await;
+    clean_unassigned(state, slot.as_ref()).await?;
     let path = state.config.template_state_path.clone();
     let _template_lock = tokio::task::spawn_blocking(move || {
         crate::state_cli::lock_template_directory(&path, false)
-    }).await.map_err(|e| e.to_string())??;
-    let Some(registry) = crate::state_cli::read_template_state(&state.config.template_state_path)? else {
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let Some(registry) = crate::state_cli::read_template_state(&state.config.template_state_path)?
+    else {
         return Ok(());
     };
     let template = registry.pointer.active().name.as_str().to_owned();
     if let Some(spare) = slot.as_ref() {
-        let power = state.driver.status(&spare.name).await.map_err(|e| e.to_string())?;
+        let power = state
+            .driver
+            .status(&spare.name)
+            .await
+            .map_err(|e| e.to_string())?;
         if spare.template == template && power == SandboxState::Running {
             return Ok(());
         }
-        state.driver.delete(&spare.name).await.map_err(|e| e.to_string())?;
-        slot.take();
+    }
+    if let Some(stale) = slot.take() {
+        state
+            .driver
+            .delete(&stale.name)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     let used_ports: Vec<_> = state.store.list_sandboxes().await.map_err(|e| e.to_string())?
         .into_iter().map(|record| record.core_port.get()).collect();
@@ -108,16 +165,6 @@ async fn refill(state: &AppState) -> Result<(), String> {
 
 pub fn spawn_worker(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            match clean_unassigned(&state).await {
-                Ok(()) => break,
-                Err(error) => tracing::warn!(%error, "could not reconcile sandbox spares"),
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                _ = shutdown.changed() => return,
-            }
-        }
         let mut refresh = tokio::time::interval(Duration::from_secs(30));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
