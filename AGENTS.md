@@ -55,7 +55,7 @@ On violation, amend/rewrite before pushing; never patch forward.
 ## Documentation, ADRs, & Code Comments
 
 - **Single doc file**: `README.md` is the only documentation file in the repository (do not add `docs/`, `CONTRIBUTING.md`, `SECURITY.md`, or standalone markdown guides).
-- **Isnad ADR register (`isnad/`)**: record non-obvious architecture and operational decisions as append-only entries in `isnad/entries/NNNN.md` using `python3 isnad/scripts/reglint compose --dir isnad/entries ...`, map them in `isnad/index/INDEX.md`, and validate with `python3 isnad/scripts/reglint check --dir isnad/entries --strict`.
+- **Isnad ADR register (`isnad/`, `.agents/skills/isnad/SKILL.md`)**: record architecture and operational decisions as append-only entries in `isnad/entries/NNNN.md` using `python3 isnad/scripts/reglint compose --dir isnad/entries ...`, quoting user decisions verbatim without paraphrasing or *idraj*, map them in `isnad/index/INDEX.md`, and validate with `python3 isnad/scripts/reglint check --dir isnad/entries --strict`.
 - **Zero-comment ratchet (`ops/release/comment-lint.py`)**: code comments are banned and enforced in CI against `.comment-ratchet.json`. Use `/delete-comment` (`.agents/skills/delete-comment/SKILL.md`) to audit and delete comments: delete tautologies and stale comments, delete excuses and file a GitHub issue to fix the hack, and move decision records into `isnad/entries/`.
 
 ## Build, Deploy, & Verification
