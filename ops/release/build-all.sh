@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 UPSTREAM_DIR=""
 WITH_CORE=0
 WITH_GUI=0
@@ -35,7 +35,18 @@ done
 
 run_build() {
   if [ -n "${BUILD_WRAPPER:-}" ]; then
-    $BUILD_WRAPPER "$@"
+    python3 -c '
+import os
+import shlex
+import sys
+
+try:
+    wrapper = shlex.split(os.environ["BUILD_WRAPPER"])
+    argv = wrapper + sys.argv[1:]
+    os.execvp(argv[0], argv)
+except (ValueError, OSError) as exc:
+    sys.exit(f"build-all failed: BUILD_WRAPPER: {exc}")
+' "$@"
   else
     "$@"
   fi

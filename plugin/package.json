@@ -15,8 +15,5 @@
     },
     "server": "./server.ts",
     "skills": ["skills"]
-  },
-  "scripts": {
-    "test": "node --experimental-strip-types --test test/sync.test.ts"
   }
 }

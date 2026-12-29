@@ -65,17 +65,17 @@ jobs:
 
       - name: Syntax check bash, Python, Node, and Ansible playbooks
         run: |
-          for f in ops/*.sh e2e/*.sh; do
+          for f in ops/*/*.sh e2e/*.sh; do
             echo "bash -n $f"
             bash -n "$f"
           done
-          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate-merge-sqlite.py ops/comment-lint.py
-          node --check ops/tailnet-gui-proxy.mjs
-          node --check ops/migrate-pull-remote.mjs
+          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate/migrate-merge-sqlite.py ops/release/comment-lint.py
+          node --check ops/host/tailnet-gui-proxy.mjs
+          node --check ops/migrate/migrate-pull-remote.mjs
           ANSIBLE_CONFIG=infra/ansible.cfg ansible-playbook -i localhost, --syntax-check infra/host.yml infra/server.yml
 
       - name: Enforce zero-comment ratchet
-        run: python3 ops/comment-lint.py --check --strict-ratchet
+        run: python3 ops/release/comment-lint.py --check --strict-ratchet
 
       - name: Validate isnad ADR register
         run: |
@@ -86,7 +86,7 @@ jobs:
           fi
 
       - name: ShellCheck ops and E2E scripts (errors only)
-        run: shellcheck -S error ops/*.sh e2e/*.sh
+        run: shellcheck -S error ops/*/*.sh e2e/*.sh
 
       - name: Verify patches against live davidondrej/cloudroom
-        run: bash ops/upstream-check.sh
+        run: bash ops/release/upstream-check.sh

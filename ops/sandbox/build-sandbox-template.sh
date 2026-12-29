@@ -16,7 +16,7 @@ META_OUT=""
 INSTALL_GPU=0
 FORCE=0
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 usage() {
   cat <<'EOF'
@@ -90,7 +90,7 @@ detect_cli() {
 CLI=$(detect_cli)
 
 $CLI profile show "$PROFILE" >/dev/null 2>&1 \
-  || fail "profile '$PROFILE' does not exist; run ops/setup-lxc-network.sh first"
+  || fail "profile '$PROFILE' does not exist; run ops/sandbox/setup-lxc-network.sh first"
 
 if $CLI info "$NAME" >/dev/null 2>&1; then
   if [ "$FORCE" != 1 ]; then
@@ -298,7 +298,7 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
 '
 
 echo "Installing Cloudroom harnesses..."
-$CLI file push "$REPO_ROOT/ops/install-sandbox-harnesses.sh" "$NAME/tmp/install-sandbox-harnesses.sh" --mode 0755 --uid 0 --gid 0
+$CLI file push "$REPO_ROOT/ops/sandbox/install-sandbox-harnesses.sh" "$NAME/tmp/install-sandbox-harnesses.sh" --mode 0755 --uid 0 --gid 0
 $CLI exec "$NAME" -- /tmp/install-sandbox-harnesses.sh
 
 echo "Configuring Core and in-sandbox agent sudo..."

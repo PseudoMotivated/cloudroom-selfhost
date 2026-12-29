@@ -12,6 +12,18 @@ command -v lxc >/dev/null || { echo "lxc (LXD) CLI is required" >&2; exit 1; }
 SERVER_IP=$(lxc exec "$SERVER_CT" -- ip -4 -o addr show dev eth0 | awk '{split($4,a,"/"); print a[1]}')
 [ -n "$SERVER_IP" ] || { echo "Could not resolve eth0 IPv4 for $SERVER_CT" >&2; exit 1; }
 
+E2E_SSH_DIR="/run/e2e-core-ssh"
+cleanup_e2e_ssh() {
+  lxc exec "$SERVER_CT" -- bash -c "
+    if [ -f '$E2E_SSH_DIR/sshd.pid' ]; then
+      kill \"\$(cat '$E2E_SSH_DIR/sshd.pid')\" 2>/dev/null || true
+    fi
+    rm -rf '$E2E_SSH_DIR'
+  " >/dev/null 2>&1 || true
+  lxc exec "$CLIENT_CT" -- rm -rf "$E2E_SSH_DIR" /root/.ssh/config >/dev/null 2>&1 || true
+}
+trap cleanup_e2e_ssh EXIT
+
 if [ -x "$REPO_ROOT/target/release/cloudroom-stdb-bridge" ]; then
   lxc file push "$REPO_ROOT/target/release/cloudroom-stdb-bridge" "${SERVER_CT}/opt/cloudroom/cloudroom-stdb-bridge.new" --mode 0755 --uid 0 --gid 0
   lxc exec "$SERVER_CT" -- mv -f /opt/cloudroom/cloudroom-stdb-bridge.new /opt/cloudroom/cloudroom-stdb-bridge
@@ -27,6 +39,11 @@ tar -C "$REPO_ROOT" -cf - ops infra | lxc exec "$SERVER_CT" -- tar -C /var/tmp/e
 
 lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+  if ! lxc storage show cloudroom-btrfs >/dev/null 2>&1 && [ "$(stat -f -c %T /var/snap/lxd/common)" != "btrfs" ]; then
+    echo "E2E requires the cloudroom-btrfs storage pool or a btrfs filesystem at /var/snap/lxd/common" >&2
+    exit 1
+  fi
+
   if ! command -v ansible-playbook >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y -qq ansible-core >/dev/null
@@ -40,20 +57,35 @@ lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   git commit -q -m "e2e: good builder and ansible infra"
 
   git checkout -q -b broken-core-test
-  sed -i "s/^NoNewPrivileges=no$/ExecStart=\\nExecStart=\/bin\/false\\nNoNewPrivileges=no/" ops/build-sandbox-template.sh
+  sed -i "s/^NoNewPrivileges=no$/ExecStart=\\nExecStart=\/bin\/false\\nNoNewPrivileges=no/" ops/sandbox/build-sandbox-template.sh
   git commit -q -am "e2e: inject Core systemd startup failure"
   git checkout -q main
   git checkout -q -b missing-harness-test
-  printf "\nrm /usr/local/bin/dsh\n" >> ops/install-sandbox-harnesses.sh
+  printf "\nrm /usr/local/bin/dsh\n" >> ops/sandbox/install-sandbox-harnesses.sh
   git commit -q -am "e2e: remove DeepSeek Harness from the candidate"
   git checkout -q main
 
-  if ! lxc info cloudroom-sandbox >/dev/null 2>&1; then
-    active=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
-    lxc copy "$active" cloudroom-sandbox --instance-only
+  template_state=/var/lib/cloudroom-selfupdate/template-state.json
+  fixture_meta=$(lxc file pull cloudroom-sandbox/etc/cloudroom/template-meta.json -)
+  fixture_state=$(mktemp "${template_state}.XXXXXX")
+  trap "rm -f -- \"$fixture_state\"" EXIT
+  python3 - "$fixture_meta" > "$fixture_state" <<PY
+import json, sys
+
+meta = json.loads(sys.argv[1])
+active = {key: meta[key] for key in ("name", "builderSha", "coreVersion", "coreSha256", "gpu")}
+active["promotedAt"] = meta["builtAt"]
+print(json.dumps({"schemaVersion": 1, "pointer": {"active": active}}))
+PY
+  fixture_name=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state "$fixture_state")
+  if [ "$fixture_name" != "cloudroom-sandbox" ]; then
+    echo "Expected fixture template metadata to name cloudroom-sandbox, got: $fixture_name" >&2
+    exit 1
   fi
   systemctl stop cloudroom-selfupdate.path
-  rm -f /var/lib/cloudroom-selfupdate/template-state.json /var/lib/cloudroom-selfupdate/spec.json /var/lib/cloudroom-selfupdate/inbox/spec.json /var/lib/cloudroom-selfupdate/result.json
+  chmod 644 "$fixture_state"
+  mv -f "$fixture_state" "$template_state"
+  rm -f /var/lib/cloudroom-selfupdate/spec.json /var/lib/cloudroom-selfupdate/inbox/spec.json /var/lib/cloudroom-selfupdate/result.json
   for inst in $(lxc list --format=csv -c n | grep -E "^(cloudroom-sandbox-|room-canary-|room-thr-e2e-)" || true); do
     lxc delete --force "$inst" || true
   done
@@ -61,22 +93,18 @@ lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
   ANSIBLE_CONFIG=/var/tmp/e2e-selfhost-repo/infra/ansible.cfg \
     ansible-playbook -i localhost, -c local /var/tmp/e2e-selfhost-repo/infra/server.yml \
     -e cloudroom_repo_root=/var/tmp/e2e-selfhost-repo \
-    -e "{\"allow_dir_pool\":true,\"lxd_cow_pool\":\"default\"}"
+    -e lxd_cow_pool=cloudroom-btrfs
 
   cat > /etc/cloudroom-selfhost/self-update.conf <<EOF
 ALLOWED_REPOS="PseudoMotivated/cloudroom-selfhost"
 LOCAL_SELFHOST_REPO="/var/tmp/e2e-selfhost-repo"
 SANDBOX_PROFILE="cloudroom-sandbox"
-LEGACY_TEMPLATE_NAME="cloudroom-sandbox"
 TEMPLATE_BASE_IMAGE="ubuntu2404"
 TEMPLATE_CORE_BIN="/opt/cloudroom/cloudroom"
 TEMPLATE_CORE_INSTALL_DIR="/opt/cloudroom/install"
 STDB_DB="cloudroom"
 EOF
-  cat > /etc/cloudroom-selfhost/local.yml <<EOF
-allow_dir_pool: true
-lxd_cow_pool: default
-EOF
+  printf "%s\n" "lxd_cow_pool: cloudroom-btrfs" > /etc/cloudroom-selfhost/local.yml
   chmod 600 /etc/cloudroom-selfhost/self-update.conf
 
   /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom
@@ -88,13 +116,56 @@ EOF
 '
 
 lxc file push "$E2E_DIR/blackbox-e2e.py" "${CLIENT_CT}/opt/cloudroom/blackbox-e2e.py" --mode 0755
-lxc file push "$REPO_ROOT/ops/action-graph.sh" "${CLIENT_CT}/opt/cloudroom/action-graph.sh" --mode 0755
-lxc file push "$REPO_ROOT/ops/consolidate-to-stdb.sh" "${CLIENT_CT}/opt/cloudroom/consolidate-to-stdb.sh" --mode 0755
+lxc file push "$REPO_ROOT/ops/host/action-graph.sh" "${CLIENT_CT}/opt/cloudroom/action-graph.sh" --mode 0755
+lxc file push "$REPO_ROOT/ops/migrate/consolidate-to-stdb.sh" "${CLIENT_CT}/opt/cloudroom/consolidate-to-stdb.sh" --mode 0755
+
+lxc exec "$SERVER_CT" -- bash -euo pipefail -c "
+  rm -rf '$E2E_SSH_DIR'
+  mkdir -p '$E2E_SSH_DIR' /run/sshd
+  chmod 700 '$E2E_SSH_DIR'
+  ssh-keygen -q -t ed25519 -N '' -f '$E2E_SSH_DIR/host_key'
+  ssh-keygen -q -t ed25519 -N '' -f '$E2E_SSH_DIR/client_key'
+  cp '$E2E_SSH_DIR/client_key.pub' '$E2E_SSH_DIR/authorized_keys'
+  chmod 600 '$E2E_SSH_DIR/authorized_keys'
+  /usr/sbin/sshd -f /dev/null -p 2222 \
+    -h '$E2E_SSH_DIR/host_key' \
+    -o PidFile='$E2E_SSH_DIR/sshd.pid' \
+    -o AuthorizedKeysFile='$E2E_SSH_DIR/authorized_keys' \
+    -o PermitRootLogin=prohibit-password \
+    -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no \
+    -o UsePAM=no
+"
+CLIENT_KEY_PRIV=$(lxc exec "$SERVER_CT" -- cat "$E2E_SSH_DIR/client_key")
+SERVER_HOST_PUB=$(lxc exec "$SERVER_CT" -- cat "$E2E_SSH_DIR/host_key.pub")
+lxc exec "$CLIENT_CT" -- env \
+  SERVER_IP="$SERVER_IP" \
+  CLIENT_KEY_PRIV="$CLIENT_KEY_PRIV" \
+  SERVER_HOST_PUB="$SERVER_HOST_PUB" \
+  bash -euo pipefail -c "
+  rm -rf '$E2E_SSH_DIR'
+  mkdir -p '$E2E_SSH_DIR' /root/.ssh
+  chmod 700 '$E2E_SSH_DIR' /root/.ssh
+  printf '%s\n' \"\$CLIENT_KEY_PRIV\" > '$E2E_SSH_DIR/id_ed25519'
+  chmod 600 '$E2E_SSH_DIR/id_ed25519'
+  printf '[%s]:2222 %s\n' \"\$SERVER_IP\" \"\$SERVER_HOST_PUB\" > '$E2E_SSH_DIR/known_hosts'
+  cat > /root/.ssh/config <<EOF
+Host cr-e2e-core
+  HostName \${SERVER_IP}
+  Port 2222
+  User root
+  IdentityFile $E2E_SSH_DIR/id_ed25519
+  UserKnownHostsFile $E2E_SSH_DIR/known_hosts
+  IdentitiesOnly yes
+EOF
+  chmod 600 /root/.ssh/config
+"
 
 echo "=== Running E2E: ${CLIENT_CT} -> http://${SERVER_IP}:9860 (${SERVER_CT}) ==="
 lxc exec "$CLIENT_CT" -- env \
   E2E_SERVER_URL="http://${SERVER_IP}:9860" \
   E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+  E2E_CORE_SSH_TARGET="cr-e2e-core" \
   python3 /opt/cloudroom/blackbox-e2e.py
 
 echo ""

@@ -33,7 +33,6 @@
       CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID={{ initial_identity.stdout.split()[0] }}
       CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN={{ initial_identity.stdout.split()[1] }}
       CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN={{ initial_identity.stdout.split()[2] }}
-      CLOUDROOM_SANDBOX_TEMPLATE={{ legacy_sandbox_template }}
       CLOUDROOM_SANDBOX_PROFILES={{ lxd_profile }}
       CLOUDROOM_TELEMETRY=false
   diff: false

@@ -2,20 +2,20 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LxcError {
-    #[error("LXC API error ({status}): {message}")]
+    #[error("LXD API error ({status}): {message}")]
     Api {
         message: String,
         status: u16,
         error_code: Option<i64>,
     },
 
-    #[error("LXC/Incus API request timed out: {0}")]
+    #[error("LXD API request timed out: {0}")]
     Timeout(String),
 
-    #[error("LXC configuration error: {0}")]
+    #[error("LXD configuration error: {0}")]
     Config(String),
 
-    #[error("No Incus or LXD Unix socket found (checked: {checked}). Set CLOUDROOM_LXC_SOCKET to override.")]
+    #[error("No LXD Unix socket found (checked: {checked}). Set CLOUDROOM_LXC_SOCKET to override.")]
     NoSocket { checked: String },
 
     #[error("Invalid input: {0}")]

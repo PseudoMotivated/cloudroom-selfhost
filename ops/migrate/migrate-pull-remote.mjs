@@ -15,7 +15,7 @@ function parseArgs(argv) {
     } else if (a === "--out" && argv[i + 1]) {
       outDir = path.resolve(argv[++i]);
     } else if (a === "-h" || a === "--help") {
-      console.log("Usage: node ops/migrate-pull-remote.mjs [--db PATH] [--out DIR]");
+      console.log("Usage: node ops/migrate/migrate-pull-remote.mjs [--db PATH] [--out DIR]");
       process.exit(0);
     }
   }

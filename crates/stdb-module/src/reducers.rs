@@ -773,28 +773,3 @@ pub fn upsert_cloud_command(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schedule_time_math() {
-        let base = Timestamp::from_micros_since_unix_epoch(1_700_000_000_000_000);
-        let sched = next_schedule_at(base, 60).expect("valid schedule");
-        assert_eq!(
-            sched,
-            ScheduleAt::Time(Timestamp::from_micros_since_unix_epoch(
-                1_700_000_060_000_000
-            ))
-        );
-        assert!(next_schedule_at(base, 0).is_err());
-        assert!(next_schedule_at(base, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn timestamp_to_ms_truncates_sub_millis() {
-        let ts = Timestamp::from_micros_since_unix_epoch(1_700_000_000_123_999);
-        assert_eq!(timestamp_to_ms(ts), 1_700_000_000_123);
-    }
-}

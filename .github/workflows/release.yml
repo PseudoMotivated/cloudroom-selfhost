@@ -47,7 +47,7 @@ jobs:
       - name: Build patched GUI and assemble the appliance release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ops/package-release.sh dist
+        run: bash ops/release/package-release.sh dist
 
       - name: Publish GitHub Release
         env:

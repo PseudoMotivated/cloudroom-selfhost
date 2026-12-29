@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 def now_ms() -> int:
@@ -47,30 +48,108 @@ def norm_status(st: Any) -> str:
         return s
     return "idle"
 
-def table_cols(conn: sqlite3.Connection, table: str) -> list[str]:
-    return [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+def table_cols(conn: sqlite3.Connection, table: str, schema: str = "main") -> list[str]:
+    return [r[1] for r in conn.execute(f'PRAGMA {schema}.table_info("{table}")')]
 
-def copy_sqlite_table(dst: sqlite3.Connection, src_alias: str, table: str, *, normalize_thread_status: bool = False) -> int:
-    dst_cols = table_cols(dst, table)
-    src_cols = [r[1] for r in dst.execute(f'PRAGMA {src_alias}.table_info("{table}")')]
-    common = [c for c in dst_cols if c in src_cols]
+def common_columns(dst: sqlite3.Connection, table: str, source_table: str) -> list[str]:
+    src_cols = set(table_cols(dst, source_table, "overkill"))
+    return [c for c in table_cols(dst, table) if c in src_cols]
+
+def copy_sqlite_table(dst: sqlite3.Connection, table: str, source_table: str | None = None) -> int:
+    source_table = source_table or table
+    common = common_columns(dst, table, source_table)
     if not common:
         return 0
-    before = dst.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
     col_list = ", ".join(f'"{c}"' for c in common)
-    if normalize_thread_status and "status" in common:
-        sel_parts = [
-            "CASE WHEN status IN ('active','starting','stopping','running','pending') THEN 'idle' ELSE status END"
-            if c == "status"
-            else f'"{c}"'
-            for c in common
-        ]
-        sel_list = ", ".join(sel_parts)
-    else:
-        sel_list = col_list
-    dst.execute(f'INSERT OR IGNORE INTO "{table}" ({col_list}) SELECT {sel_list} FROM {src_alias}."{table}"')
-    after = dst.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-    return after - before
+    return dst.execute(
+        f'INSERT OR IGNORE INTO main."{table}" ({col_list}) '
+        f'SELECT {col_list} FROM overkill."{source_table}"'
+    ).rowcount
+
+def merge_sections(dst: sqlite3.Connection, rem: sqlite3.Connection, cur_now: int) -> dict[str, str]:
+    section_tables = ("thread_sections", "sections")
+    target_table = next((t for t in section_tables if table_cols(dst, t)), None)
+    if target_table is None:
+        return {}
+    source_table = next((t for t in section_tables if table_cols(dst, t, "overkill")), None)
+    names_by_source_id = {}
+    if source_table is not None:
+        added = copy_sqlite_table(dst, target_table, source_table)
+        names_by_source_id.update(dst.execute(f'SELECT id, name FROM overkill."{source_table}"'))
+        print(f"  overkill.{source_table}: +{added}")
+
+    if table_cols(rem, "remote_sections"):
+        added = 0
+        for sid, raw in rem.execute("SELECT id, json FROM remote_sections"):
+            section = json.loads(raw)
+            name = section.get("name")
+            created = as_int(section.get("createdAt"), cur_now)
+            updated = as_int(section.get("updatedAt"), created)
+            added += dst.execute(
+                f'INSERT OR IGNORE INTO main."{target_table}" (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)',
+                (sid, name, created, updated),
+            ).rowcount
+            names_by_source_id.setdefault(sid, name)
+        print(f"  remote.sections: +{added}")
+
+    names_by_id = dict(dst.execute(f'SELECT id, name FROM main."{target_table}"'))
+    ids_by_name = {name: sid for sid, name in names_by_id.items()}
+    section_ids = {sid: sid for sid in names_by_id}
+    for sid, name in names_by_source_id.items():
+        if sid not in section_ids and name in ids_by_name:
+            section_ids[sid] = ids_by_name[name]
+    return section_ids
+
+def ensure_remote_project(
+    dst: sqlite3.Connection, origin: str, pid: str, created: int, updated: int,
+) -> None:
+    if dst.execute("SELECT 1 FROM main.projects WHERE id = ?", (pid,)).fetchone() is None:
+        print(f"  WARN {origin}: orphaned project_id={pid!r}; creating a project placeholder", file=sys.stderr)
+        dst.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (pid, pid, created, updated),
+        )
+
+def order_threads(
+    dst: sqlite3.Connection, pending: dict[str, dict[str, Any]], section_ids: dict[str, str],
+) -> list[str]:
+    projects = {row[0] for row in dst.execute("SELECT id FROM main.projects")}
+    environments = {row[0] for row in dst.execute("SELECT id FROM main.environments")}
+    existing_threads = {row[0] for row in dst.execute("SELECT id FROM main.threads")}
+    known_threads = existing_threads | pending.keys()
+    parents = TopologicalSorter()
+    orphaned_projects = False
+
+    for tid, thread in pending.items():
+        if thread.get("project_id") not in projects:
+            print(f"  ERROR thread {tid!r}: orphaned project_id={thread.get('project_id')!r}", file=sys.stderr)
+            orphaned_projects = True
+        for column, known_ids in (
+            ("environment_id", environments),
+            ("section_id", section_ids),
+            ("parent_thread_id", known_threads),
+            ("source_thread_id", known_threads),
+        ):
+            ref = thread.get(column)
+            if ref is not None and ref not in known_ids:
+                print(f"  WARN thread {tid!r}: orphaned {column}={ref!r}; clearing reference", file=sys.stderr)
+                thread[column] = None
+        if thread.get("section_id") is not None:
+            thread["section_id"] = section_ids[thread["section_id"]]
+
+        parent = thread.get("parent_thread_id")
+        if parent in pending:
+            parents.add(tid, parent)
+        else:
+            parents.add(tid)
+
+    if orphaned_projects:
+        sys.exit("Migration aborted because snapshot threads reference missing projects")
+    try:
+        return list(parents.static_order())
+    except CycleError as exc:
+        cycle = " -> ".join(exc.args[1])
+        sys.exit(f"Migration aborted because parent_thread_id contains a cycle: {cycle}")
 
 def main() -> None:
     if len(sys.argv) != 4:
@@ -86,37 +165,18 @@ def main() -> None:
     dst = sqlite3.connect(target_db)
     dst.execute("PRAGMA journal_mode = WAL")
     dst.execute("PRAGMA synchronous = NORMAL")
-    dst.execute("PRAGMA foreign_keys = OFF")
+    dst.execute("PRAGMA foreign_keys = ON")
 
     cur_now = now_ms()
 
-    print("\n=== Merging Source host snapshot ===")
+    print("\n=== Merging Source host snapshot and remote staging ===")
     dst.execute("ATTACH DATABASE ? AS overkill", (source_db,))
-    dst.execute("BEGIN IMMEDIATE")
-    overkill_tables = [
-        ("hosts", False),
-        ("projects", False),
-        ("project_sources", False),
-        ("environments", False),
-        ("threads", True),
-        ("events", False),
-        ("thread_tabs", False),
-        ("thread_conversation_outlines", False),
-        ("thread_custom_instructions", False),
-        ("prompt_history_entries", False),
-        ("retained_event_outputs", False),
-        ("thread_search_segments", False),
-    ]
-    for tbl, norm in overkill_tables:
-        added = copy_sqlite_table(dst, "overkill", tbl, normalize_thread_status=norm)
-        print(f"  overkill.{tbl}: +{added}")
-    dst.execute("COMMIT")
-    dst.execute("DETACH DATABASE overkill")
-
-    print("\n=== Merging remote machines (remote-staging.db) ===")
     rem = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True)
-
     dst.execute("BEGIN IMMEDIATE")
+    dst.execute("PRAGMA defer_foreign_keys = ON")
+    for tbl in ("hosts", "projects", "project_sources", "environments"):
+        added = copy_sqlite_table(dst, tbl)
+        print(f"  overkill.{tbl}: +{added}")
 
     hosts_added = 0
     for source_handle, hid, raw in rem.execute("SELECT source_handle, id, json FROM remote_hosts"):
@@ -218,10 +278,7 @@ def main() -> None:
         hid = e.get("hostId") or f"host_migrated_{source_handle}"
         created = as_int(e.get("createdAt"), cur_now)
         updated = as_int(e.get("updatedAt"), created)
-        dst.execute(
-            "INSERT OR IGNORE INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (pid, pid, created, updated),
-        )
+        ensure_remote_project(dst, f"remote environment {eid!r}", pid, created, updated)
         dst.execute(
             "INSERT OR IGNORE INTO hosts (id, name, type, created_at, updated_at) VALUES (?, ?, 'persistent', ?, ?)",
             (hid, f"migrated-{source_handle}", created, updated),
@@ -262,90 +319,105 @@ def main() -> None:
         envs_added += res.rowcount
     print(f"  remote.environments: +{envs_added}")
 
-    threads_added = 0
-    thread_env_map: dict[str, str | None] = {}
-    remote_thread_titles: list[tuple[str, str, int, int]] = []
-    for source_handle, tid, raw in rem.execute("SELECT source_handle, id, json FROM remote_threads"):
+    section_ids = merge_sections(dst, rem, cur_now)
+    thread_env_map = dict(dst.execute("SELECT id, environment_id FROM main.threads"))
+    pending: dict[str, dict[str, Any]] = {}
+    local_cols = common_columns(dst, "threads", "threads")
+    if local_cols:
+        col_list = ", ".join(f'"{c}"' for c in local_cols)
+        for values in dst.execute(f'SELECT {col_list} FROM overkill.threads'):
+            thread = dict(zip(local_cols, values))
+            tid = thread["id"]
+            if tid in thread_env_map:
+                continue
+            if thread.get("status") in ("active", "starting", "stopping", "running", "pending"):
+                thread["status"] = "idle"
+            pending[tid] = thread
+
+    snapshot_ids = set(pending)
+    for tid, raw in rem.execute("SELECT id, json FROM remote_threads"):
+        if tid in thread_env_map or tid in pending:
+            continue
         t = json.loads(raw)
         pid = t.get("projectId") or "proj_personal"
-        eid = t.get("environmentId")
         created = as_int(t.get("createdAt"), cur_now)
         updated = as_int(t.get("updatedAt"), created)
-        latest_attn = as_int(t.get("latestAttentionAt"), updated)
         purpose = t.get("purpose")
         purpose_str = json.dumps(purpose, separators=(",", ":")) if isinstance(purpose, (dict, list)) else purpose
         startup_ctx = t.get("startupContext")
         startup_str = json.dumps(startup_ctx, separators=(",", ":")) if isinstance(startup_ctx, (dict, list)) else startup_ctx
 
-        dst.execute(
-            "INSERT OR IGNORE INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (pid, pid, created, updated),
-        )
+        ensure_remote_project(dst, f"remote thread {tid!r}", pid, created, updated)
+        pending[tid] = {
+            "id": tid,
+            "project_id": pid,
+            "environment_id": t.get("environmentId"),
+            "provider_id": t.get("providerId") or "claude-code",
+            "model_override": t.get("modelOverride"),
+            "reasoning_level_override": t.get("reasoningLevelOverride"),
+            "title": t.get("title"),
+            "title_fallback": t.get("titleFallback"),
+            "status": norm_status(t.get("status")),
+            "parent_thread_id": t.get("parentThreadId"),
+            "archived_at": as_int(t.get("archivedAt")),
+            "pinned_at": as_int(t.get("pinnedAt")),
+            "pin_sort_key": t.get("pinSortKey"),
+            "deleted_at": as_int(t.get("deletedAt")),
+            "last_read_at": as_int(t.get("lastReadAt")),
+            "latest_attention_at": as_int(t.get("latestAttentionAt"), updated),
+            "created_at": created,
+            "updated_at": updated,
+            "source_thread_id": t.get("sourceThreadId"),
+            "origin_kind": t.get("originKind"),
+            "section_id": t.get("sectionId"),
+            "origin_plugin_id": t.get("originPluginId"),
+            "visibility": t.get("visibility") or "visible",
+            "startup_context": startup_str,
+            "storage_deleted_at": as_int(t.get("storageDeletedAt")),
+            "execution_target": t.get("executionTarget") or "local",
+            "purpose": purpose_str,
+            "last_activity_at": as_int(t.get("lastActivityAt"), updated),
+            "last_turn_model": t.get("lastTurnModel"),
+            "last_turn_reasoning_level": t.get("lastTurnReasoningLevel"),
+            "last_sender_thread_id": t.get("lastSenderThreadId"),
+            "service_tier_override": t.get("serviceTierOverride"),
+        }
 
+    snapshot_added = 0
+    remote_added = 0
+    remote_thread_titles: list[tuple[str, str, int, int]] = []
+    for tid in order_threads(dst, pending, section_ids):
+        thread = pending[tid]
+        columns = ", ".join(f'"{c}"' for c in thread)
+        placeholders = ", ".join("?" for _ in thread)
         res = dst.execute(
-            """
-            INSERT OR IGNORE INTO threads (
-              id, project_id, environment_id, provider_id,
-              model_override, reasoning_level_override,
-              title, title_fallback, status, parent_thread_id,
-              archived_at, pinned_at, pin_sort_key, deleted_at,
-              last_read_at, latest_attention_at, created_at, updated_at,
-              source_thread_id, origin_kind, section_id, origin_plugin_id,
-              visibility, startup_context, storage_deleted_at,
-              execution_target, purpose, last_activity_at,
-              last_turn_model, last_turn_reasoning_level,
-              last_sender_thread_id, service_tier_override
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                tid,
-                pid,
-                eid,
-                t.get("providerId") or "claude-code",
-                t.get("modelOverride"),
-                t.get("reasoningLevelOverride"),
-                t.get("title"),
-                t.get("titleFallback"),
-                norm_status(t.get("status")),
-                t.get("parentThreadId"),
-                as_int(t.get("archivedAt")),
-                as_int(t.get("pinnedAt")),
-                t.get("pinSortKey"),
-                as_int(t.get("deletedAt")),
-                as_int(t.get("lastReadAt")),
-                latest_attn,
-                created,
-                updated,
-                t.get("sourceThreadId"),
-                t.get("originKind"),
-                None,
-                t.get("originPluginId"),
-                t.get("visibility") or "visible",
-                startup_str,
-                as_int(t.get("storageDeletedAt")),
-                t.get("executionTarget") or "local",
-                purpose_str,
-                as_int(t.get("lastActivityAt"), updated),
-                t.get("lastTurnModel"),
-                t.get("lastTurnReasoningLevel"),
-                t.get("lastSenderThreadId"),
-                t.get("serviceTierOverride"),
-            ),
+            f"INSERT OR IGNORE INTO main.threads ({columns}) VALUES ({placeholders})",
+            tuple(thread.values()),
         )
-        if res.rowcount > 0:
-            threads_added += 1
-            title_txt = (t.get("title") or t.get("titleFallback") or "").strip()
+        if not res.rowcount:
+            sys.exit(f"Migration aborted because thread {tid!r} could not be inserted")
+        thread_env_map[tid] = thread.get("environment_id")
+        if tid in snapshot_ids:
+            snapshot_added += 1
+        else:
+            remote_added += 1
+            title_txt = (thread["title"] or thread["title_fallback"] or "").strip()
             if title_txt:
-                remote_thread_titles.append((tid, title_txt, created, updated))
-        thread_env_map[tid] = eid
-    print(f"  remote.threads: +{threads_added}")
+                remote_thread_titles.append((tid, title_txt, thread["created_at"], thread["updated_at"]))
+    print(f"  overkill.threads: +{snapshot_added}")
+    print(f"  remote.threads: +{remote_added}")
 
-    dst.execute("UPDATE threads SET environment_id = NULL WHERE environment_id IS NOT NULL AND environment_id NOT IN (SELECT id FROM environments)")
-    dst.execute("UPDATE threads SET parent_thread_id = NULL WHERE parent_thread_id IS NOT NULL AND parent_thread_id NOT IN (SELECT id FROM threads)")
-    dst.execute("UPDATE threads SET source_thread_id = NULL WHERE source_thread_id IS NOT NULL AND source_thread_id NOT IN (SELECT id FROM threads)")
-
-    valid_envs = {r[0] for r in dst.execute("SELECT id FROM environments")}
-    valid_threads = {r[0] for r in dst.execute("SELECT id FROM threads")}
+    for tbl in (
+        "events",
+        "thread_tabs",
+        "thread_conversation_outlines",
+        "thread_custom_instructions",
+        "prompt_history_entries",
+        "retained_event_outputs",
+        "thread_search_segments",
+    ):
+        added = copy_sqlite_table(dst, tbl)
+        print(f"  overkill.{tbl}: +{added}")
 
     events_added = 0
     batch = []
@@ -358,7 +430,7 @@ def main() -> None:
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     for eid, tid, seq, raw in rem.execute("SELECT id, thread_id, seq, json FROM remote_events"):
-        if tid not in valid_threads:
+        if tid not in thread_env_map:
             continue
         e = json.loads(raw)
         scope = e.get("scope") or {}
@@ -376,14 +448,11 @@ def main() -> None:
         item_kind = item_obj.get("type") if item_obj else None
         parent_tc = data_obj.get("parentToolCallId") or (item_obj.get("parentToolCallId") if item_obj else None)
         prov_tid = data_obj.get("providerThreadId")
-        ev_env = thread_env_map.get(tid)
-        if ev_env not in valid_envs:
-            ev_env = None
         created_at = as_int(e.get("createdAt"), cur_now)
         batch.append((
             eid,
             tid,
-            ev_env,
+            thread_env_map[tid],
             scope_kind,
             turn_id,
             prov_tid,
@@ -420,10 +489,6 @@ def main() -> None:
         segs_added += r.rowcount
     print(f"  remote.search_segments (titles): +{segs_added}")
 
-    dst.execute("COMMIT")
-    rem.close()
-
-    dst.execute("PRAGMA foreign_keys = ON")
     ic = dst.execute("PRAGMA integrity_check").fetchall()
     fk = dst.execute("PRAGMA foreign_key_check").fetchall()
     print("\n=== Verification ===")
@@ -434,6 +499,10 @@ def main() -> None:
         sys.exit(1)
     if ic != [("ok",)]:
         sys.exit(1)
+
+    dst.execute("COMMIT")
+    dst.execute("DETACH DATABASE overkill")
+    rem.close()
 
     print("\n=== Final cloudroom-server DB Totals ===")
     for tbl in ("hosts", "projects", "environments", "threads", "events", "thread_search_segments"):

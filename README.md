@@ -9,7 +9,7 @@ Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudro
 - **`crates/lxc-driver`** — LXD Unix-socket client for copy-on-write sandbox cloning, loopback port proxies, and container lifecycle management.
 - **`crates/protocol`** — Shared domain types and closed state machines compiled into both the WASM module and the bridge.
 - **`infra/`** — Declarative Ansible playbooks (`host.yml`, `server.yml`, `release-manifest.yml`), systemd units, and templates for the outer `cloudroom-server` appliance, persistent `cloudroom-data` volume, and day-2 convergence.
-- **`ops/`** — Host bootstrap wrapper, LXD bridge/ACL setup, sandbox template builder, atomic self-update, Tailscale caller-proof proxy, read-only SQLite migration tools, release packaging, upstream patch check, and comment ratchet lint.
+- **`ops/`** — Lifecycle-grouped tooling: `ops/host/` (host bootstrap, self-update CLI/shim, Tailscale caller-proof proxy, action graph), `ops/sandbox/` (LXD bridge/ACL setup, template builder, harness installer), `ops/release/` (builds, release packaging/staging, upstream drift check, comment lint), and `ops/migrate/` (read-only SQLite migration and consolidation).
 - **`patches/gui-selfhost-bootstrap.patch`** — Three-file patch for upstream `davidondrej/cloudroom` `gui/` enabling self-hosted bootstrap and headless Codex device-code login (`core/` has zero diff).
 - **`plugin/`** — Optional Cloudroom plugin mirroring local projects, threads, and events into SpacetimeDB.
 - **`isnad/`** — Append-only architecture decision register (`isnad/entries/`) and living index ([isnad/index/INDEX.md](isnad/index/INDEX.md)).
@@ -20,8 +20,8 @@ Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudro
 Requires Ubuntu 24.04 x86-64 with Ansible Core and LXD 5.21+ initialized with a `btrfs` or `zfs` pool (`core.https_address` unset).
 
 ```bash
-bash ops/bootstrap-host.sh --dry-run
-bash ops/bootstrap-host.sh --release vX.Y.Z
+bash ops/host/bootstrap-host.sh --dry-run
+bash ops/host/bootstrap-host.sh --release vX.Y.Z
 ```
 
 Sign in to Tailscale inside the appliance once after install (with MagicDNS and HTTPS enabled on your tailnet):
@@ -57,15 +57,15 @@ lxc start cloudroom-server
 
 # Restore onto a replacement host
 lxc storage volume import "$POOL" cloudroom-data.tar.gz
-bash ops/bootstrap-host.sh --release vX.Y.Z -e "host_storage_pool=$POOL"
+bash ops/host/bootstrap-host.sh --release vX.Y.Z -e "host_storage_pool=$POOL"
 ```
 
 Read-only migration from existing Cloudroom machines:
 
 ```bash
-node ops/migrate-pull-remote.mjs --db ~/.gui-cloudroom/cloudroom.db --out ./migrate-staging
-python3 ops/migrate-merge-sqlite.py /var/lib/cloudroom-gui/cloudroom.db ./local-backup.db ./migrate-staging/remote-staging.db
-bash ops/consolidate-to-stdb.sh --db /var/lib/cloudroom-gui/cloudroom.db --batch-size 50 --limit-events 500
+node ops/migrate/migrate-pull-remote.mjs --db ~/.gui-cloudroom/cloudroom.db --out ./migrate-staging
+python3 ops/migrate/migrate-merge-sqlite.py /var/lib/cloudroom-gui/cloudroom.db ./local-backup.db ./migrate-staging/remote-staging.db
+bash ops/migrate/consolidate-to-stdb.sh --db /var/lib/cloudroom-gui/cloudroom.db --batch-size 50 --limit-events 500
 ```
 
 ## Security
@@ -87,8 +87,8 @@ Verify changes using the real LXD black-box E2E suites and static checks:
 ```bash
 bash e2e/run-lxd-blackbox-e2e.sh
 bash e2e/run-appliance-blackbox-e2e.sh ./dist <outer-lxd-pool>
-bash ops/upstream-check.sh
-python3 ops/comment-lint.py --check
+bash ops/release/upstream-check.sh
+python3 ops/release/comment-lint.py --check
 python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
 ```
 
@@ -98,8 +98,8 @@ python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
 
 ```bash
 git checkout ui-custom
-bash ops/ui-patches.sh apply /path/to/cloudroom
-bash ops/ui-patches.sh export /path/to/cloudroom 01-my-change
+bash ops/release/ui-patches.sh apply /path/to/cloudroom
+bash ops/release/ui-patches.sh export /path/to/cloudroom 01-my-change
 ```
 
 ## Architecture Decisions

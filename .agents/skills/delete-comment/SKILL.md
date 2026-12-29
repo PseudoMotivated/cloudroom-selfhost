@@ -11,7 +11,7 @@ Eliminate code comments without losing real architectural decisions or hiding ha
 
 1. **Inventory comments in scope:**
    ```bash
-   python3 ops/comment-lint.py --report [PATH ...]
+   python3 ops/release/comment-lint.py --report [PATH ...]
    ```
 
 2. **Inspect every comment in context and assign exactly one category:**
@@ -40,8 +40,8 @@ Eliminate code comments without losing real architectural decisions or hiding ha
 
 4. **Ratchet down the baseline and verify:**
    ```bash
-   python3 ops/comment-lint.py --update
-   python3 ops/comment-lint.py --check
+   python3 ops/release/comment-lint.py --update
+   python3 ops/release/comment-lint.py --check
    python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
    ```
    Never raise `.comment-ratchet.json` ceilings.
