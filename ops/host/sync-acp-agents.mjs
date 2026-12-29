@@ -48,7 +48,6 @@ function request(path, { method = "GET", token, body } = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) {
-    headers["X-Room-Caller-Token"] = token;
     headers["X-Cloudroom-Caller"] = token;
   }
   return fetch(`${guiUrl}${path}`, {

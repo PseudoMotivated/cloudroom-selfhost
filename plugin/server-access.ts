@@ -50,6 +50,26 @@ export async function lxdAvailability(getClient: GetBridgeClient): Promise<LxdAv
   }
 }
 
+function unwrapLaunchKey(rawKey: string): string {
+  if (rawKey.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(rawKey);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === "string" &&
+        typeof parsed[1] === "string" &&
+        parsed[1].trim().length > 0
+      ) {
+        return parsed[1];
+      }
+    } catch {
+      return rawKey;
+    }
+  }
+  return rawKey;
+}
+
 export function registerLxdServerAccess(
   room: { log: { debug(msg: string): void }; experimental_serverAccess?: ExperimentalServerAccess },
   getClient: GetBridgeClient,
@@ -68,11 +88,15 @@ export function registerLxdServerAccess(
       signal.throwIfAborted();
       const client = await requireLxdClient(getClient);
       signal.throwIfAborted();
-      return client.mintMachineGrant({ key, hostId });
+      return client.mintMachineGrant({ key: unwrapLaunchKey(key), hostId });
     },
     async release({ key, hostId, grantId }) {
       const client = await requireLxdClient(getClient);
-      const result = await client.revokeMachineGrant({ key, hostId, grantId: grantId ?? null });
+      const result = await client.revokeMachineGrant({
+        key: unwrapLaunchKey(key),
+        hostId,
+        grantId: grantId ?? null,
+      });
       if (!result.ok) throw new Error("The bridge could not revoke the LXD sandbox grant.");
     },
   });

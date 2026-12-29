@@ -19,18 +19,32 @@ pub fn machine_sandbox_name(launch_key: &str) -> String {
     format!("room-mach-{}", &hash[..16])
 }
 
+fn unwrap_launch_key(raw: &str) -> String {
+    if raw.starts_with('[')
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw)
+        && items.len() == 2
+        && items[0].is_string()
+        && let Some(inner) = items[1].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return inner.to_owned();
+    }
+    raw.to_owned()
+}
+
 async fn resolve_machine_record(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<Option<SandboxMachineRecord>, String> {
-    if let Some(key) = non_empty_str(body.get("key"))
-        && let Some(rec) = state
+    if let Some(raw_key) = non_empty_str(body.get("key")) {
+        let key = unwrap_launch_key(&raw_key);
+        if let Some(rec) = state
             .store
             .get_sandbox_machine(&key)
             .await
             .map_err(|e| e.to_string())?
-    {
-        return Ok(Some(rec));
+        {
+            return Ok(Some(rec));
+        }
     }
     if let Some(host_id) = non_empty_str(body.get("hostId"))
         && let Some(rec) = state
@@ -70,9 +84,10 @@ async fn handle_allocate(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(key) = non_empty_str(body.get("key")) else {
+    let Some(raw_key) = non_empty_str(body.get("key")) else {
         return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
     };
+    let key = unwrap_launch_key(&raw_key);
     let gate_port = state.config.machine_gate_port;
     if gate_port == 0 {
         return Ok((
@@ -278,9 +293,10 @@ async fn handle_mint_grant(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(key) = non_empty_str(body.get("key")) else {
+    let Some(raw_key) = non_empty_str(body.get("key")) else {
         return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
     };
+    let key = unwrap_launch_key(&raw_key);
     let Some(host_id) = non_empty_str(body.get("hostId")) else {
         return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing hostId." })));
     };
@@ -439,9 +455,10 @@ async fn handle_reconcile_cleanup(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(key) = non_empty_str(body.get("key")) else {
+    let Some(raw_key) = non_empty_str(body.get("key")) else {
         return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
     };
+    let key = unwrap_launch_key(&raw_key);
     let lock = wake_lock_for(state, &format!("machine:{key}")).await;
     let _guard = lock.lock().await;
     let deterministic = machine_sandbox_name(&key);

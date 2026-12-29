@@ -738,11 +738,12 @@ def main() -> None:
         )
         expect(code == 200 and ls_stdin["stdout"].strip() == "", f"leaked stdin file: {ls_stdin}")
 
+        lock_key = json.dumps(["stdb-sync", key])
         code, grant, raw = req(
             "POST",
             "/api/desktop/machines",
             headers=auth,
-            body={"action": "mintGrant", "key": key, "hostId": host_id},
+            body={"action": "mintGrant", "key": lock_key, "hostId": host_id},
         )
         expect(code == 200 and grant["id"] == host_id, f"mintGrant failed ({code}): {raw}")
         expect(grant["serverUrl"] == f"http://127.0.0.1:{gate_port}", f"bad grant serverUrl: {grant}")
@@ -803,7 +804,7 @@ print(hit("GET", "/internal/../internal/hosts/enroll-key", {"x-room-connect-mach
         )
         expect(code == 200 and resm["ok"] is True and resm["lifecycle"] == "running", f"resume failed ({code}): {raw}")
 
-        code, rev, raw = req("POST", "/api/desktop/machines", headers=auth, body={"action": "revokeGrant", "key": key, "hostId": host_id})
+        code, rev, raw = req("POST", "/api/desktop/machines", headers=auth, body={"action": "revokeGrant", "key": lock_key, "hostId": host_id})
         expect(code == 200 and rev["ok"] is True, f"revokeGrant failed ({code}): {raw}")
 
         code, after_rev, raw = req(
