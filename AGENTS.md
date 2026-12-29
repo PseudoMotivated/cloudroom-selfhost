@@ -4,6 +4,9 @@ Audience: omnimaths. State invariants, contracts, and failure modes directly; om
 
 ## Architecture & Invariants
 
+![Modularity standard: cohesive domain modules (GOOD) vs. tangled monolith (BAD)](assets/modularity-good-bad.jpg)
+
+- **Modularity (`assets/modularity-good-bad.jpg`)**: group by domain, keep files cohesive (split before god-files form), keep dependencies acyclic (leaf storage/protocol crates, thin HTTP/CLI edges, zero single-impl trait indirection), and never bolt special-case hacks onto unrelated layers.
 - **Stateless bridge (`crates/stdb-bridge`)**: zero durable local state beyond identity bootstrap. All durable control-plane state lives in SpacetimeDB (`crates/stdb-module`, bound `127.0.0.1:3000`).
 - **Explicit state machines (`crates/protocol`)**: lifecycles (`SandboxLifecycle`, `DesiredSandboxState`), policies (`AutoDeletePolicy`, `ThreadAccessLevel`), reaper decisions (`ReaperAction`, `decide_reaper_action`), and self-update/template promotion (`UpdateSpec`, `TemplatePointer`, `TemplatePromotionPhase`, `TemplateRegistryState`) are closed Rust sum types with pure transitions.
 - **Declarative infra + ephemeral events (`infra/`)**: Ansible (`infra/host.yml` for outer `cloudroom-server` + `cloudroom-data` volume; `infra/server.yml` for nested LXD, service users, updater, systemd units) converges durable server config with `--check --diff`; `room-*` sandboxes and canary template promotions are pure ephemeral runtime events backed by `/var/lib/cloudroom-selfupdate/template-state.json`.
@@ -41,7 +44,7 @@ On violation, amend/rewrite before pushing; never patch forward.
 ## Ephemeral Sandbox Storage & Lifecycle
 
 - **CoW storage**: use `btrfs` or `zfs` (`ops/sandbox/setup-lxc-network.sh --cow-pool cloudroom-btrfs --root-size 20GiB`) so `lxc copy` is an O(1) subvolume clone storing only dirty deltas. `dir` pools duplicate the full rootfs per thread and lack quotas.
-- **Reaper (`crates/stdb-bridge/src/reaper.rs`)**: background loop (`CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS`, default `60`) + wake-time LRU eviction (`CLOUDROOM_SANDBOX_MAX_RUNNING`, default `6`):
+- **Reaper (`crates/stdb-bridge/src/reaper/`)**: background loop (`CLOUDROOM_SANDBOX_REAPER_INTERVAL_SECS`, default `60`) + wake-time LRU eviction (`CLOUDROOM_SANDBOX_MAX_RUNNING`, default `6`):
   1. `Running -> Stopped`: after `CLOUDROOM_SANDBOX_IDLE_SLEEP_SECS` (default `1800`; `0` disables) or LRU eviction. Always calls Core `POST /v1/drain {"hold": true}` first; skips and refreshes `updated_at_ms` if `drained: false` (active turn/report).
   2. `* -> Deleted`: when `idle_ms >= autoDeleteDays * 86_400_000` (from SpacetimeDB `settings.autoDeleteDays`). Drains if running, deletes LXD instance and `sandbox` row; SpacetimeDB `history_chunk` / `thread_event` remain intact for replay/re-clone.
 

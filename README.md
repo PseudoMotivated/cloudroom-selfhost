@@ -2,7 +2,11 @@
 
 Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudroom). Runs isolated per-thread LXD sandboxes backed by SpacetimeDB and exposes the web UI over Tailscale.
 
-## What's Inside
+## Architecture
+
+![Modularity standard: cohesive domain modules on the left, tangled monolith on the right](assets/modularity-good-bad.jpg)
+
+Each crate, directory, and module owns one boundary with explicit types and no cross-layer shortcuts:
 
 - **`crates/stdb-module`** — SpacetimeDB WebAssembly module (18 tables, scheduled loops, transactional state-machine reducers).
 - **`crates/stdb-bridge`** — Stateless HTTP server implementing Cloudroom's `/api/desktop/*`, `/api/core/*`, `/files/*`, and `/api/stdb/*` APIs, fail-closed sandbox machine gate (`127.0.0.1:39889`), outbox/reaper/spare workers, and typed self-update state CLI.
