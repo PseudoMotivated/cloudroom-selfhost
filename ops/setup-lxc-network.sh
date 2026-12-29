@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotently configure an isolated Incus/LXD bridge, ACL, and profile for Cloudroom sandboxes.
+# Idempotently configure an isolated LXD bridge, ACL, and profile for Cloudroom sandboxes.
 # Blocks container-to-container traffic and host/LAN RFC1918 traffic while
 # permitting outbound internet, bridge DNS, and control-plane callbacks on the bridge gateway.
 set -euo pipefail
@@ -17,6 +17,7 @@ CPU_LIMIT="4"
 PIDS_LIMIT="8192"
 BACKEND="lxd"
 DRY_RUN=0
+ACL_CONFIG=0
 
 usage() {
   cat <<'EOF'
@@ -35,6 +36,7 @@ Options:
   --memory LIMIT             Profile memory limit (default: 8GiB)
   --cpu LIMIT                Profile CPU limit (default: 4)
   --pids LIMIT               Profile process limit (default: 8192)
+  --acl-config              Print the desired ACL as YAML
   --dry-run                  Print commands without changing state
   -h, --help                 Show this help
 EOF
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
     --memory) MEMORY_LIMIT=${2:-}; shift 2 ;;
     --cpu) CPU_LIMIT=${2:-}; shift 2 ;;
     --pids) PIDS_LIMIT=${2:-}; shift 2 ;;
+    --acl-config) ACL_CONFIG=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown option: $1" ;;
@@ -69,19 +72,10 @@ command -v python3 >/dev/null || fail "python3 is required to compute ACL CIDR r
 
 detect_cli() {
   case "$BACKEND" in
-    incus) command -v incus >/dev/null || fail "incus CLI not found"; echo incus ;;
-    lxd)   command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
-    auto)
-      if command -v incus >/dev/null; then echo incus
-      elif command -v lxc >/dev/null; then echo lxc
-      else fail "neither incus nor lxc (LXD) CLI found"
-      fi
-      ;;
-    *) fail "invalid --backend: $BACKEND (expected auto, incus, or lxd)" ;;
+    lxd) command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
+    *) fail "invalid --backend: $BACKEND (only lxd is supported)" ;;
   esac
 }
-
-CLI=$(detect_cli)
 
 run() {
   if [ "$DRY_RUN" = 1 ]; then
@@ -152,72 +146,6 @@ print(f"{gw}|{net}|{','.join(str(c) for c in blocked)}|{tcp_block}|{udp_block}")
 PY
 )
 
-if [ -n "$COW_POOL" ]; then
-  POOL="$COW_POOL"
-  if [ "$DRY_RUN" = 0 ] && ! $CLI storage show "$POOL" >/dev/null 2>&1; then
-    BTRFS_SRC="/var/lib/cloudroom-lxd-btrfs"
-    FS_TYPE=$(df -T /var/lib 2>/dev/null | awk 'NR==2 {print $2}')
-    if [ "$FS_TYPE" = "btrfs" ]; then
-      run mkdir -p "$BTRFS_SRC"
-      run "$CLI" storage create "$POOL" btrfs source="$BTRFS_SRC"
-    else
-      run "$CLI" storage create "$POOL" btrfs
-    fi
-  elif [ "$DRY_RUN" = 1 ]; then
-    run "$CLI" storage create "$POOL" btrfs source=/var/lib/cloudroom-lxd-btrfs
-  fi
-fi
-
-if [ -z "$POOL" ]; then
-  if [ "$DRY_RUN" = 1 ]; then
-    POOL="default"
-  else
-    # Prefer CoW storage drivers (btrfs/zfs) over dir so sandbox clones store only deltas.
-    POOL=$($CLI storage list --format=csv | awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' || true)
-    [ -n "$POOL" ] || POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
-    [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
-  fi
-fi
-
-POOL_DRIVER=""
-if [ "$DRY_RUN" = 0 ]; then
-  POOL_DRIVER=$($CLI storage list --format=csv | awk -F, -v p="$POOL" '$1==p {print $2; exit}' || true)
-  if [ "$POOL_DRIVER" = "dir" ]; then
-    echo "WARN: storage pool '$POOL' uses 'dir' (full copies, no CoW deltas). Re-run with --cow-pool cloudroom-btrfs on btrfs." >&2
-  fi
-fi
-
-echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=${POOL_DRIVER:-unknown})"
-
-# 1. Isolated IPv4 NAT bridge (IPv6 disabled so no IPv6 lateral bypass occurs).
-if [ "$DRY_RUN" = 0 ] && $CLI network show "$BRIDGE" >/dev/null 2>&1; then
-  echo "Bridge $BRIDGE already exists; reconciling key settings..."
-  run "$CLI" network set "$BRIDGE" \
-    ipv4.address="$SUBNET" \
-    ipv4.nat=true \
-    ipv4.dhcp=true \
-    ipv6.address=none \
-    ipv6.nat=false
-else
-  run "$CLI" network create "$BRIDGE" \
-    ipv4.address="$SUBNET" \
-    ipv4.nat=true \
-    ipv4.dhcp=true \
-    ipv6.address=none \
-    ipv6.nat=false
-fi
-
-# 2. Network ACL.
-# NOTE: In Incus/LXD ACLs, drop/reject rules take precedence over allow rules.
-# Therefore we exclude GW_IP/32 via CIDR complements in the RFC1918/bridge reject rules,
-# explicitly reject all gateway TCP/UDP ports except DNS (53) and CALLBACK_PORT, and
-# include an explicit allow rule for outbound internet.
-if [ "$DRY_RUN" = 0 ] && ! $CLI network acl show "$ACL" >/dev/null 2>&1; then
-  run "$CLI" network acl create "$ACL"
-elif [ "$DRY_RUN" = 1 ]; then
-  run "$CLI" network acl create "$ACL"
-fi
-
 ACL_YAML=$(cat <<EOF
 name: ${ACL}
 description: Cloudroom sandbox isolation (blocks lateral, RFC1918, and non-callback host ports)
@@ -282,6 +210,80 @@ ingress:
     description: Allow inbound traffic from host gateway/proxy
 EOF
 )
+
+if [ "$ACL_CONFIG" = 1 ]; then
+  printf '%s\n' "$ACL_YAML"
+  exit 0
+fi
+
+CLI=$(detect_cli)
+
+if [ -n "$COW_POOL" ]; then
+  POOL="$COW_POOL"
+  if [ "$DRY_RUN" = 0 ] && ! $CLI storage show "$POOL" >/dev/null 2>&1; then
+    BTRFS_SRC="/var/lib/cloudroom-lxd-btrfs"
+    FS_TYPE=$(df -T /var/lib 2>/dev/null | awk 'NR==2 {print $2}')
+    if [ "$FS_TYPE" = "btrfs" ]; then
+      run mkdir -p "$BTRFS_SRC"
+      run "$CLI" storage create "$POOL" btrfs source="$BTRFS_SRC"
+    else
+      run "$CLI" storage create "$POOL" btrfs
+    fi
+  elif [ "$DRY_RUN" = 1 ]; then
+    run "$CLI" storage create "$POOL" btrfs source=/var/lib/cloudroom-lxd-btrfs
+  fi
+fi
+
+if [ -z "$POOL" ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    POOL="default"
+  else
+    # Prefer CoW storage drivers (btrfs/zfs) over dir so sandbox clones store only deltas.
+    POOL=$($CLI storage list --format=csv | awk -F, '$2=="btrfs" || $2=="zfs" {print $1; exit}' || true)
+    [ -n "$POOL" ] || POOL=$($CLI storage list --format=csv | cut -d, -f1 | head -n1 || true)
+    [ -n "$POOL" ] || fail "no storage pool found; initialize $CLI first or pass --pool"
+  fi
+fi
+
+POOL_DRIVER=""
+if [ "$DRY_RUN" = 0 ]; then
+  POOL_DRIVER=$($CLI storage list --format=csv | awk -F, -v p="$POOL" '$1==p {print $2; exit}' || true)
+  if [ "$POOL_DRIVER" = "dir" ]; then
+    echo "WARN: storage pool '$POOL' uses 'dir' (full copies, no CoW deltas). Re-run with --cow-pool cloudroom-btrfs on btrfs." >&2
+  fi
+fi
+
+echo "Using backend=$CLI bridge=$BRIDGE subnet=$SUBNET gw=$GW_IP acl=$ACL profile=$PROFILE pool=$POOL (driver=${POOL_DRIVER:-unknown})"
+
+# 1. Isolated IPv4 NAT bridge (IPv6 disabled so no IPv6 lateral bypass occurs).
+if [ "$DRY_RUN" = 0 ] && $CLI network show "$BRIDGE" >/dev/null 2>&1; then
+  echo "Bridge $BRIDGE already exists; reconciling key settings..."
+  run "$CLI" network set "$BRIDGE" \
+    ipv4.address="$SUBNET" \
+    ipv4.nat=true \
+    ipv4.dhcp=true \
+    ipv6.address=none \
+    ipv6.nat=false
+else
+  run "$CLI" network create "$BRIDGE" \
+    ipv4.address="$SUBNET" \
+    ipv4.nat=true \
+    ipv4.dhcp=true \
+    ipv6.address=none \
+    ipv6.nat=false
+fi
+
+# 2. Network ACL.
+# NOTE: In LXD ACLs, drop/reject rules take precedence over allow rules.
+# Therefore we exclude GW_IP/32 via CIDR complements in the RFC1918/bridge reject rules,
+# explicitly reject all gateway TCP/UDP ports except DNS (53) and CALLBACK_PORT, and
+# include an explicit allow rule for outbound internet.
+if [ "$DRY_RUN" = 0 ] && ! $CLI network acl show "$ACL" >/dev/null 2>&1; then
+  run "$CLI" network acl create "$ACL"
+elif [ "$DRY_RUN" = 1 ]; then
+  run "$CLI" network acl create "$ACL"
+fi
+
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "[dry-run] $CLI network acl edit $ACL <<EOF"

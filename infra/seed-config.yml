@@ -1,0 +1,82 @@
+---
+- name: Check for the control-plane credentials
+  ansible.builtin.stat:
+    path: "{{ env_dir }}/control-plane.env"
+  register: control_plane_env
+
+- name: Generate the initial account and tokens
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "import secrets, uuid; print(uuid.uuid4(), secrets.token_hex(32), secrets.token_hex(32))"
+  register: initial_identity
+  no_log: true
+  when: not control_plane_env.stat.exists and not ansible_check_mode
+  changed_when: false
+
+- name: Seed the control-plane credentials
+  ansible.builtin.copy:
+    dest: "{{ env_dir }}/control-plane.env"
+    group: "{{ service_user }}"
+    owner: root
+    mode: "0640"
+    force: false
+    content: |
+      SPACETIMEDB_URL={{ stdb_url }}
+      SPACETIMEDB_DB={{ stdb_db }}
+      CLOUDROOM_CONTROL_PLANE_HOST={{ bridge_listen_host }}
+      CLOUDROOM_CONTROL_PLANE_PORT={{ bridge_port }}
+      CLOUDROOM_CONTROL_PLANE_CORE_URL=http://127.0.0.1:{{ bridge_port }}/api/core
+      CLOUDROOM_WEBSITE_URL=http://127.0.0.1:{{ bridge_port }}
+      CLOUDROOM_CONTROL_PLANE_DATA_DIR={{ data_dir }}
+      CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID={{ initial_identity.stdout.split()[0] }}
+      CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN={{ initial_identity.stdout.split()[1] }}
+      CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN={{ initial_identity.stdout.split()[2] }}
+      CLOUDROOM_SANDBOX_TEMPLATE={{ legacy_sandbox_template }}
+      CLOUDROOM_SANDBOX_PROFILES={{ lxd_profile }}
+      CLOUDROOM_TELEMETRY=false
+  diff: false
+  when: initial_identity is not skipped
+
+- name: Read the control-plane bootstrap token
+  ansible.builtin.slurp:
+    src: "{{ env_dir }}/control-plane.env"
+  register: gui_bootstrap
+  no_log: true
+  when: cloudroom_install_gui | bool and (control_plane_env.stat.exists or not ansible_check_mode)
+
+- name: Seed GUI configuration
+  ansible.builtin.copy:
+    dest: "{{ env_dir }}/gui.env"
+    group: "{{ service_user }}"
+    owner: root
+    mode: "0640"
+    force: false
+    content: |
+      NODE_ENV=production
+      ROOM_SERVER_BIND_HOST=127.0.0.1
+      ROOM_SERVER_PORT={{ gui_port }}
+      ROOM_APP_URL=http://127.0.0.1:{{ gui_port }}
+      ROOM_DATA_DIR={{ gui_data_dir }}
+      CLOUDROOM_WEBSITE_URL=http://127.0.0.1:{{ bridge_port }}
+      CLOUDROOM_SELFHOST_BOOTSTRAP=1
+      CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN={{ (gui_bootstrap.content | b64decode | regex_findall('(?m)^CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN=(.+)$') | first) }}
+      CLOUDROOM_TELEMETRY=false
+      ROOM_TELEMETRY=false
+  diff: false
+  when: gui_bootstrap is not skipped
+
+- name: Seed tailnet proxy configuration
+  ansible.builtin.copy:
+    dest: "{{ env_dir }}/tailnet-proxy.env"
+    group: "{{ service_user }}"
+    owner: root
+    mode: "0640"
+    force: false
+    content: |
+      TAILNET_PROXY_LISTEN_HOST=127.0.0.1
+      TAILNET_PROXY_LISTEN_PORT={{ tailnet_proxy_port }}
+      TAILNET_PROXY_UPSTREAM=http://127.0.0.1:{{ gui_port }}
+      TAILNET_PROXY_REQUIRE_TS_USER=1
+  when: cloudroom_install_gui | bool

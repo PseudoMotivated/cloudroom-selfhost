@@ -1,0 +1,47 @@
+---
+- name: Install the Tailscale package signing key
+  ansible.builtin.get_url:
+    url: https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg
+    checksum: sha256:3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39
+    dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Configure the Tailscale package repository
+  ansible.builtin.apt_repository:
+    repo: deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main
+    filename: tailscale
+    state: present
+  register: tailscale_source
+
+- name: Install Tailscale
+  ansible.builtin.apt:
+    name: tailscale
+    update_cache: "{{ tailscale_source is changed }}"
+  when: not ansible_check_mode or tailscale_source is not changed
+
+- name: Configure userspace Tailscale for the nested appliance
+  ansible.builtin.lineinfile:
+    path: /etc/default/tailscaled
+    regexp: '^FLAGS='
+    line: 'FLAGS="--tun=userspace-networking"'
+    create: true
+    mode: "0644"
+  register: tailscale_flags
+
+- name: Install the Tailnet Serve unit
+  ansible.builtin.copy:
+    src: "{{ cloudroom_repo_root }}/infra/systemd/cloudroom-tailscale-serve.service"
+    dest: /etc/systemd/system/cloudroom-tailscale-serve.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload Cloudroom units
+
+- name: Start Tailscale in the appliance
+  ansible.builtin.systemd_service:
+    name: tailscaled.service
+    state: "{{ 'restarted' if tailscale_flags is changed else 'started' }}"
+    enabled: true
+  when: not ansible_check_mode

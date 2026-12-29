@@ -1,0 +1,46 @@
+---
+release_manifest_version: 1
+min_lxd_version: "5.21"
+
+server_container_name: cloudroom-server
+server_base_image: ubuntu:c960a1f67911df87b92b271fa0681e2045ffb8bff22fd8a75395b795e1a2db5e
+server_memory_limit: 8GiB
+server_cpu_limit: "4"
+data_volume_name: cloudroom-data
+data_mount_path: /var/lib/cloudroom-data
+allow_dir_pool: false
+
+lxd_bridge: cloudroom-br0
+lxd_subnet: 10.244.0.1/24
+lxd_acl: cloudroom-sandbox-acl
+lxd_profile: cloudroom-sandbox
+lxd_cow_pool: ""
+lxd_storage_driver: btrfs
+lxd_root_size: ""
+sandbox_memory_limit: 8GiB
+sandbox_cpu_limit: "4"
+sandbox_pids_limit: "8192"
+
+service_user: cloudroom-ctrl
+service_uid: 986
+service_gid: 986
+socket_group: lxd
+bridge_listen_host: 127.0.0.1
+bridge_port: 9860
+stdb_url: http://127.0.0.1:3000
+stdb_db: cloudroom
+gui_port: 39886
+tailnet_proxy_port: 39887
+allowed_selfupdate_repos: PseudoMotivated/cloudroom-selfhost
+legacy_sandbox_template: cloudroom-sandbox
+sandbox_template_core_version: "0.1.182"
+sandbox_template_core_archive_sha256: 175c3f5d0374fb8284d34836e5014aa9a7b90614903316786fb37d85b9766c0d
+sandbox_template_gpu: false
+
+
+# Build inputs for the verified release bundle.
+spacetimedb_release: 2.19.0
+spacetimedb_archive_sha256: 11d3974a5c95ba54788fb905a82df3d3a210a55c9e5c7f6c6444c757007fcb77
+node_release: 24.24.0
+node_archive_sha256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+gui_upstream_revision: a48856df11c7efb54bc0ad2bed8f70e0d296a3d7

@@ -4,6 +4,8 @@ pub mod core_api;
 pub mod desktop;
 pub mod outbox;
 pub mod reaper;
+pub mod spare;
+pub mod state_cli;
 pub mod stdb_client;
 pub mod stdb_sync;
 
@@ -36,8 +38,11 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub started_at: Instant,
     pub wake_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) spare: Arc<tokio::sync::Mutex<Option<spare::Spare>>>,
+    pub(crate) refill_spare: Arc<tokio::sync::Notify>,
     pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
     pub relay_timeout: Duration,
+    pub core_ready_timeout: Duration,
     pub wake_retry_count: usize,
     pub wake_retry_delay: Duration,
 }
@@ -52,6 +57,7 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client");
+        let core_ready_timeout = Duration::from_secs(config.core_ready_timeout_secs);
         Self {
             config: Arc::new(config),
             store,
@@ -59,8 +65,11 @@ impl AppState {
             http,
             started_at: Instant::now(),
             wake_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            spare: Arc::new(tokio::sync::Mutex::new(None)),
+            refill_spare: Arc::new(tokio::sync::Notify::new()),
             agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_timeout: Duration::from_secs(30),
+            core_ready_timeout,
             wake_retry_count: 20,
             wake_retry_delay: Duration::from_millis(300),
         }
@@ -110,6 +119,16 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => {
             degraded = true;
             body.insert("lxcError".to_owned(), json!(err.to_string()));
+        }
+    }
+
+    match state.config.resolve_active_sandbox_template() {
+        Ok(template) => {
+            body.insert("activeTemplate".to_owned(), json!(template));
+        }
+        Err(err) => {
+            degraded = true;
+            body.insert("templateStateError".to_owned(), json!(err));
         }
     }
 
@@ -355,6 +374,7 @@ mod tests {
             desktop_token: "a".repeat(64),
             bootstrap_auth: BootstrapAuthPolicy::from_env(bootstrap_token.map(ToOwned::to_owned)),
             sandbox_template: "cloudroom-sandbox".to_owned(),
+            template_state_path: PathBuf::from("/nonexistent/template-state.json"),
             sandbox_profiles: vec!["cloudroom-sandbox".to_owned()],
             sandbox_memory_limit: "8GiB".to_owned(),
             sandbox_cpu_limit: "4".to_owned(),
@@ -362,6 +382,7 @@ mod tests {
             sandbox_idle_sleep_secs: 1800,
             sandbox_max_running: 0,
             sandbox_reaper_interval_secs: 60,
+            core_ready_timeout_secs: 10,
             attach_gpu_by_default: false,
             storage_pool: None,
             spacetimedb_url: "http://127.0.0.1:3000".to_owned(),
@@ -514,6 +535,16 @@ mod tests {
         let basic = BASE64_STANDARD.encode(format!("{}:{}", cfg.account_id, cfg.desktop_token));
         let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
         let client = reqwest::Client::new();
+
+        // Wake gates on Core HTTP readiness; the mock driver allocates 20000 first.
+        let stub_core = Router::new().route(
+            "/v1/health",
+            axum::routing::get(|| async { Json(json!({ "status": "ready" })) }),
+        );
+        let stub_listener = TcpListener::bind("127.0.0.1:20000").await.unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(stub_listener, stub_core).await;
+        });
 
         // /health
         let health: Value = client

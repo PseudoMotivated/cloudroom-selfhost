@@ -184,38 +184,6 @@ index ac35dff6..7cb4fb93 100644
        }
        const oauth = this.rt.codexAccounts.browserSignIn();
        if (oauth && !copied) {
-diff --git a/gui/apps/server/src/services/cloudroom/account.ts b/gui/apps/server/src/services/cloudroom/account.ts
-index c6119378..4be60abc 100644
---- a/gui/apps/server/src/services/cloudroom/account.ts
-+++ b/gui/apps/server/src/services/cloudroom/account.ts
-@@ -5,7 +5,7 @@ import { z } from "zod";
- import { getProject, type DbConnection } from "@cloudroom/db";
- import type { AppDeps } from "../../types.js";
- import { ApiError } from "../../errors.js";
--import { cloudroom, configuredWebsite, trustedWebsite } from "./commands.js";
-+import { cloudroom, configuredWebsite, HOSTED_WEBSITE, trustedWebsite } from "./commands.js";
- import { cancelClaudeToken } from "./claude-token.js";
- import { cancelGithubLogin } from "./github-login.js";
- import { macAccess, supportedMacAccessLevels } from "./previews.js";
-@@ -37,6 +37,9 @@ const accounts = new WeakMap<DbConnection, CloudroomAccountService>();
- function callbackPage(success: boolean, message: string, nonce: string): string {
-   const title = success ? "You’re signed in" : "Sign-in not completed";
-   const escaped = message.replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!);
-+  let brandHref = HOSTED_WEBSITE;
-+  try { brandHref = configuredWebsite(); } catch { /* Fall back to hosted URL on malformed env values. */ }
-+  const escapedBrandHref = brandHref.replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!);
-   return `<!doctype html>
- <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${title} | Cloudroom</title>
- <style nonce="${nonce}">
-@@ -46,7 +49,7 @@ main{width:100%;max-width:560px;padding:48px;border:1px solid #303030;background
- h1{margin:0 0 20px;font-size:clamp(28px,5vw,40px);font-weight:500;letter-spacing:-1.5px;line-height:1.15}p{margin:0;color:#b5b5b5;font-size:17px;line-height:1.65;overflow-wrap:anywhere}.next{margin-top:32px;padding-top:28px;border-top:1px solid #303030}.next strong{display:block;margin-bottom:8px;font-size:16px;font-weight:500}.next p{font-size:14px}.open{display:flex;align-items:center;justify-content:space-between;gap:16px}.button{flex-shrink:0;padding:12px 18px;background:var(--accent);color:#0a0a0a;font-size:14px;font-weight:700;text-decoration:none}.button:focus-visible{outline:2px solid var(--accent);outline-offset:4px}.local{margin-top:32px;font-size:12px;color:#999}
- @media(max-width:480px){main{padding:32px 24px}.status{margin-top:32px}.open{flex-direction:column;align-items:flex-start}}
- </style></head><body><main>
--<a class="brand" href="https://www.cloudroom.dev">cloudroom<span>.</span></a>
-+<a class="brand" href="${escapedBrandHref}">cloudroom<span>.</span></a>
- <div class="status"><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${success ? '<path d="m5 12 4 4L19 6"/>' : '<path d="M12 5v9m0 3v2"/>'}</svg></span>${success ? "Sign-in complete" : "Please try again"}</div>
- <h1>${title}</h1><p>${escaped}</p>
- ${success
 diff --git a/gui/apps/server/src/services/cloudroom/commands.ts b/gui/apps/server/src/services/cloudroom/commands.ts
 index 6e11945c..54e02cea 100644
 --- a/gui/apps/server/src/services/cloudroom/commands.ts

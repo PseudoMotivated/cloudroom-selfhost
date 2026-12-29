@@ -7,13 +7,11 @@ PROXY_PORT="${TAILNET_PROXY_LISTEN_PORT:-39887}"
 GUI_ENV="${CLOUDROOM_GUI_ENV:-/etc/cloudroom-selfhost/gui.env}"
 STATE_DIR="${CLOUDROOM_CONTROL_PLANE_DATA_DIR:-/var/lib/cloudroom-selfhost}"
 
-for _ in $(seq 1 3600); do
-  STATE=$(tailscale status --json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("BackendState",""))' || true)
-  if [ "$STATE" = "Running" ]; then
-    break
-  fi
-  sleep 2
-done
+STATE=$(tailscale status --json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("BackendState",""))' || true)
+if [ "$STATE" != "Running" ]; then
+  echo "Sign in with tailscale up before enabling Cloudroom Tailnet Serve."
+  exit 1
+fi
 
 DNS=$(tailscale status --json | python3 -c 'import sys,json; print((json.load(sys.stdin).get("Self",{}).get("DNSName") or "").rstrip("."))')
 if [ -z "$DNS" ]; then

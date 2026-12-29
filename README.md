@@ -12,41 +12,22 @@ Self-hosted control plane for [Cloudroom](https://github.com/davidondrej/cloudro
 - **`crates/protocol`** — Shared domain types and state machines used by both the SpacetimeDB module and the bridge.
 - **`patches/gui-selfhost-bootstrap.patch`** — Small patch for upstream `davidondrej/cloudroom` `gui/` enabling local self-hosted bootstrap and headless Codex device-code login.
 - **`plugin/`** — Optional Cloudroom plugin that mirrors local projects, threads, and events into SpacetimeDB.
-- **`ops/`** — Host provisioning, LXD bridge/ACL setup, sandbox template builder, Tailscale proxy, read-only migration scripts, and release deployment.
+- **`infra/`** — Declarative Ansible playbooks (`host.yml`, `server.yml`, `release-manifest.yml`) for outer `cloudroom-server` container + persistent volume bootstrap and day-2 server convergence.
+- **`ops/`** — Host bootstrap wrapper, LXD bridge/ACL setup, sandbox template builder, atomic self-update (`--template`, `--plan`, `--apply`), Tailscale proxy, read-only migration scripts, and release packaging.
 - **`e2e/`** — End-to-end test suite across two LXD containers.
 
 For component details, state machines, API flows, and network boundaries, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Requirements
+## Install
 
-- Ubuntu 24.04 Linux host (or nested LXD container)
-- LXD (`lxd init --minimal`, Unix socket only)
-- [SpacetimeDB CLI](https://spacetimedb.com) (`spacetime`)
-- Tailscale with MagicDNS and HTTPS certificates enabled
-- Rust `>= 1.97` with `wasm32-unknown-unknown` (only if building from source; prebuilt binaries are attached to GitHub Releases)
-- Node.js `>= 22.18` (only if hosting Cloudroom's web UI on the same machine)
-
-## Quickstart
+Use an Ubuntu 24.04 x86-64 host with Ansible Core and LXD 5.21 or newer. Initialize LXD with a btrfs or ZFS pool. The release includes the bridge, SpacetimeDB, and patched GUI.
 
 ```bash
-# 1. Configure isolated LXD bridge (10.244.0.1/24), ACL, and sandbox profile
-sudo bash ops/setup-lxc-network.sh
-
-# 2. Build the golden Ubuntu 24.04 sandbox template (fetches upstream cloudroom-core)
-sudo bash ops/build-sandbox-template.sh
-
-# 3. Build the bridge binary and SpacetimeDB WASM module
-bash ops/build-all.sh
-
-# 4. Install systemd services, publish the SpacetimeDB module, and configure Tailscale Serve
-sudo bash ops/setup-host.sh --publish-stdb
+bash ops/bootstrap-host.sh --dry-run
+bash ops/bootstrap-host.sh --release vX.Y.Z
 ```
 
-To upgrade an existing `cloudroom-server` LXD container directly from a GitHub Release:
-
-```bash
-bash ops/deploy-server.sh --from-release latest
-```
+On the server, use `cloudroom-self-update --plan vX.Y.Z` to preview a release and `cloudroom-self-update --apply vX.Y.Z` to install it. See the runbook for Tailnet sign-in and volume recovery.
 
 To check patch compatibility against upstream `davidondrej/cloudroom`:
 
@@ -65,6 +46,10 @@ git checkout ui-custom
 bash ops/ui-patches.sh apply /path/to/cloudroom
 bash ops/ui-patches.sh export /path/to/cloudroom 01-my-change
 ```
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local verification and pull request guidelines, and [SECURITY.md](SECURITY.md) for trust boundaries and vulnerability reporting.
 
 ## License
 

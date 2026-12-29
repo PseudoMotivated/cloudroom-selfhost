@@ -1,0 +1,83 @@
+---
+- name: Read nested storage pools
+  ansible.builtin.command: lxc query /1.0/storage-pools?recursion=1
+  register: storage_pools
+  check_mode: false
+  changed_when: false
+
+- name: Select the sandbox storage pool
+  ansible.builtin.set_fact:
+    sandbox_pool: "{{ lxd_cow_pool or ((storage_pools.stdout | from_json | selectattr('driver', 'in', ['btrfs', 'zfs']) | map(attribute='name') | first) | default('cloudroom-btrfs')) }}"
+
+- name: Validate the requested sandbox storage driver
+  ansible.builtin.assert:
+    that: lxd_storage_driver == 'btrfs' or (lxd_storage_driver == 'dir' and allow_dir_pool | bool)
+
+- name: Preview creating the sandbox storage pool
+  ansible.builtin.debug:
+    msg: "Create {{ sandbox_pool }} ({{ lxd_storage_driver }})"
+  when: ansible_check_mode and sandbox_pool not in (storage_pools.stdout | from_json | map(attribute='name'))
+  changed_when: true
+
+- name: Create the sandbox storage pool
+  ansible.builtin.command:
+    argv: "{{ ['lxc', 'storage', 'create', sandbox_pool, lxd_storage_driver] + (['source=/var/snap/lxd/common/cloudroom-btrfs'] if lxd_storage_driver == 'btrfs' else []) }}"
+  when: sandbox_pool not in (storage_pools.stdout | from_json | map(attribute='name'))
+  changed_when: true
+
+- name: Validate the existing sandbox storage driver
+  ansible.builtin.assert:
+    that: item.driver in ['btrfs', 'zfs'] or allow_dir_pool | bool
+  loop: "{{ storage_pools.stdout | from_json | selectattr('name', 'equalto', sandbox_pool) | list }}"
+
+- name: Render the sandbox isolation policy
+  ansible.builtin.command:
+    argv:
+      - bash
+      - "{{ cloudroom_repo_root }}/ops/setup-lxc-network.sh"
+      - --acl-config
+      - --acl
+      - "{{ lxd_acl }}"
+      - --subnet
+      - "{{ lxd_subnet }}"
+      - --callback-port
+      - "{{ bridge_port | string }}"
+  register: sandbox_acl
+  check_mode: false
+  changed_when: false
+
+- name: Converge sandbox network resources
+  ansible.builtin.include_tasks: lxd-resource.yml
+  vars:
+    sandbox_root: "{{ {'type': 'disk', 'path': '/', 'pool': sandbox_pool} | combine({'size': lxd_root_size} if lxd_root_size else {}) }}"
+  loop_control:
+    loop_var: lxd_resource
+    label: "{{ lxd_resource.desired.name }}"
+  loop:
+    - endpoint: network-acls
+      desired: "{{ sandbox_acl.stdout | from_yaml }}"
+    - endpoint: networks
+      desired:
+        name: "{{ lxd_bridge }}"
+        type: bridge
+        config:
+          ipv4.address: "{{ lxd_subnet }}"
+          ipv4.dhcp: "true"
+          ipv4.nat: "true"
+          ipv6.address: none
+          ipv6.nat: "false"
+          security.acls: "{{ lxd_acl }}"
+    - endpoint: profiles
+      desired:
+        name: "{{ lxd_profile }}"
+        config:
+          security.privileged: "false"
+          security.nesting: "true"
+          limits.memory: "{{ sandbox_memory_limit }}"
+          limits.cpu: "{{ sandbox_cpu_limit }}"
+          limits.processes: "{{ sandbox_pids_limit }}"
+        devices:
+          eth0:
+            type: nic
+            network: "{{ lxd_bridge }}"
+          root: "{{ sandbox_root }}"

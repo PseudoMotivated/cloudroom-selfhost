@@ -5,15 +5,15 @@ Wants=cloudroom-gui.service
 
 [Service]
 Type=simple
-User=@SERVICE_USER@
-Group=@SERVICE_USER@
-EnvironmentFile=@ENV_DIR@/tailnet-proxy.env
-ExecStart=@NODE_BIN@ /usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs
+User={{ service_user }}
+Group={{ service_user }}
+EnvironmentFile={{ env_dir }}/tailnet-proxy.env
+ExecStart=/opt/cloudroom-gui/node/bin/node /usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=@GUI_DATA_DIR@/caller-proofs
+ReadWritePaths={{ gui_data_dir }}/caller-proofs
 UMask=0077
 Restart=on-failure
 RestartSec=3

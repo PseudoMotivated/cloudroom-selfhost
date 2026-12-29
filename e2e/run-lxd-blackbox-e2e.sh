@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end test runner across two LXD containers (cr-e2e-server and cr-e2e-client).
+# End-to-end blackbox test runner across two LXD containers (cr-e2e-server and cr-e2e-client).
+# Covers:
+#   1. Control plane auth, policies, LXD sandboxes, Core execution, relay, loops, Phase-2A consolidation
+#   2. Declarative Ansible server convergence (infra/server.yml) + drift plan via cloudroom-self-update --plan
+#   3. Atomic sandbox template promotion (canary gate + pointer flip + running sandbox preservation)
+#   4. Failing candidate rejection (Core startup failure or missing harness -> cleanup + active preserved)
+#   5. Instant O(1) template pointer rollback (--template-rollback)
+#   6. In-place WASM republish + SpacetimeDB/bridge restart durability
 set -euo pipefail
 
 E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -13,6 +20,87 @@ command -v lxc >/dev/null || { echo "lxc (LXD) CLI is required" >&2; exit 1; }
 SERVER_IP=$(lxc exec "$SERVER_CT" -- ip -4 -o addr show dev eth0 | awk '{split($4,a,"/"); print a[1]}')
 [ -n "$SERVER_IP" ] || { echo "Could not resolve eth0 IPv4 for $SERVER_CT" >&2; exit 1; }
 
+# Sync latest locally built bridge + WASM into cr-e2e-server when available.
+if [ -x "$REPO_ROOT/target/release/cloudroom-stdb-bridge" ]; then
+  lxc file push "$REPO_ROOT/target/release/cloudroom-stdb-bridge" "${SERVER_CT}/opt/cloudroom/cloudroom-stdb-bridge.new" --mode 0755 --uid 0 --gid 0
+  lxc exec "$SERVER_CT" -- mv -f /opt/cloudroom/cloudroom-stdb-bridge.new /opt/cloudroom/cloudroom-stdb-bridge
+fi
+if [ -f "$REPO_ROOT/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm" ]; then
+  lxc file push "$REPO_ROOT/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm" "${SERVER_CT}/opt/cloudroom/cloudroom_stdb_module.wasm" --mode 0644 --uid 0 --gid 0
+fi
+
+# Sync ops/ and infra/ into a local git fixture repo inside cr-e2e-server.
+echo "==> Preparing declarative infra & template-update fixture repository inside ${SERVER_CT}..."
+lxc exec "$SERVER_CT" -- rm -rf /var/tmp/e2e-selfhost-repo
+lxc exec "$SERVER_CT" -- mkdir -p /var/tmp/e2e-selfhost-repo
+tar -C "$REPO_ROOT" -cf - ops infra | lxc exec "$SERVER_CT" -- tar -C /var/tmp/e2e-selfhost-repo -xf -
+
+lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
+  export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+  if ! command -v ansible-playbook >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y -qq ansible-core >/dev/null
+  fi
+
+  cd /var/tmp/e2e-selfhost-repo
+  git init -q -b main
+  git config user.name "PseudoMotivated"
+  git config user.email "122965701+PseudoMotivated@users.noreply.github.com"
+  git add ops infra
+  git commit -q -m "e2e: good builder and ansible infra"
+
+  # Create a regression branch reproducing the exact CapabilityBoundingSet= failure from issue #1.
+  git checkout -q -b broken-core-test
+  sed -i "s/^NoNewPrivileges=no$/ExecStart=\\nExecStart=\/bin\/false\\nNoNewPrivileges=no/" ops/build-sandbox-template.sh
+  git commit -q -am "e2e: inject Core systemd startup failure"
+  git checkout -q main
+  git checkout -q -b missing-harness-test
+  printf "\nrm /usr/local/bin/dsh\n" >> ops/install-sandbox-harnesses.sh
+  git commit -q -am "e2e: remove DeepSeek Harness from the candidate"
+  git checkout -q main
+
+  # Reset any stale template state or interrupted E2E containers from prior runs and converge server.yml via Ansible.
+  if ! lxc info cloudroom-sandbox >/dev/null 2>&1; then
+    active=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+    lxc copy "$active" cloudroom-sandbox --instance-only
+  fi
+  systemctl stop cloudroom-selfupdate.path
+  rm -f /var/lib/cloudroom-selfupdate/template-state.json /var/lib/cloudroom-selfupdate/spec.json /var/lib/cloudroom-selfupdate/inbox/spec.json /var/lib/cloudroom-selfupdate/result.json
+  for inst in $(lxc list --format=csv -c n | grep -E "^(cloudroom-sandbox-|room-canary-|room-thr-e2e-)" || true); do
+    lxc delete --force "$inst" || true
+  done
+
+  ANSIBLE_CONFIG=/var/tmp/e2e-selfhost-repo/infra/ansible.cfg \
+    ansible-playbook -i localhost, -c local /var/tmp/e2e-selfhost-repo/infra/server.yml \
+    -e cloudroom_repo_root=/var/tmp/e2e-selfhost-repo \
+    -e "{\"allow_dir_pool\":true,\"lxd_cow_pool\":\"default\"}"
+
+  # Configure root-only self-update.conf for deterministic offline E2E template builds.
+  cat > /etc/cloudroom-selfhost/self-update.conf <<EOF
+ALLOWED_REPOS="PseudoMotivated/cloudroom-selfhost"
+LOCAL_SELFHOST_REPO="/var/tmp/e2e-selfhost-repo"
+SANDBOX_PROFILE="cloudroom-sandbox"
+LEGACY_TEMPLATE_NAME="cloudroom-sandbox"
+TEMPLATE_BASE_IMAGE="ubuntu2404"
+TEMPLATE_CORE_BIN="/opt/cloudroom/cloudroom"
+TEMPLATE_CORE_INSTALL_DIR="/opt/cloudroom/install"
+STDB_DB="cloudroom"
+EOF
+  cat > /etc/cloudroom-selfhost/local.yml <<EOF
+allow_dir_pool: true
+lxd_cow_pool: default
+EOF
+  chmod 600 /etc/cloudroom-selfhost/self-update.conf
+
+  # Publish WASM and restart bridge with the updated binary.
+  /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom
+  systemctl restart cloudroom-bridge.service
+  for _ in $(seq 1 20); do
+    curl -fsS http://127.0.0.1:9860/health >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+'
+
 lxc file push "$E2E_DIR/blackbox-e2e.py" "${CLIENT_CT}/opt/cloudroom/blackbox-e2e.py" --mode 0755
 lxc file push "$REPO_ROOT/ops/action-graph.sh" "${CLIENT_CT}/opt/cloudroom/action-graph.sh" --mode 0755
 lxc file push "$REPO_ROOT/ops/consolidate-to-stdb.sh" "${CLIENT_CT}/opt/cloudroom/consolidate-to-stdb.sh" --mode 0755
@@ -24,7 +112,113 @@ lxc exec "$CLIENT_CT" -- env \
   python3 /opt/cloudroom/blackbox-e2e.py
 
 echo ""
-echo "==> [7] In-place WASM republish + restarting SpacetimeDB + cloudroom-bridge inside ${SERVER_CT} and verifying durability..."
+echo "==> [7] Testing declarative drift plan (cloudroom-self-update --plan) + atomic template promotion + failing candidate + rollback..."
+
+# Plant an uncommitted workspace file in the live running sandbox before template updates.
+lxc exec "$SERVER_CT" -- /snap/bin/lxc exec room-thr-e2e-parent -- bash -lc 'echo "uncommitted-work-survives" > /code/uncommitted-e2e.txt'
+
+# 7a. Drift plan via systemd watcher (non-mutating Ansible --check --diff).
+lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --plan main
+
+# 7b. Successful staged template build + canary gate + atomic pointer flip.
+lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template main --core-version 0.1.99
+
+PROMOTED_TPL=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+echo "Promoted active template: ${PROMOTED_TPL}"
+[[ "$PROMOTED_TPL" == cloudroom-sandbox-* ]] || { echo "Expected promoted generation name, got: $PROMOTED_TPL" >&2; exit 1; }
+
+# Verify zero leaked canary containers and existing running sandbox workspace survived.
+lxc exec "$SERVER_CT" -- bash -euo pipefail -c '
+  export PATH="/snap/bin:$PATH"
+  if lxc list --format=csv -c n | grep -q "^room-canary-"; then
+    echo "ERROR: leaked canary container after promotion" >&2
+    exit 1
+  fi
+  test "$(lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
+  lxc exec room-thr-e2e-parent -- systemctl is-active cloudroom.service >/dev/null
+'
+
+# Verify /health reflects the new activeTemplate without bridge restart, and a new thread clones it!
+lxc exec "$CLIENT_CT" -- env \
+  E2E_SERVER_URL="http://${SERVER_IP}:9860" \
+  E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+  python3 /opt/cloudroom/blackbox-e2e.py --verify-template-wake "$PROMOTED_TPL" thr_e2e_post_promo
+
+lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" bash -euo pipefail -c '
+  export PATH="/snap/bin:$PATH"
+  GOT_NAME=$(lxc exec room-thr-e2e-post-promo -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"name\"])")
+  GOT_VER=$(lxc exec room-thr-e2e-post-promo -- python3 -c "import json; print(json.load(open(\"/etc/cloudroom/template-meta.json\"))[\"coreVersion\"])")
+  test "$GOT_NAME" = "$EXPECTED_TPL"
+  test "$GOT_VER" = "0.1.99"
+  lxc exec room-thr-e2e-post-promo -- su -s /bin/bash cloudroom-agent -c "sudo -n true"
+  echo "Verified new sandbox cloned from ${GOT_NAME} (core=${GOT_VER}) with working agent sudo."
+'
+
+# 7c. Each failing candidate must fail its canary, clean up, and preserve the active template.
+check_failed_template() {
+  local ref=$1 expected_stages=$2
+  if lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template "$ref" --core-version 0.1.98; then
+    echo "ERROR: $ref template update unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" EXPECTED_STAGES="$expected_stages" bash -euo pipefail -c '
+  export PATH="/snap/bin:$PATH"
+  STATUS_JSON=$(/opt/cloudroom/cloudroom-stdb-bridge state show-status \
+    --state /var/lib/cloudroom-selfupdate/template-state.json \
+    --result /var/lib/cloudroom-selfupdate/result.json)
+  echo "$STATUS_JSON"
+  python3 - "$STATUS_JSON" "$EXPECTED_TPL" "$EXPECTED_STAGES" <<PY
+import json, sys
+d = json.loads(sys.argv[1])
+expected = sys.argv[2]
+ts = d["templateState"]
+assert ts["pointer"]["active"]["name"] == expected, f"active pointer mutated on failure: {ts}"
+lc = ts["lastCandidate"]
+assert lc["status"] == "failed", f"expected failed lastCandidate: {lc}"
+stage = lc["stage"]
+assert stage in sys.argv[3].split(), f"unexpected failure stage: {lc}"
+assert lc["reason"], f"empty failure reason: {lc}"
+lr = d["lastResult"]
+assert lr["status"] == "error", f"expected error result: {lr}"
+print(f"Verified failing candidate rejected at stage={stage}; active template preserved ({expected}).")
+PY
+  # Ensure neither canary nor failed candidate container leaked.
+  LEAKS=$(lxc list --format=csv -c n | grep -E "^(room-canary-|cloudroom-sandbox-)" | grep -vx "$EXPECTED_TPL" || true)
+  if [ -n "$LEAKS" ]; then
+    echo "ERROR: leaked containers after failed candidate: $LEAKS" >&2
+    exit 1
+  fi
+  test "$(lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
+'
+}
+check_failed_template broken-core-test "canary_systemd canary_core_health"
+check_failed_template missing-harness-test canary_harness
+
+# Verify a fresh thread STILL boots cleanly from PROMOTED_TPL after the failed candidate!
+lxc exec "$CLIENT_CT" -- env \
+  E2E_SERVER_URL="http://${SERVER_IP}:9860" \
+  E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+  python3 /opt/cloudroom/blackbox-e2e.py --verify-template-wake "$PROMOTED_TPL" thr_e2e_post_fail
+
+# 7d. O(1) rollback to previous legacy template and roll forward again.
+lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template-rollback
+ROLLED_BACK=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+test "$ROLLED_BACK" = "cloudroom-sandbox" || { echo "Expected rollback to cloudroom-sandbox, got: $ROLLED_BACK" >&2; exit 1; }
+lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template-rollback
+RESTORED=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+test "$RESTORED" = "$PROMOTED_TPL" || { echo "Expected roll-forward to $PROMOTED_TPL, got: $RESTORED" >&2; exit 1; }
+
+# Clean up extra template-test threads.
+for tid in thr_e2e_post_promo thr_e2e_post_fail; do
+  lxc exec "$CLIENT_CT" -- env \
+    E2E_SERVER_URL="http://${SERVER_IP}:9860" \
+    E2E_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+    python3 /opt/cloudroom/blackbox-e2e.py --delete-thread "$tid"
+done
+
+echo ""
+echo "==> [8] In-place WASM republish + restarting SpacetimeDB + cloudroom-bridge inside ${SERVER_CT} and verifying durability..."
 lxc exec "$SERVER_CT" -- bash -lc '
   set -euo pipefail
   /root/.local/bin/spacetime publish --server http://127.0.0.1:3000 -y -b /opt/cloudroom/cloudroom_stdb_module.wasm cloudroom
@@ -39,6 +233,7 @@ lxc exec "$SERVER_CT" -- bash -lc '
     sleep 0.25
   done
   /snap/bin/lxc exec room-thr-e2e-parent -- systemctl is-active cloudroom.service
+  test "$(/snap/bin/lxc exec room-thr-e2e-parent -- cat /code/uncommitted-e2e.txt)" = "uncommitted-work-survives"
 '
 
 lxc exec "$CLIENT_CT" -- env \

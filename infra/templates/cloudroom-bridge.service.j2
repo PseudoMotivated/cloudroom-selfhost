@@ -1,17 +1,16 @@
 [Unit]
-Description=Cloudroom Self-Hosted Control Plane (Rust SpacetimeDB + LXC/Incus Bridge)
-After=network-online.target spacetimedb.service incus.socket lxd.socket
+Description=Cloudroom Self-Hosted Control Plane (Rust SpacetimeDB + LXD Bridge)
+After=network-online.target spacetimedb.service
 Wants=network-online.target spacetimedb.service
 
 [Service]
 Type=simple
-User=@SERVICE_USER@
-Group=@SERVICE_USER@
-# Replace with "lxd" when using LXD instead of Incus.
-SupplementaryGroups=@SOCKET_GROUP@
+User={{ service_user }}
+Group={{ service_user }}
+SupplementaryGroups={{ socket_group }}
 WorkingDirectory=/var/lib/cloudroom-selfhost
 EnvironmentFile=/etc/cloudroom-selfhost/control-plane.env
-ExecStart=/usr/local/bin/cloudroom-stdb-bridge
+ExecStart=/opt/cloudroom/cloudroom-stdb-bridge
 
 # Hardening
 NoNewPrivileges=yes

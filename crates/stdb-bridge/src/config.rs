@@ -12,12 +12,14 @@ pub const DEFAULT_LISTEN_PORT: u16 = 9860;
 pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
 pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
+pub const DEFAULT_TEMPLATE_STATE_FILE: &str = "/var/lib/cloudroom-selfupdate/template-state.json";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
 pub const DEFAULT_SANDBOX_PIDS_LIMIT: &str = "8192";
 pub const DEFAULT_SANDBOX_IDLE_SLEEP_SECS: u64 = 1800;
 pub const DEFAULT_SANDBOX_MAX_RUNNING: usize = 6;
 pub const DEFAULT_SANDBOX_REAPER_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_CORE_READY_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SPACETIMEDB_URL: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
 
@@ -75,6 +77,7 @@ pub struct BridgeConfig {
     pub desktop_token: String,
     pub bootstrap_auth: BootstrapAuthPolicy,
     pub sandbox_template: String,
+    pub template_state_path: PathBuf,
     pub sandbox_profiles: Vec<String>,
     pub sandbox_memory_limit: String,
     pub sandbox_cpu_limit: String,
@@ -82,6 +85,7 @@ pub struct BridgeConfig {
     pub sandbox_idle_sleep_secs: u64,
     pub sandbox_max_running: usize,
     pub sandbox_reaper_interval_secs: u64,
+    pub core_ready_timeout_secs: u64,
     pub attach_gpu_by_default: bool,
     pub storage_pool: Option<String>,
     pub spacetimedb_url: String,
@@ -136,6 +140,9 @@ impl BridgeConfig {
             BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN"));
         let sandbox_template = non_empty("CLOUDROOM_SANDBOX_TEMPLATE")
             .unwrap_or_else(|| DEFAULT_SANDBOX_TEMPLATE.to_owned());
+        let template_state_path = non_empty("CLOUDROOM_TEMPLATE_STATE_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_TEMPLATE_STATE_FILE));
         let sandbox_profiles = parse_list(
             non_empty("CLOUDROOM_SANDBOX_PROFILES").as_deref(),
             &[DEFAULT_SANDBOX_TEMPLATE],
@@ -159,6 +166,10 @@ impl BridgeConfig {
             DEFAULT_SANDBOX_REAPER_INTERVAL_SECS,
         )
         .max(10);
+        let core_ready_timeout_secs = parse_u64(
+            non_empty("CLOUDROOM_CORE_READY_TIMEOUT_SECS").as_deref(),
+            DEFAULT_CORE_READY_TIMEOUT_SECS,
+        );
         let attach_gpu_by_default =
             parse_bool(non_empty("CLOUDROOM_SANDBOX_ATTACH_GPU").as_deref(), false);
         let storage_pool = non_empty("CLOUDROOM_SANDBOX_STORAGE_POOL");
@@ -180,6 +191,7 @@ impl BridgeConfig {
             desktop_token,
             bootstrap_auth,
             sandbox_template,
+            template_state_path,
             sandbox_profiles,
             sandbox_memory_limit,
             sandbox_cpu_limit,
@@ -187,6 +199,7 @@ impl BridgeConfig {
             sandbox_idle_sleep_secs,
             sandbox_max_running,
             sandbox_reaper_interval_secs,
+            core_ready_timeout_secs,
             attach_gpu_by_default,
             storage_pool,
             spacetimedb_url,
@@ -198,6 +211,13 @@ impl BridgeConfig {
     pub fn config_path(&self) -> PathBuf {
         self.data_dir.join("control-plane.json")
     }
+
+    pub fn resolve_active_sandbox_template(&self) -> Result<String, String> {
+        Ok(crate::state_cli::read_template_state(&self.template_state_path)?
+            .map(|registry| registry.active_template_name().as_str().to_owned())
+            .unwrap_or_else(|| self.sandbox_template.clone()))
+    }
+
 }
 
 pub fn random_hex_32() -> Result<String, ConfigError> {

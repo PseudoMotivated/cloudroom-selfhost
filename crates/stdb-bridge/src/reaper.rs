@@ -2,7 +2,7 @@ use crate::AppState;
 use crate::stdb_client::{SandboxRecord, now_ms};
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
-    AutoDeletePolicy, DesiredSandboxState, ReaperAction, SandboxLifecycle, decide_reaper_action,
+    AutoDeletePolicy, DrainOutcome, ReaperAction, SandboxLifecycle, decide_reaper_action,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -52,9 +52,8 @@ async fn load_auto_delete_policy(state: &AppState) -> AutoDeletePolicy {
 }
 
 /// Calls Core `POST /v1/drain {"hold": true}` before stopping a running sandbox.
-/// Returns `true` if Core drained cleanly (flushed history) or is unreachable (dead container);
-/// returns `false` if Core explicitly refused (`drained: false`, e.g., active turn or pending report).
-async fn drain_before_stop(state: &AppState, rec: &SandboxRecord) -> bool {
+/// Distinguishes `Drained` (history flushed), `Busy` (active turn/report), and `Unreachable`.
+async fn drain_before_stop(state: &AppState, rec: &SandboxRecord) -> DrainOutcome {
     let url = format!("{}/v1/drain", rec.core_url.trim_end_matches('/'));
     let resp = state
         .http
@@ -68,29 +67,35 @@ async fn drain_before_stop(state: &AppState, rec: &SandboxRecord) -> bool {
     match resp {
         Ok(r) if r.status().is_success() => {
             let body: Value = r.json().await.unwrap_or(Value::Null);
-            body.get("drained").and_then(Value::as_bool).unwrap_or(true)
+            if body.get("drained").and_then(Value::as_bool).unwrap_or(true) {
+                DrainOutcome::Drained
+            } else {
+                DrainOutcome::Busy
+            }
         }
         Ok(r) => {
+            let reason = format!("http {}", r.status());
             debug!(
                 thread = %rec.thread_id,
-                status = %r.status(),
+                reason = %reason,
                 "core /v1/drain returned non-2xx; treating as stoppable"
             );
-            true
+            DrainOutcome::Unreachable { reason }
         }
         Err(err) => {
+            let reason = err.to_string();
             debug!(
                 thread = %rec.thread_id,
-                error = %err,
+                error = %reason,
                 "core /v1/drain unreachable; treating as stoppable"
             );
-            true
+            DrainOutcome::Unreachable { reason }
         }
     }
 }
 
 async fn try_sleep_sandbox(state: &AppState, rec: &SandboxRecord) -> bool {
-    if !drain_before_stop(state, rec).await {
+    if !drain_before_stop(state, rec).await.is_stoppable() {
         // Active turn/report: bump updated_at_ms so the next cycle respects real activity.
         let mut refreshed = rec.clone();
         refreshed.updated_at_ms = now_ms();
@@ -108,11 +113,7 @@ async fn try_sleep_sandbox(state: &AppState, rec: &SandboxRecord) -> bool {
         return false;
     }
 
-    let next_desired = if rec.desired_state == DesiredSandboxState::Archived {
-        DesiredSandboxState::Archived
-    } else {
-        DesiredSandboxState::Stopped
-    };
+    let next_desired = rec.desired_state.after_idle_sleep();
     let next_lifecycle = SandboxLifecycle::Stopped(rec.session_id().map(ToOwned::to_owned));
     if let Err(err) = state
         .store
@@ -126,7 +127,7 @@ async fn try_sleep_sandbox(state: &AppState, rec: &SandboxRecord) -> bool {
 
 async fn try_delete_sandbox(state: &AppState, rec: &SandboxRecord, status: SandboxState) -> bool {
     if status == SandboxState::Running {
-        if !drain_before_stop(state, rec).await {
+        if !drain_before_stop(state, rec).await.is_stoppable() {
             let mut refreshed = rec.clone();
             refreshed.updated_at_ms = now_ms();
             let _ = state.store.upsert_sandbox(refreshed).await;

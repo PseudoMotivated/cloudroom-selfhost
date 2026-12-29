@@ -5,7 +5,8 @@ Audience: omnimaths. State invariants, contracts, and failure modes directly; om
 ## Architecture & Invariants
 
 - **Stateless bridge (`crates/stdb-bridge`)**: zero durable local state beyond identity bootstrap. All durable control-plane state lives in SpacetimeDB (`crates/stdb-module`, bound `127.0.0.1:3000`).
-- **Explicit state machines (`crates/protocol`)**: lifecycles (`SandboxLifecycle`, `DesiredSandboxState`), policies (`AutoDeletePolicy`, `ThreadAccessLevel`), and reaper decisions (`ReaperAction`, `decide_reaper_action`) are closed Rust sum types with pure transitions.
+- **Explicit state machines (`crates/protocol`)**: lifecycles (`SandboxLifecycle`, `DesiredSandboxState`), policies (`AutoDeletePolicy`, `ThreadAccessLevel`), reaper decisions (`ReaperAction`, `decide_reaper_action`), and self-update/template promotion (`UpdateSpec`, `TemplatePointer`, `TemplatePromotionPhase`, `TemplateRegistryState`) are closed Rust sum types with pure transitions.
+- **Declarative infra + ephemeral events (`infra/`)**: Ansible (`infra/host.yml` for outer `cloudroom-server` + `cloudroom-data` volume; `infra/server.yml` for nested LXD, service users, updater, systemd units) converges durable server config with `--check --diff`; `room-*` sandboxes and canary template promotions are pure ephemeral runtime events backed by `/var/lib/cloudroom-selfupdate/template-state.json`.
 - **LXD only (`crates/lxc-driver`)**: local Unix socket (`core.https_address` unset). No Docker/Incus dependencies.
 - **Network boundary (`ops/setup-lxc-network.sh`)**: isolated bridge `cloudroom-br0` (`10.244.0.1/24`, IPv6 disabled) with `security.acls=cloudroom-sandbox-acl` attached on the bridge (LXD 5.21+). Blocks RFC1918, CGNAT, link-local, and lateral container traffic; permits only gateway DNS (53), DHCP (67), control-plane callback (`9860`), and public egress.
 - **Web exposure**: `tailnet-gui-proxy` (`127.0.0.1:39887 -> 127.0.0.1:39886`) via `tailscale serve --bg`. Never `tailscale funnel`.
@@ -33,8 +34,8 @@ On violation, amend/rewrite before pushing; never patch forward.
 
 ## Privilege & Isolation Boundaries
 
-- **Control-plane host (`cloudroom-server`)**: `cloudroom-gui.service` runs unprivileged (`User=cloudroom`). Agents on the host never get `sudo`; root mutations happen solely through `cloudroom-selfupdate.path -> cloudroom-selfupdate.service` (`ops/self-update-apply.sh`) reading validated `spec.json` requests from `/var/lib/cloudroom-selfupdate`.
-- **Disposable sandboxes (`cloudroom-sandbox`)**: unprivileged LXD containers (`security.privileged=false`) behind `cloudroom-sandbox-acl`. The container is the security boundary, so `cloudroom-agent` gets passwordless `sudo` via `/etc/sudoers.d/cloudroom-agent` (retaining primary group only for `configure.py`), `/etc/cloudroom/storage.json` sets `"agent_sudo": true` (disabling Core's `PR_SET_NO_NEW_PRIVS`), and `cloudroom.service.d/template-guard.conf` sets `NoNewPrivileges=no` + `CapabilityBoundingSet=`.
+- **Control-plane host (`cloudroom-server`)**: `cloudroom-gui.service` runs unprivileged (`User=cloudroom-ctrl`). Agents on the host never get `sudo`; root mutations happen solely through `cloudroom-selfupdate.path -> cloudroom-selfupdate.service` (`ops/self-update-apply.sh`) reading validated requests from `/var/lib/cloudroom-selfupdate/inbox/spec.json`.
+- **Disposable sandboxes (`cloudroom-sandbox`)**: unprivileged LXD containers (`security.privileged=false`) behind `cloudroom-sandbox-acl`. The container is the security boundary, so `cloudroom-agent` gets passwordless `sudo` via `/etc/sudoers.d/cloudroom-agent` (retaining primary group only for `configure.py`), `/etc/cloudroom/storage.json` sets `"agent_sudo": true` (disabling Core's `PR_SET_NO_NEW_PRIVS`), and `cloudroom.service.d/template-guard.conf` sets `NoNewPrivileges=no` + `CapabilityBoundingSet=~`.
 
 ## Ephemeral Sandbox Storage & Lifecycle
 
@@ -57,10 +58,14 @@ On violation, amend/rewrite before pushing; never patch forward.
 - **Atomic self-update** (from `cloudroom-server`, no `sudo`, automatic rollback on health-check failure):
 
 ```bash
-cloudroom-self-update --ci main         # swap bridge + SpacetimeDB WASM from passing CI
-cloudroom-self-update --release         # swap bridge + WASM from GitHub Release (SHA256 verified)
-cloudroom-self-update --gui ui-custom   # on-server upstream + patch build -> swap /opt/cloudroom-gui
-cloudroom-self-update --status          # inspect last result.json and status.log
+cloudroom-self-update --ci main                  # swap bridge + SpacetimeDB WASM from passing CI
+cloudroom-self-update --release                  # swap bridge + WASM from GitHub Release (SHA256 verified)
+cloudroom-self-update --gui ui-custom            # on-server upstream + patch build -> swap /opt/cloudroom-gui
+cloudroom-self-update --template main            # stage candidate template + canary gate -> atomic pointer flip
+cloudroom-self-update --template-rollback        # swap active template pointer back to previous generation
+cloudroom-self-update --plan vX.Y.Z                # preview Ansible server drift (--check --diff)
+cloudroom-self-update --apply vX.Y.Z               # converge durable server config via Ansible
+cloudroom-self-update --status                   # inspect template-state.json, result.json, and status.log
 ```
 
 ## UI & Copy Anti-Smells

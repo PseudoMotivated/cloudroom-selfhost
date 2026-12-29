@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build the golden Ubuntu 24.04 LXD template container ("cloudroom-sandbox")
-# ready for copy-on-write cloning by crates/lxc-driver.
-# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" with passwordless sudo
-# (the disposable LXD sandbox itself is the security boundary).
+# Build an immutable Ubuntu 24.04 LXD sandbox template container ready for
+# copy-on-write cloning by crates/lxc-driver.
+# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent"
+# with passwordless sudo (the disposable LXD sandbox is the security boundary).
 set -euo pipefail
+export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 BACKEND="lxd"
 NAME="cloudroom-sandbox"
@@ -11,11 +12,15 @@ PROFILE="cloudroom-sandbox"
 IMAGE="ubuntu:24.04"
 CORE_BIN=""
 CORE_VERSION=""
+CORE_ARCHIVE_SHA256=""
+REQUEST_ID=""
+CORE_INSTALL_DIR=""
+BUILDER_SHA=""
+META_OUT=""
 INSTALL_GPU=0
 FORCE=0
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-CORE_INSTALL_DIR="$REPO_ROOT/core/install"
 
 usage() {
   cat <<'EOF'
@@ -23,11 +28,16 @@ Usage: build-sandbox-template.sh [options]
 
 Options:
   --backend lxd              Container runtime CLI (default: lxd)
-  --name NAME                Golden template container name (default: cloudroom-sandbox)
+  --name NAME                Target template container name (default: cloudroom-sandbox)
   --profile NAME             LXC profile to attach (default: cloudroom-sandbox)
   --image REF                Base image reference (default: ubuntu:24.04)
   --core-bin PATH            Path to prebuilt cloudroom Core binary (default: release download)
-  --core-version X.Y.Z       Pin Core release version when downloading from GitHub
+  --core-install-dir PATH    Directory containing configure.py/previews.py/cloudroom.service (with --core-bin)
+  --request-id ID           Mark an updater-owned candidate for interrupted build cleanup
+  --core-archive-sha256 HEX  Expected SHA-256 of the downloaded Core release archive
+  --core-version X.Y.Z       Pin Core release version when downloading from GitHub (or label local --core-bin)
+  --builder-sha SHA40        Pin 40-hex builder revision stamped in container metadata
+  --meta-out PATH            Write resolved JSON provenance metadata to PATH
   --gpu                      Install CUDA userspace libraries (NVIDIA GPU passthrough)
   --force                    Delete and rebuild existing template container of the same name
   -h, --help                 Show this help
@@ -43,7 +53,12 @@ while [ $# -gt 0 ]; do
     --profile) PROFILE=${2:-}; shift 2 ;;
     --image) IMAGE=${2:-}; shift 2 ;;
     --core-bin) CORE_BIN=${2:-}; shift 2 ;;
+    --core-install-dir) CORE_INSTALL_DIR=${2:-}; shift 2 ;;
+    --request-id) REQUEST_ID=${2:?}; shift 2 ;;
+    --core-archive-sha256) CORE_ARCHIVE_SHA256=${2:?}; shift 2 ;;
     --core-version) CORE_VERSION=${2:-}; shift 2 ;;
+    --builder-sha) BUILDER_SHA=${2:-}; shift 2 ;;
+    --meta-out) META_OUT=${2:-}; shift 2 ;;
     --gpu) INSTALL_GPU=1; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -51,8 +66,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$CORE_INSTALL_DIR" ] || CORE_INSTALL_DIR="$REPO_ROOT/core/install"
+
+[ -z "$CORE_ARCHIVE_SHA256" ] || [[ "$CORE_ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]] || fail "invalid Core archive digest"
 [ -z "$CORE_VERSION" ] || [[ "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || fail "--core-version must be X.Y.Z"
+
+if [ -z "$BUILDER_SHA" ] && command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse HEAD >/dev/null 2>&1; then
+  BUILDER_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
+fi
+if [ -n "$BUILDER_SHA" ]; then
+  BUILDER_SHA=$(echo "$BUILDER_SHA" | tr '[:upper:]' '[:lower:]')
+  [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "--builder-sha must be a 40-char hex SHA"
+fi
 
 if [ -n "$CORE_BIN" ] && [ ! -f "$CORE_BIN" ]; then
   fail "--core-bin not found: $CORE_BIN"
@@ -60,15 +86,8 @@ fi
 
 detect_cli() {
   case "$BACKEND" in
-    incus) command -v incus >/dev/null || fail "incus CLI not found"; echo incus ;;
-    lxd)   command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
-    auto)
-      if command -v incus >/dev/null; then echo incus
-      elif command -v lxc >/dev/null; then echo lxc
-      else fail "neither incus nor lxc (LXD) CLI found"
-      fi
-      ;;
-    *) fail "invalid --backend: $BACKEND (expected auto, incus, or lxd)" ;;
+    lxd) command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
+    *) fail "invalid --backend: $BACKEND (only lxd is supported)" ;;
   esac
 }
 
@@ -85,20 +104,36 @@ if $CLI info "$NAME" >/dev/null 2>&1; then
   $CLI delete --force "$NAME"
 fi
 
-echo "Launching base container '$NAME' from $IMAGE (profile=$PROFILE)..."
-$CLI launch "$IMAGE" "$NAME" --profile default --profile "$PROFILE"
+CREATED_CONTAINER=0
+BUILD_COMPLETE=0
+cleanup_partial() {
+  local rc=$?
+  if [ "$rc" != 0 ] && [ "$CREATED_CONTAINER" = 1 ] && [ "$BUILD_COMPLETE" = 0 ]; then
+    echo "Cleaning up partial template container '$NAME' after failure..." >&2
+    $CLI delete --force "$NAME" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup_partial EXIT
 
-# Wait for network and systemd readiness inside the container.
+echo "Launching base container '$NAME' from $IMAGE (profile=$PROFILE)..."
+CREATED_CONTAINER=1
+LAUNCH_ARGS=(--profile default)
+[ "$PROFILE" = "default" ] || LAUNCH_ARGS+=(--profile "$PROFILE")
+[ -z "$REQUEST_ID" ] || LAUNCH_ARGS+=(-c "user.cloudroom.template.request=$REQUEST_ID")
+$CLI launch "$IMAGE" "$NAME" "${LAUNCH_ARGS[@]}" </dev/null
+
+# Wait for network and systemd readiness inside the container (non-blocking: never wait on snapd.seeded).
 echo "Waiting for container boot and network..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
   for _ in $(seq 30); do
-    if systemctl is-system-running --wait >/dev/null 2>&1 || [ -d /run/systemd/system ]; then
+    if [ -d /run/systemd/system ] && systemctl list-units --type=service --no-pager >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
   for _ in $(seq 30); do
-    if getent hosts archive.ubuntu.com >/dev/null 2>&1; then
+    if getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1 || getent hosts archive.ubuntu.com >/dev/null 2>&1; then
       exit 0
     fi
     sleep 1
@@ -110,17 +145,21 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
 echo "Installing base packages and Node.js 24..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
   export DEBIAN_FRONTEND=noninteractive
+  export NEEDRESTART_MODE=l
   apt-get update -qq
-  apt-get install -y -qq \
+  apt-get install -y -qq --no-install-recommends \
     build-essential \
     ca-certificates \
     curl \
     git \
     jq \
+    libatomic1 \
     openssl \
     pkg-config \
     python3 \
+    python3-venv \
     ripgrep \
+    rsync \
     sudo \
     unzip \
     xz-utils >/dev/null
@@ -172,24 +211,31 @@ fi
 
 $CLI exec "$NAME" -- install -d -m 755 /usr/local/lib/cloudroom
 
+RESOLVED_CORE_VERSION=""
+RESOLVED_CORE_SHA256=""
+
 if [ -n "$CORE_BIN" ]; then
   echo "Installing local Cloudroom Core binary from $CORE_BIN..."
+  RESOLVED_CORE_SHA256=$(sha256sum "$CORE_BIN" | awk '{print tolower($1)}')
+  RESOLVED_CORE_VERSION="${CORE_VERSION:-0.0.0}"
   $CLI file push "$CORE_BIN" "$NAME/usr/local/lib/cloudroom/cloudroom" --mode 0755 --uid 0 --gid 0
-  for helper in configure.py previews.py sandbox-start.sh; do
+  for helper in configure.py previews.py; do
     [ -f "$CORE_INSTALL_DIR/$helper" ] || fail "missing $CORE_INSTALL_DIR/$helper"
-    mode=0755
-    $CLI file push "$CORE_INSTALL_DIR/$helper" "$NAME/usr/local/lib/cloudroom/$helper" --mode "$mode" --uid 0 --gid 0
+    $CLI file push "$CORE_INSTALL_DIR/$helper" "$NAME/usr/local/lib/cloudroom/$helper" --mode 0755 --uid 0 --gid 0
   done
+  if [ -f "$CORE_INSTALL_DIR/sandbox-start.sh" ]; then
+    $CLI file push "$CORE_INSTALL_DIR/sandbox-start.sh" "$NAME/usr/local/lib/cloudroom/sandbox-start.sh" --mode 0755 --uid 0 --gid 0
+  fi
   [ -f "$CORE_INSTALL_DIR/cloudroom.service" ] || fail "missing $CORE_INSTALL_DIR/cloudroom.service"
   $CLI file push "$CORE_INSTALL_DIR/cloudroom.service" "$NAME/etc/systemd/system/cloudroom.service" --mode 0644 --uid 0 --gid 0
 else
   echo "Downloading Cloudroom Core release (version=${CORE_VERSION:-latest})..."
-  $CLI exec "$NAME" -- env CORE_VERSION="$CORE_VERSION" bash -euo pipefail -c '
+  CORE_INFO=$($CLI exec "$NAME" -- env CORE_VERSION="$CORE_VERSION" CORE_ARCHIVE_SHA256="$CORE_ARCHIVE_SHA256" bash -euo pipefail -c '
     REPO=davidondrej/cloudroom
     LIB=/usr/local/lib/cloudroom
     stage=$(mktemp -d)
     trap "rm -rf \"$stage\"" EXIT
-    url=$(python3 - "$REPO" "$(uname -m)" "$CORE_VERSION" <<PY
+    IFS="|" read -r resolved_ver url < <(python3 - "$REPO" "$(uname -m)" "$CORE_VERSION" <<PY
 import json, sys, urllib.error, urllib.request
 repo, arch, version = sys.argv[1:]
 def get(path):
@@ -201,10 +247,11 @@ try:
         tag = release["tag_name"]
         if not tag.startswith("core-v"):
             continue
-        expected = "cloudroom-core-" + tag[6:] + "-linux-" + arch + ".tar.gz"
+        ver = tag[6:]
+        expected = "cloudroom-core-" + ver + "-linux-" + arch + ".tar.gz"
         for asset in release["assets"]:
             if asset["name"] == expected:
-                print(asset["browser_download_url"])
+                print(ver + "|" + asset["browser_download_url"])
                 sys.exit(0)
 except urllib.error.HTTPError as error:
     if error.code != 404:
@@ -214,10 +261,13 @@ sys.exit("No cloudroom-core " + label + " build for " + arch + ".")
 PY
 )
     curl --fail --silent --show-error --location --proto "=https" --tlsv1.2 --retry 3 -o "$stage/release.tar.gz" "$url"
+    if [ -n "$CORE_ARCHIVE_SHA256" ]; then
+      echo "$CORE_ARCHIVE_SHA256  $stage/release.tar.gz" | sha256sum --check --status
+    fi
     tar -xzf "$stage/release.tar.gz" -C "$stage" --no-same-owner
     sum=$(python3 - "$stage/update-manifest.json" <<PY
 import json, sys
-print(json.load(open(sys.argv[1]))["sha256"])
+print(json.load(open(sys.argv[1]))["sha256"].strip().lower())
 PY
 )
     echo "$sum  $stage/cloudroom" | sha256sum --check --status
@@ -226,28 +276,45 @@ PY
     install -m 755 "$stage/install/previews.py" "$LIB/previews.py"
     [ ! -f "$stage/install/sandbox-start.sh" ] || install -m 755 "$stage/install/sandbox-start.sh" "$LIB/sandbox-start.sh"
     install -m 644 "$stage/install/cloudroom.service" /etc/systemd/system/cloudroom.service
-  '
+    echo "${resolved_ver}|${sum}"
+  ')
+  IFS='|' read -r RESOLVED_CORE_VERSION RESOLVED_CORE_SHA256 <<<"$(echo "$CORE_INFO" | tail -n 1)"
 fi
 
-echo "Configuring cloudroom and cloudroom-agent accounts (passwordless sudo inside sandbox)..."
+[[ "$RESOLVED_CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || fail "resolved Core version is invalid: '$RESOLVED_CORE_VERSION'"
+[[ "$RESOLVED_CORE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+  || fail "resolved Core SHA-256 is invalid: '$RESOLVED_CORE_SHA256'"
+
+echo "Preparing the Core and agent accounts..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
   id cloudroom >/dev/null 2>&1 ||
     useradd --system --user-group --create-home --home-dir /var/lib/cloudroom --shell /usr/sbin/nologin cloudroom
   id cloudroom-agent >/dev/null 2>&1 ||
     useradd --create-home --user-group --shell /bin/bash cloudroom-agent
 
-  # Keep cloudroom-agent in ONLY its primary group (required by configure.py); grant sudo via sudoers.d.
+  # configure.py requires only the primary group.
   usermod -G "" cloudroom-agent
+  agent_home=$(getent passwd cloudroom-agent | cut -d: -f6)
+  chmod 700 /var/lib/cloudroom "$agent_home"
+  install -d -m 700 -o cloudroom -g cloudroom /var/lib/cloudroom/history
+  install -d -m 750 -o root -g cloudroom /etc/cloudroom
+  install -d -m 700 -o cloudroom-agent -g cloudroom-agent \
+    /code \
+    "$agent_home/.config/gh"
+'
+
+echo "Installing Cloudroom harnesses..."
+$CLI file push "$REPO_ROOT/ops/install-sandbox-harnesses.sh" "$NAME/tmp/install-sandbox-harnesses.sh" --mode 0755 --uid 0 --gid 0
+$CLI exec "$NAME" -- /tmp/install-sandbox-harnesses.sh
+
+echo "Configuring Core and in-sandbox agent sudo..."
+$CLI exec "$NAME" -- bash -euo pipefail -c '
   cat > /etc/sudoers.d/cloudroom-agent <<EOF
 cloudroom-agent ALL=(ALL) NOPASSWD:ALL
 EOF
   chmod 0440 /etc/sudoers.d/cloudroom-agent
   visudo -cf /etc/sudoers.d/cloudroom-agent >/dev/null
-  agent_home=$(getent passwd cloudroom-agent | cut -d: -f6)
-  chmod 700 /var/lib/cloudroom "$agent_home"
-  install -d -m 700 -o cloudroom -g cloudroom /var/lib/cloudroom/history
-  install -d -m 750 -o root -g cloudroom /etc/cloudroom
-  install -d -m 700 -o cloudroom-agent -g cloudroom-agent /code
 
   rm -f /etc/cloudroom/core.env
   cat > /etc/cloudroom/core.env.template <<EOF
@@ -273,14 +340,19 @@ p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
   # Gate systemd unit on per-sandbox core.env and allow agent sudo inside the disposable container.
+  # CapabilityBoundingSet=~ resets the bounding set to the full available set (an empty value
+  # resets it to 0x0 and breaks cloudroom.service AmbientCapabilities).
   install -d -m 755 /etc/systemd/system/cloudroom.service.d
   cat > /etc/systemd/system/cloudroom.service.d/template-guard.conf <<EOF
 [Unit]
 ConditionPathExists=/etc/cloudroom/core.env
 
 [Service]
+EnvironmentFile=
+EnvironmentFile=-/etc/cloudroom/harnesses.env
+EnvironmentFile=/etc/cloudroom/core.env
 NoNewPrivileges=no
-CapabilityBoundingSet=
+CapabilityBoundingSet=~
 EOF
   systemctl daemon-reload
   systemctl enable cloudroom.service
@@ -290,7 +362,6 @@ if [ "$INSTALL_GPU" = 1 ]; then
   echo "Installing CUDA userspace libraries (no host kernel driver) (--gpu)..."
   $CLI exec "$NAME" -- bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
-    # Install NVIDIA CUDA keyring and toolkit userspace only; host kernel driver is passed in by Incus/LXD.
     stage=$(mktemp -d)
     trap "rm -rf \"$stage\"" EXIT
     curl --fail --silent --show-error --location --proto "=https" --tlsv1.2 --retry 3 \
@@ -307,8 +378,31 @@ EOF
   '
 fi
 
-echo "Cleaning template state and stopping '$NAME' for CoW cloning..."
-$CLI exec "$NAME" -- bash -euo pipefail -c '
+BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+GPU_BOOL=$([ "$INSTALL_GPU" = 1 ] && echo "true" || echo "false")
+
+echo "Stamping provenance metadata and cleaning template state before stop..."
+$CLI exec "$NAME" -- env \
+  TPL_NAME="$NAME" \
+  TPL_BUILDER_SHA="${BUILDER_SHA:-}" \
+  TPL_CORE_VER="$RESOLVED_CORE_VERSION" \
+  TPL_CORE_SHA="$RESOLVED_CORE_SHA256" \
+  TPL_GPU="$GPU_BOOL" \
+  TPL_BUILT_AT="$BUILT_AT" \
+  bash -euo pipefail -c '
+  python3 - <<PY
+import json, os, pathlib
+meta = {
+    "name": os.environ["TPL_NAME"],
+    "builderSha": os.environ["TPL_BUILDER_SHA"] or None,
+    "coreVersion": os.environ["TPL_CORE_VER"],
+    "coreSha256": os.environ["TPL_CORE_SHA"],
+    "gpu": os.environ["TPL_GPU"] == "true",
+    "builtAt": os.environ["TPL_BUILT_AT"],
+}
+pathlib.Path("/etc/cloudroom/template-meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+PY
+  chmod 644 /etc/cloudroom/template-meta.json
   rm -f /etc/cloudroom/core.env
   rm -rf /var/lib/cloudroom/history/* /tmp/* /var/tmp/*
   apt-get clean
@@ -318,4 +412,34 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
 '
 
 $CLI stop "$NAME"
-echo "Golden template '$NAME' is built and stopped, ready for CoW cloning."
+
+META_CFG=(
+  "user.cloudroom.template.core_version=${RESOLVED_CORE_VERSION}"
+  "user.cloudroom.template.core_sha256=${RESOLVED_CORE_SHA256}"
+  "user.cloudroom.template.gpu=${GPU_BOOL}"
+  "user.cloudroom.template.built_at=${BUILT_AT}"
+)
+[ -n "$BUILDER_SHA" ] && META_CFG+=("user.cloudroom.template.builder_sha=${BUILDER_SHA}")
+$CLI config set "$NAME" "${META_CFG[@]}"
+
+if [ -n "$META_OUT" ]; then
+  python3 - "$META_OUT" "$NAME" "${BUILDER_SHA:-}" "$RESOLVED_CORE_VERSION" "$RESOLVED_CORE_SHA256" "$GPU_BOOL" "$BUILT_AT" <<'PY'
+import json, os, sys
+out, name, sha, ver, core_sha, gpu, built_at = sys.argv[1:8]
+tmp = out + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({
+        "name": name,
+        "builderSha": sha or None,
+        "coreVersion": ver,
+        "coreSha256": core_sha,
+        "gpu": gpu == "true",
+        "builtAt": built_at,
+    }, f, indent=2)
+    f.write("\n")
+os.replace(tmp, out)
+PY
+fi
+
+BUILD_COMPLETE=1
+echo "Golden template '$NAME' is built and stopped (core=${RESOLVED_CORE_VERSION}, sha256=${RESOLVED_CORE_SHA256:0:12}, builder=${BUILDER_SHA:0:12})."

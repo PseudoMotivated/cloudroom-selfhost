@@ -1,0 +1,114 @@
+---
+- name: Check the previously verified local release
+  ansible.builtin.stat:
+    path: /opt/cloudroom/verified-release
+  register: verified_release_path
+
+- name: Read the current verified release
+  ansible.builtin.slurp:
+    src: /opt/cloudroom/verified-release
+  when: verified_release_path.stat.exists
+  register: release_verified
+
+- name: Start SpacetimeDB
+  ansible.builtin.systemd_service:
+    name: spacetimedb.service
+    enabled: true
+    state: "{{ 'restarted' if (release_verified.content | default('') | b64decode | trim) != cloudroom_builder_sha or runtime_selected is changed or release_units is changed else 'started' }}"
+
+- name: Verify the SpacetimeDB listener
+  ansible.builtin.uri:
+    url: "{{ stdb_url }}/v1/ping"
+  register: stdb_ping
+  until: stdb_ping.status == 200
+  retries: 30
+  delay: 1
+
+- name: Check the persisted SpacetimeDB publishing identity
+  ansible.builtin.command:
+    argv: ["/opt/cloudroom/spacetimedb/spacetimedb-cli", --config-path, /var/lib/cloudroom-release-owner/cli.toml, login, show]
+  register: stdb_login
+  failed_when: false
+  changed_when: false
+  no_log: true
+
+- name: Mint a publishing identity for a new database
+  ansible.builtin.uri:
+    url: "{{ stdb_url }}/v1/identity"
+    method: POST
+    return_content: true
+  register: stdb_identity
+  when: stdb_login.rc != 0 or "not logged in" in stdb_login.stdout
+  no_log: true
+
+- name: Persist the publishing identity with the database
+  ansible.builtin.command:
+    argv: ["/opt/cloudroom/spacetimedb/spacetimedb-cli", --config-path, /var/lib/cloudroom-release-owner/cli.toml, login, --token, "{{ stdb_identity.json.token }}"]
+  when: stdb_login.rc != 0 or "not logged in" in stdb_login.stdout
+  no_log: true
+  changed_when: true
+
+- name: Publish the release WASM module
+  ansible.builtin.command:
+    argv: ["/opt/cloudroom/spacetimedb/spacetimedb-cli", --config-path, /var/lib/cloudroom-release-owner/cli.toml, publish, --server, "{{ stdb_url }}", -y, -b, "{{ opt_dir }}/cloudroom_stdb_module.wasm", "{{ stdb_db }}"]
+  when: (release_verified.content | default('') | b64decode | trim) != cloudroom_builder_sha or bridge_files.results[1] is changed
+  changed_when: true
+
+- name: Start the Cloudroom bridge
+  ansible.builtin.systemd_service:
+    name: cloudroom-bridge.service
+    enabled: true
+    state: "{{ 'restarted' if (release_verified.content | default('') | b64decode | trim) != cloudroom_builder_sha or bridge_files is changed or release_units is changed else 'started' }}"
+
+- name: Verify the Cloudroom bridge
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ bridge_port }}/health"
+  register: bridge_health
+  until: bridge_health.status == 200 and (bridge_health.json.stdbOk | default(false)) and not (bridge_health.json.degraded | default(false))
+  retries: 30
+  delay: 1
+
+- name: Start the GUI and tailnet proxy
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: "{{ 'restarted' if (release_verified.content | default('') | b64decode | trim) != cloudroom_builder_sha or runtime_selected is changed or release_units is changed else 'started' }}"
+  loop: [cloudroom-gui.service, cloudroom-tailnet-proxy.service]
+  when: cloudroom_install_gui | bool
+
+- name: Verify the GUI and proxy
+  ansible.builtin.uri:
+    url: "{{ item }}"
+  loop:
+    - "http://127.0.0.1:{{ gui_port }}/"
+    - "http://127.0.0.1:{{ tailnet_proxy_port }}/__tailnet_proxy_health"
+  register: gui_health
+  until: gui_health.status == 200
+  retries: 30
+  delay: 1
+  when: cloudroom_install_gui | bool
+
+- name: Check whether Tailscale is authenticated
+  ansible.builtin.command: tailscale status --json
+  register: tailscale_status
+  changed_when: false
+  failed_when: false
+  when: cloudroom_install_tailscale | bool
+
+- name: Start Tailnet Serve on authenticated appliances
+  ansible.builtin.systemd_service:
+    name: cloudroom-tailscale-serve.service
+    enabled: true
+    state: started
+  when:
+    - tailscale_status is not skipped
+    - tailscale_status.rc == 0
+    - (tailscale_status.stdout | from_json).BackendState == 'Running'
+
+- name: Record the verified release
+  ansible.builtin.copy:
+    dest: "/opt/cloudroom/verified-release"
+    content: "{{ cloudroom_builder_sha }}\n"
+    owner: root
+    group: root
+    mode: "0644"

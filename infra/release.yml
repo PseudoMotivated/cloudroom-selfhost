@@ -1,0 +1,118 @@
+---
+- name: Validate the release revision
+  ansible.builtin.assert:
+    that: cloudroom_builder_sha is match('^[a-f0-9]{40}$')
+
+- name: Seed persistent service credentials
+  ansible.builtin.import_tasks: seed-config.yml
+
+- name: Install the release bridge and WASM
+  ansible.builtin.copy:
+    src: "{{ cloudroom_artifacts }}/{{ item.src }}"
+    dest: "{{ opt_dir }}/{{ item.dest }}"
+    mode: "{{ item.mode }}"
+    owner: root
+    group: root
+  loop:
+    - { src: cloudroom-stdb-bridge-linux-x86_64, dest: cloudroom-stdb-bridge, mode: "0755" }
+    - { src: cloudroom_stdb_module.wasm, dest: cloudroom_stdb_module.wasm, mode: "0644" }
+  register: bridge_files
+  diff: false
+
+- name: Define the versioned release directories
+  ansible.builtin.set_fact:
+    stdb_release_dir: "{{ opt_dir }}/spacetimedb-{{ cloudroom_builder_sha }}"
+    gui_release_dir: "{{ opt_dir }}/gui-{{ cloudroom_builder_sha }}"
+
+- name: Create the versioned release directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ [stdb_release_dir] + ([gui_release_dir] if cloudroom_install_gui | bool else []) }}"
+
+- name: Read release extraction markers
+  ansible.builtin.stat:
+    path: "{{ item }}/.extracted"
+  loop: "{{ [stdb_release_dir] + ([gui_release_dir] if cloudroom_install_gui | bool else []) }}"
+  register: release_markers
+
+- name: Preview new runtime payloads
+  ansible.builtin.debug:
+    msg: "Extract release {{ cloudroom_builder_sha }} into {{ item.item }}"
+  when: ansible_check_mode and not item.stat.exists
+  loop: "{{ release_markers.results }}"
+  changed_when: true
+
+- name: Install the SpacetimeDB runtime
+  ansible.builtin.unarchive:
+    src: "{{ cloudroom_artifacts }}/spacetime-x86_64-unknown-linux-gnu.tar.gz"
+    dest: "{{ stdb_release_dir }}"
+    owner: root
+    group: root
+  when: not ansible_check_mode and not release_markers.results[0].stat.exists
+
+- name: Install the GUI runtime
+  ansible.builtin.unarchive:
+    src: "{{ cloudroom_artifacts }}/cloudroom-gui-linux-x86_64.tar.gz"
+    dest: "{{ gui_release_dir }}"
+    owner: root
+    group: root
+  when: cloudroom_install_gui | bool and not ansible_check_mode and not release_markers.results[1].stat.exists
+
+- name: Record extracted runtime payloads
+  ansible.builtin.copy:
+    dest: "{{ item.item }}/.extracted"
+    content: "{{ cloudroom_builder_sha }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: not ansible_check_mode and not item.stat.exists
+  loop: "{{ release_markers.results }}"
+
+- name: Select Cloudroom release runtimes
+  ansible.builtin.file:
+    src: "{{ item.src }}"
+    path: "{{ item.dest }}"
+    state: link
+    force: "{{ ansible_check_mode }}"
+    follow: false
+    owner: root
+    group: root
+  loop: "{{ runtime_links }}"
+  vars:
+    runtime_links: "{{ [{'src': stdb_release_dir, 'dest': opt_dir ~ '/spacetimedb'}] +
+                       ([{'src': gui_release_dir, 'dest': '/opt/cloudroom-gui'}] if cloudroom_install_gui | bool else []) }}"
+  register: runtime_selected
+
+- name: Install control-plane service units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+    owner: root
+    group: root
+  loop: "{{ ['spacetimedb.service', 'cloudroom-bridge.service'] +
+           (['cloudroom-gui.service', 'cloudroom-tailnet-proxy.service'] if cloudroom_install_gui | bool else []) }}"
+  register: release_units
+  notify: Reload Cloudroom units
+
+- name: Reload Cloudroom unit definitions before starting services
+  ansible.builtin.meta: flush_handlers
+
+- name: Stage the release template event inputs
+  ansible.builtin.copy:
+    dest: "{{ selfupdate_req_dir }}/template-release.json"
+    content: "{{ {'builder': cloudroom_builder_sha, 'coreVersion': sandbox_template_core_version,
+                  'coreArchiveSha256': sandbox_template_core_archive_sha256,
+                  'image': server_base_image, 'gpu': sandbox_template_gpu | bool} | to_nice_json }}
+"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Converge the live release
+  ansible.builtin.import_tasks: activate.yml
+  when: not ansible_check_mode

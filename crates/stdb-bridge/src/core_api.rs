@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, LoopMode, RelayAction, RelayDeliveryState, SandboxLifecycle,
+    DesiredSandboxState, LoopKind, LoopMode, RelayAction, RelayDeliveryState, SandboxLifecycle,
 };
 use flate2::read::GzDecoder;
 use http::{HeaderMap, Method, StatusCode};
@@ -523,17 +523,13 @@ async fn handle_automation(
                 let automations: Vec<Value> = loops
                     .into_iter()
                     .map(|l| {
-                        let kind = if l.payload.get("kind").and_then(Value::as_str) == Some("wake") {
-                            "wake"
-                        } else {
-                            "loop"
-                        };
+                        let kind = LoopKind::from_opt_str(l.payload.get("kind").and_then(Value::as_str));
                         json!({
                             "id": l.id,
                             "project_id": l.project_id,
                             "name": l.name,
                             "enabled": !l.mode.is_paused(),
-                            "kind": kind,
+                            "kind": kind.as_str(),
                             "schedule": l.schedule,
                             "agent": l.payload.get("agent").cloned().unwrap_or(Value::Null),
                             "thread_id": l.payload.get("thread_id").cloned().unwrap_or(Value::Null),
@@ -573,7 +569,7 @@ async fn handle_automation(
             let mut loop_payload = obj.clone();
             loop_payload.insert(
                 "kind".to_owned(),
-                json!(if is_wake { "wake" } else { "loop" }),
+                json!(if is_wake { LoopKind::Wake } else { LoopKind::Loop }.as_str()),
             );
             loop_payload.insert("thread_id".to_owned(), json!(sandbox.thread_id));
             if obj.get("harness").and_then(Value::as_str).is_some()
@@ -667,8 +663,11 @@ async fn handle_automation(
             };
             match action {
                 "delete" => {
-                    if obj.get("kind").and_then(Value::as_str) == Some("wake")
-                        && existing.payload.get("kind").and_then(Value::as_str) != Some("wake")
+                    if LoopKind::from_opt_str(obj.get("kind").and_then(Value::as_str))
+                        == LoopKind::Wake
+                        && LoopKind::from_opt_str(
+                            existing.payload.get("kind").and_then(Value::as_str),
+                        ) != LoopKind::Wake
                     {
                         return (
                             StatusCode::NOT_FOUND,

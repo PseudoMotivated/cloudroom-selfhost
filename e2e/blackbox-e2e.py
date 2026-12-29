@@ -147,7 +147,10 @@ def main() -> None:
             headers={"Authorization": state["bearer_auth"]},
             body={},
         )
-        expect(code == 200 and usage["credits"] == 999_999, f"Bad usage ({code}): {raw}")
+        expect(
+            code == 200 and usage["credits_limit"] == 999_999 and usage["plan"] == "self-hosted",
+            f"Bad usage ({code}): {raw}",
+        )
 
     run_step("Health, LXD backend, BootstrapAuthPolicy & DesktopPrincipal", step_health_and_auth)
 
@@ -688,5 +691,35 @@ if __name__ == "__main__":
         )
         expect(code == 200 and len(recs["records"]) == 3, f"Post-restart history chunks lost ({code}): {raw}")
         print("POST-RESTART DURABILITY VERIFIED (SpacetimeDB + bridge restart, 0 data loss).")
+    elif len(sys.argv) > 1 and sys.argv[1] == "--verify-template-wake":
+        expected_tpl = sys.argv[2]
+        thread_id = sys.argv[3]
+        with open("/tmp/e2e_state.json", encoding="utf-8") as f:
+            state = json.load(f)
+        auth = {"Authorization": state["basic_auth"]}
+        code, health, raw = req("GET", "/health")
+        expect(code == 200, f"/health failed ({code}): {raw}")
+        expect(
+            health.get("activeTemplate") == expected_tpl,
+            f"Expected /health activeTemplate={expected_tpl!r}, got {health.get('activeTemplate')!r}",
+        )
+        req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": thread_id})
+        code, wake, raw = req(
+            "POST",
+            "/api/desktop/sandboxes",
+            headers=auth,
+            body={"action": "wake", "thread": thread_id, "session": f"cr_{thread_id}"},
+            timeout=120.0,
+        )
+        expect(code == 200 and wake.get("state") == "awake", f"wake {thread_id} failed ({code}): {raw}")
+        expect(wake["startup"]["source"] == "template", f"expected template clone for {thread_id}: {wake}")
+        print(f"VERIFIED /health activeTemplate={expected_tpl} and woke {thread_id} from template.")
+    elif len(sys.argv) > 1 and sys.argv[1] == "--delete-thread":
+        thread_id = sys.argv[2]
+        with open("/tmp/e2e_state.json", encoding="utf-8") as f:
+            state = json.load(f)
+        auth = {"Authorization": state["basic_auth"]}
+        code, _, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": thread_id})
+        expect(code == 200, f"delete {thread_id} failed ({code}): {raw}")
     else:
         main()

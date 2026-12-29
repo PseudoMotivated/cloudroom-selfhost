@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Single executable bash CLI for the entire self-hosted Cloudroom action graph:
-#   bootstrap -> wake/stop/archive/delete -> relay -> loops -> consolidate -> upstream-check -> up
+# CLI for the self-hosted Cloudroom control-plane action graph:
+#   bootstrap -> wake/stop/archive/delete -> relay -> loops -> consolidate -> upstream-check
 set -euo pipefail
 
 OPS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$OPS_DIR/.." && pwd)
 
 BRIDGE_URL="${CLOUDROOM_WEBSITE_URL:-http://127.0.0.1:9860}"
 BRIDGE_URL="${BRIDGE_URL%/}"
@@ -42,7 +41,6 @@ Commands:
   consolidate [--db PATH] [--dry-run] [--limit-events N]
                                                  Consolidate Cloudroom SQLite DB into SpacetimeDB
   upstream-check [--fetch] [--json]              Audit upstream/main drift & consolidation backlog
-  up [--dry-run]                                 Full deploy pipeline (build -> net -> template -> host -> consolidate)
 
 Environment overrides:
   CLOUDROOM_WEBSITE_URL                          Bridge base URL (default: http://127.0.0.1:9860)
@@ -246,37 +244,6 @@ case "$CMD" in
 
   upstream-check)
     exec bash "$OPS_DIR/upstream-check.sh" "$@"
-    ;;
-
-  up)
-    DRY_FLAG=()
-    for arg in "$@"; do
-      [ "$arg" = "--dry-run" ] && DRY_FLAG=(--dry-run)
-    done
-    echo "=== [1/6] Build Rust bridge + SpacetimeDB WASM module ==="
-    if [ "${#DRY_FLAG[@]}" -gt 0 ]; then
-      echo "[dry-run] bash $OPS_DIR/build-all.sh"
-    else
-      bash "$OPS_DIR/build-all.sh"
-    fi
-    echo "=== [2/6] Setup isolated LXC bridge & ACL (cloudroom-br0) ==="
-    bash "$OPS_DIR/setup-lxc-network.sh" "${DRY_FLAG[@]}"
-    echo "=== [3/6] Build golden Ubuntu 24.04 LXC template (cloudroom-sandbox) ==="
-    if [ "${#DRY_FLAG[@]}" -gt 0 ]; then
-      echo "[dry-run] bash $OPS_DIR/build-sandbox-template.sh"
-    else
-      bash "$OPS_DIR/build-sandbox-template.sh"
-    fi
-    echo "=== [4/6] Configure host systemd units (SpacetimeDB + Rust bridge + GUI) ==="
-    bash "$OPS_DIR/setup-host.sh" --publish-stdb "${DRY_FLAG[@]}"
-    echo "=== [5/6] Consolidate existing SQLite data into SpacetimeDB ==="
-    bash "$OPS_DIR/consolidate-to-stdb.sh" --bridge-url "$BRIDGE_URL" "${DRY_FLAG[@]}" || true
-    echo "=== [6/6] Verify control-plane health ==="
-    if [ "${#DRY_FLAG[@]}" -gt 0 ]; then
-      echo "[dry-run] curl -fsS $BRIDGE_URL/health"
-    else
-      curl -fsS "$BRIDGE_URL/health" && echo
-    fi
     ;;
 
   *)
