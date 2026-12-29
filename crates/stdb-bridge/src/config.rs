@@ -200,13 +200,14 @@ impl BridgeConfig {
             DEFAULT_MACHINE_GATE_PORT,
         )?;
 
-        let desktop_token = non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN")?;
+        let env_desktop_token = non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN")?;
         let identity = load_or_create_identity(
             &data_dir,
             non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_ID")?.as_deref(),
             non_empty("CLOUDROOM_CONTROL_PLANE_ACCOUNT_EMAIL")?.as_deref(),
+            env_desktop_token.as_deref(),
         )?;
-        let desktop_token = desktop_token.unwrap_or(identity.desktop_token);
+        let desktop_token = identity.desktop_token;
 
         Ok(Self {
             listen_host,
@@ -365,62 +366,11 @@ fn parse_list(
         .collect()
 }
 
-fn load_or_create_identity(
-    data_dir: &Path,
-    env_account_id: Option<&str>,
-    env_email: Option<&str>,
-) -> Result<PersistedIdentity, ConfigError> {
-    fs::create_dir_all(data_dir).map_err(|source| ConfigError::Io {
-        path: data_dir.to_path_buf(),
-        source,
-    })?;
-    let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
-
+fn write_identity_atomic(data_dir: &Path, identity: &PersistedIdentity) -> Result<(), ConfigError> {
     let config_path = data_dir.join("control-plane.json");
-    if config_path.exists() {
-        let raw = fs::read_to_string(&config_path).map_err(|source| ConfigError::Io {
-            path: config_path.clone(),
-            source,
-        })?;
-        let parsed: PersistedIdentity = serde_json::from_str(&raw)?;
-        if parsed.account_id.is_empty()
-            || parsed.account_email.is_empty()
-            || parsed.desktop_token.len() < 32
-        {
-            return Err(ConfigError::InvalidPersisted {
-                path: config_path,
-                reason: "accountId/accountEmail must be non-empty and desktopToken >= 32 chars"
-                    .to_owned(),
-            });
-        }
-        return Ok(PersistedIdentity {
-            account_id: env_account_id
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or(parsed.account_id),
-            account_email: env_email
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or(parsed.account_email),
-            desktop_token: parsed.desktop_token,
-        });
-    }
-
-    let identity = PersistedIdentity {
-        account_id: env_account_id
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        account_email: env_email
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| DEFAULT_ACCOUNT_EMAIL.to_owned()),
-        desktop_token: random_hex_32()?,
-    };
-
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let tmp_path = data_dir.join(format!("control-plane.json.tmp.{suffix}"));
-    let mut encoded = serde_json::to_vec_pretty(&identity)?;
+    let mut encoded = serde_json::to_vec_pretty(identity)?;
     encoded.push(b'\n');
 
     {
@@ -451,10 +401,78 @@ fn load_or_create_identity(
     fs::rename(&tmp_path, &config_path).map_err(|source| {
         let _ = fs::remove_file(&tmp_path);
         ConfigError::Io {
-            path: config_path.clone(),
+            path: config_path,
             source,
         }
-    })?;
+    })
+}
 
+fn load_or_create_identity(
+    data_dir: &Path,
+    env_account_id: Option<&str>,
+    env_email: Option<&str>,
+    env_desktop_token: Option<&str>,
+) -> Result<PersistedIdentity, ConfigError> {
+    fs::create_dir_all(data_dir).map_err(|source| ConfigError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+
+    let config_path = data_dir.join("control-plane.json");
+    if config_path.exists() {
+        let raw = fs::read_to_string(&config_path).map_err(|source| ConfigError::Io {
+            path: config_path.clone(),
+            source,
+        })?;
+        let parsed: PersistedIdentity = serde_json::from_str(&raw)?;
+        if parsed.account_id.is_empty()
+            || parsed.account_email.is_empty()
+            || parsed.desktop_token.len() < 32
+        {
+            return Err(ConfigError::InvalidPersisted {
+                path: config_path,
+                reason: "accountId/accountEmail must be non-empty and desktopToken >= 32 chars"
+                    .to_owned(),
+            });
+        }
+        let effective = PersistedIdentity {
+            account_id: env_account_id
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| parsed.account_id.clone()),
+            account_email: env_email
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| parsed.account_email.clone()),
+            desktop_token: env_desktop_token
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| parsed.desktop_token.clone()),
+        };
+        if effective.account_id != parsed.account_id
+            || effective.account_email != parsed.account_email
+            || effective.desktop_token != parsed.desktop_token
+        {
+            write_identity_atomic(data_dir, &effective)?;
+        }
+        return Ok(effective);
+    }
+
+    let identity = PersistedIdentity {
+        account_id: env_account_id
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        account_email: env_email
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_EMAIL.to_owned()),
+        desktop_token: match env_desktop_token.filter(|s| !s.is_empty()) {
+            Some(tok) => tok.to_owned(),
+            None => random_hex_32()?,
+        },
+    };
+    write_identity_atomic(data_dir, &identity)?;
     Ok(identity)
 }

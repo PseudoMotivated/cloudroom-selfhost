@@ -74,7 +74,74 @@ elif mode in {"verify", "restored"}:
     if mode == "restored":
         wake = request("/api/desktop/sandboxes", {"action": "wake", "thread": "thr_appliance_e2e"})
         assert wake["state"] == "awake" and wake["startup"]["source"] == "template", wake
+    elif mode == "verify":
+        key = "appliance-e2e-acp-machine"
+        lock_key = json.dumps(["selfhost-stdb", key])
+        host_id = "host_appliance_e2e_1"
+        request("/api/desktop/machines", {"action": "reconcileCleanup", "key": key})
+        try:
+            alloc = request("/api/desktop/machines", {"action": "allocate", "key": key})
+            assert alloc["lifecycle"] == "running" and alloc["gatePort"] == 39889, alloc
+            grant = request("/api/desktop/machines", {"action": "mintGrant", "key": lock_key, "hostId": host_id})
+            tok = grant["headers"]["x-room-connect-machine"]
+            probe = """
+import json, sys, urllib.error, urllib.request
+base, tok = sys.argv[1], sys.argv[2]
+def hit(method, path, body=None):
+    headers = {"x-room-connect-machine": tok}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    req = urllib.request.Request(base + path, method=method, headers=headers, data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+s1, b1 = hit("GET", "/install.sh")
+s2, b2 = hit("GET", "/api/v1/system/config")
+s3, b3 = hit("POST", "/internal/hosts/enroll", {})
+s4, _ = hit("POST", "/internal/hosts/enroll-key", {})
+assert s1 == 200 and b1.strip().endswith("# end of install.sh"), (s1, b1[-120:])
+assert s2 == 403 and "machine_host_scope_forbidden" in b2, (s2, b2[:200])
+assert s3 in (400, 401), (s3, b3[:200])
+assert s4 == 403, s4
+print("REAL_GUI_GATE_OK")
+"""
+            res = request("/api/desktop/machines", {"action": "exec", "key": key, "command": ["python3", "-c", probe, grant["serverUrl"], tok]})
+            assert res["exitCode"] == 0 and "REAL_GUI_GATE_OK" in res["stdout"], res
+            rev = request("/api/desktop/machines", {"action": "revokeGrant", "key": lock_key, "hostId": host_id})
+            assert rev["ok"] is True, rev
+        finally:
+            request("/api/desktop/machines", {"action": "remove", "key": key})
 PYTHON
+
+  if lxc exec "$1" -- systemctl is-active --quiet cloudroom-gui.service; then
+    lxc exec "$1" -- runuser -u cloudroom-ctrl -- /opt/cloudroom-gui/node/bin/node --input-type=module <<'NODE'
+import { createGuiClient, requireOk } from "/usr/local/lib/cloudroom-selfhost/gui-caller-proof.mjs";
+const req = await createGuiClient();
+const pluginsRes = await req("/api/v1/plugins");
+requireOk(pluginsRes, "list plugins");
+const { plugins } = await pluginsRes.json();
+const stdb = plugins.find((item) => item.id === "selfhost-stdb");
+if (!stdb || !stdb.enabled || stdb.status !== "running") {
+  throw new Error(`expected selfhost-stdb plugin running, got: ${JSON.stringify(stdb)}`);
+}
+const contribRes = await req("/api/v1/plugins/contributions");
+requireOk(contribRes, "list contributions");
+const contrib = await contribRes.json();
+const hasCli = Array.isArray(contrib.cliCommands) && contrib.cliCommands.some((c) => c.name === "stdb" || c.pluginId === "selfhost-stdb");
+if (!hasCli) throw new Error(`missing stdb CLI contribution: ${JSON.stringify(contrib)}`);
+const cfgRes = await req("/api/v1/system/config");
+requireOk(cfgRes, "read system config");
+const cfgText = await cfgRes.text();
+if (!cfgText.includes("lxd-sandbox")) {
+  throw new Error(`lxd-sandbox provider missing from /api/v1/system/config: ${cfgText.slice(0, 300)}`);
+}
+console.log("Verified real Cloudroom GUI loaded selfhost-stdb plugin (running) with lxd-sandbox provider and stdb CLI.");
+NODE
+  fi
 }
 
 bootstrap "$fixture" "$volume"

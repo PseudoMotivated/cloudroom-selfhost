@@ -1,6 +1,6 @@
 mod proof;
 
-use self::proof::CallerProofClient;
+pub(crate) use self::proof::CallerProofClient;
 use crate::AppState;
 use crate::auth::safe_equal;
 use crate::stdb_client::MachineLifecycle;
@@ -356,6 +356,8 @@ async fn handle_connection(
         return;
     }
 
+    state.touch_machine_activity(&host_id).await;
+
     let is_ws_upgrade =
         has_upgrade && canonicalize_path(target).as_deref() == Some("/internal/ws");
     let can_retry = (is_ws_upgrade || (!has_transfer_encoding && content_length == 0))
@@ -451,11 +453,7 @@ pub fn spawn_machine_gate(
 ) -> JoinHandle<()> {
     let (upstream_host, upstream_port) = parse_upstream_authority(&state.config.gui_url)
         .expect("validated upstream GUI URL at bind time");
-    let proof_client = Arc::new(CallerProofClient::new(
-        state.config.gui_url.clone(),
-        &state.config.gui_data_dir,
-        state.http.clone(),
-    ));
+    let proof_client = state.proof_client.clone();
     let gate_port = state.config.machine_gate_port;
     info!(
         listen = %format!("http://127.0.0.1:{gate_port}"),

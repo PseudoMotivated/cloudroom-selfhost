@@ -186,6 +186,7 @@ async fn handle_allocate(
 
     let mut labels = BTreeMap::new();
     labels.insert("machine.key".to_owned(), key.clone());
+    crate::reaper::enforce_max_running_machines(state, &key).await;
     let create_res = state
         .driver
         .create_machine(
@@ -214,6 +215,7 @@ async fn handle_allocate(
         .update_sandbox_machine_state(&key, MachineLifecycle::Running)
         .await
         .map_err(|e| e.to_string())?;
+    state.touch_machine_activity(&key).await;
 
     Ok((
         StatusCode::OK,
@@ -286,6 +288,10 @@ async fn handle_exec(
         )
         .await
         .map_err(|e| e.to_string())?;
+    state.touch_machine_activity(&rec.launch_key).await;
+    if let Some(host_id) = rec.host_id.as_deref() {
+        state.touch_machine_activity(host_id).await;
+    }
 
     Ok((
         StatusCode::OK,
@@ -331,6 +337,8 @@ async fn handle_mint_grant(
         .set_sandbox_machine_grant(&rec.launch_key, Some(host_id.clone()), Some(token_hash))
         .await
         .map_err(|e| e.to_string())?;
+    state.touch_machine_activity(&rec.launch_key).await;
+    state.touch_machine_activity(&host_id).await;
     Ok((
         StatusCode::OK,
         json!({
@@ -407,6 +415,7 @@ async fn handle_resume(
         ));
     }
     if status == SandboxState::Stopped {
+        crate::reaper::enforce_max_running_machines(state, &rec.launch_key).await;
         state
             .driver
             .start(&rec.sandbox_name)
@@ -419,6 +428,10 @@ async fn handle_resume(
         .update_sandbox_machine_state(&rec.launch_key, MachineLifecycle::Running)
         .await
         .map_err(|e| e.to_string())?;
+    state.touch_machine_activity(&rec.launch_key).await;
+    if let Some(host_id) = rec.host_id.as_deref() {
+        state.touch_machine_activity(host_id).await;
+    }
     Ok((
         StatusCode::OK,
         json!({
@@ -450,6 +463,9 @@ async fn handle_remove(
             .delete_sandbox_machine(&rec.launch_key)
             .await
             .map_err(|e| e.to_string())?;
+        state
+            .forget_machine_activity(&rec.launch_key, rec.host_id.as_deref())
+            .await;
     } else if let Some(sandbox_name) = non_empty_str(body.get("sandboxName")) {
         state
             .driver
@@ -498,6 +514,9 @@ async fn handle_reconcile_cleanup(
             .delete_sandbox_machine(&rec.launch_key)
             .await
             .map_err(|e| e.to_string())?;
+        state
+            .forget_machine_activity(&rec.launch_key, rec.host_id.as_deref())
+            .await;
     } else {
         state
             .driver

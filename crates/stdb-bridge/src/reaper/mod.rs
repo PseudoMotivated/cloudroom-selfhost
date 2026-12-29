@@ -1,3 +1,7 @@
+mod machines;
+
+pub use self::machines::{enforce_max_running_machines, reap_machines_once};
+
 use crate::AppState;
 use crate::stdb_client::{SandboxRecord, now_ms};
 use cloudroom_lxc_driver::SandboxState;
@@ -165,62 +169,61 @@ pub async fn reap_sandboxes_once(state: &AppState) -> (usize, usize) {
     let idle_sleep_ms = (state.config.sandbox_idle_sleep_secs > 0)
         .then(|| (state.config.sandbox_idle_sleep_secs as i64).saturating_mul(1_000));
 
-    if idle_sleep_ms.is_none() && auto_delete == AutoDeletePolicy::Never {
-        return (0, 0);
-    }
-
-    let sandboxes = match state.store.list_sandboxes().await {
-        Ok(list) => list,
-        Err(err) => {
-            warn!(error = %err, "reaper failed to list sandboxes");
-            return (0, 0);
-        }
-    };
-
-    let now = now_ms();
     let mut slept = 0usize;
     let mut deleted = 0usize;
 
-    for rec in sandboxes {
-        let lock = {
-            let mut map = state.wake_locks.lock().await;
-            map.entry(rec.thread_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        let Ok(_guard) = lock.try_lock() else {
-            continue;
-        };
-
-        let status = state
-            .driver
-            .status(&rec.sandbox_name)
-            .await
-            .unwrap_or(SandboxState::Missing);
-        let idle_ms = now.saturating_sub(rec.updated_at_ms);
-
-        match decide_reaper_action(
-            rec.desired_state,
-            status == SandboxState::Running,
-            idle_ms,
-            idle_sleep_ms,
-            auto_delete,
-        ) {
-            ReaperAction::Keep => {}
-            ReaperAction::Sleep => {
-                if try_sleep_sandbox(state, &rec).await {
-                    slept += 1;
-                }
+    if idle_sleep_ms.is_some() || auto_delete != AutoDeletePolicy::Never {
+        let sandboxes = match state.store.list_sandboxes().await {
+            Ok(list) => list,
+            Err(err) => {
+                warn!(error = %err, "reaper failed to list sandboxes");
+                Vec::new()
             }
-            ReaperAction::Delete => {
-                if try_delete_sandbox(state, &rec, status).await {
-                    deleted += 1;
+        };
+
+        let now = now_ms();
+        for rec in sandboxes {
+            let lock = {
+                let mut map = state.wake_locks.lock().await;
+                map.entry(rec.thread_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+
+            let status = state
+                .driver
+                .status(&rec.sandbox_name)
+                .await
+                .unwrap_or(SandboxState::Missing);
+            let idle_ms = now.saturating_sub(rec.updated_at_ms);
+
+            match decide_reaper_action(
+                rec.desired_state,
+                status == SandboxState::Running,
+                idle_ms,
+                idle_sleep_ms,
+                auto_delete,
+            ) {
+                ReaperAction::Keep => {}
+                ReaperAction::Sleep => {
+                    if try_sleep_sandbox(state, &rec).await {
+                        slept += 1;
+                    }
+                }
+                ReaperAction::Delete => {
+                    if try_delete_sandbox(state, &rec, status).await {
+                        deleted += 1;
+                    }
                 }
             }
         }
     }
 
-    (slept, deleted)
+    let (mach_slept, mach_deleted) = reap_machines_once(state, idle_sleep_ms, auto_delete).await;
+    (slept + mach_slept, deleted + mach_deleted)
 }
 
 pub async fn enforce_max_running(state: &AppState, exclude_thread: &str) {
