@@ -417,6 +417,47 @@ impl LxcSandboxDriver {
             .unwrap_or(0);
         (0, total)
     }
+
+    async fn send_stop_state(&self, path: &str, force: bool) -> Result<(), LxcError> {
+        let res = self
+            .client
+            .async_operation::<Value>(
+                Method::PUT,
+                path,
+                LxcRequestOptions {
+                    body: RequestBody::Json(json!({
+                        "action": "stop",
+                        "timeout": STOP_TIMEOUT_SECONDS,
+                        "force": force,
+                    })),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(LxcError::Api { ref message, .. })
+                if message.to_ascii_lowercase().contains("already stopped") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn is_graceful_stop_timeout(err: &LxcError) -> bool {
+    match err {
+        LxcError::Timeout(_) => true,
+        LxcError::Api { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("context deadline exceeded") || lower.contains("timed out")
+        }
+        _ => false,
+    }
 }
 
 impl SandboxDriver for LxcSandboxDriver {
@@ -766,30 +807,17 @@ impl SandboxDriver for LxcSandboxDriver {
         Box::pin(async move {
             validate_sandbox_name(&name)?;
             let path = format!("/1.0/instances/{}/state", encode_uri_component(&name));
-            let res = self
-                .client
-                .async_operation::<Value>(
-                    Method::PUT,
-                    &path,
-                    LxcRequestOptions {
-                        body: RequestBody::Json(json!({
-                            "action": "stop",
-                            "timeout": STOP_TIMEOUT_SECONDS,
-                            "force": force,
-                        })),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await;
+            let res = self.send_stop_state(&path, force).await;
 
             match res {
-                Ok(_) => Ok(()),
-                Err(err) if err.is_not_found() => Ok(()),
-                Err(LxcError::Api { ref message, .. })
-                    if message.to_ascii_lowercase().contains("already stopped") =>
-                {
-                    Ok(())
+                Ok(()) => Ok(()),
+                Err(err) if !force && is_graceful_stop_timeout(&err) => {
+                    tracing::warn!(
+                        sandbox = %name,
+                        error = %err,
+                        "graceful sandbox stop timed out; falling back to forced stop"
+                    );
+                    self.send_stop_state(&path, true).await
                 }
                 Err(err) => Err(err),
             }

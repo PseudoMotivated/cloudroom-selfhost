@@ -709,9 +709,7 @@ fi
 
 HEALTHY=0
 for _ in $(seq 1 15); do
-  if ! curl -fsS --max-time 5 "http://127.0.0.1:${BRIDGE_PORT}/health" >/dev/null; then
-    fail_template "canary_callback" "bridge did not respond on port ${BRIDGE_PORT}" "$BUILT_CORE_VER"
-  else
+  if curl -fsS --max-time 5 "http://127.0.0.1:${BRIDGE_PORT}/health" >/dev/null 2>&1; then
     HEALTHY=1
     break
   fi
