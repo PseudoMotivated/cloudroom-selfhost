@@ -1,3 +1,4 @@
+use super::runner::env_value;
 use super::{DEFAULT_REPO, O_NOFOLLOW, O_NONBLOCK};
 use cloudroom_selfhost_protocol::update::{GitRepo, SemVer};
 use std::fs::OpenOptions;
@@ -21,8 +22,8 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut config = Self {
             allowed_repos: vec![GitRepo::new(DEFAULT_REPO).expect("default repository is valid")],
-            sandbox_profile: super::env_value("CLOUDROOM_SANDBOX_PROFILE", "cloudroom-sandbox"),
-            stdb_db: super::env_value("SPACETIMEDB_DB", "cloudroom"),
+            sandbox_profile: env_value("CLOUDROOM_SANDBOX_PROFILE", "cloudroom-sandbox"),
+            stdb_db: env_value("SPACETIMEDB_DB", "cloudroom"),
             local_selfhost_repo: String::new(),
             local_release_dir: String::new(),
             template_base_image: String::new(),
