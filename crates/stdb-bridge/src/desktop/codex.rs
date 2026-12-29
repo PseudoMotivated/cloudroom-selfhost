@@ -1,6 +1,6 @@
 use super::non_empty_str;
 use super::settings::{get_settings, patch_settings};
-use crate::stdb_client::StateStore;
+use crate::stdb_client::SpacetimeStore;
 use base64::Engine as _;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -16,7 +16,7 @@ fn decode_jwt_claims(jwt: &str) -> Option<Value> {
 }
 
 pub(super) async fn handle_codex_accounts(
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
     let action = body.get("action").and_then(Value::as_str).unwrap_or("list");

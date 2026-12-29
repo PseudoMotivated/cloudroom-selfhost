@@ -101,7 +101,7 @@ fn parse_flags(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>
         let Some(key) = arg.strip_prefix("--") else {
             return Err(format!("unexpected positional argument: {arg}"));
         };
-        if matches!(key, "gpu" | "shell") {
+        if key == "gpu" {
             bools.push(key.to_owned());
             i += 1;
             continue;

@@ -1,7 +1,7 @@
 use super::json_response;
 use crate::auth::verify_bootstrap_auth;
 use crate::config::BridgeConfig;
-use crate::stdb_client::{StateStore, StoreError};
+use crate::stdb_client::{SpacetimeStore, StoreError};
 use axum::response::Response;
 use cloudroom_selfhost_protocol::{AutoDeletePolicy, ThreadAccessLevel};
 use http::{HeaderMap, StatusCode};
@@ -45,7 +45,7 @@ pub(super) fn handle_handoff(headers: &HeaderMap, config: &BridgeConfig) -> Resp
     json_response(StatusCode::OK, build_handoff_response(config))
 }
 
-pub(super) async fn get_settings(store: &dyn StateStore) -> Result<Map<String, Value>, StoreError> {
+pub(super) async fn get_settings(store: &SpacetimeStore) -> Result<Map<String, Value>, StoreError> {
     let raw = store.get_config("settings").await?;
     let Some(raw) = raw else {
         return Ok(Map::new());
@@ -57,7 +57,7 @@ pub(super) async fn get_settings(store: &dyn StateStore) -> Result<Map<String, V
 }
 
 pub(super) async fn patch_settings(
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     patch: Map<String, Value>,
 ) -> Result<Map<String, Value>, StoreError> {
     let mut current = get_settings(store).await?;
@@ -70,7 +70,7 @@ pub(super) async fn patch_settings(
 }
 
 pub(super) async fn handle_thread_access(
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
     let settings = get_settings(store).await.map_err(|e| e.to_string())?;
@@ -104,7 +104,7 @@ pub(super) async fn handle_thread_access(
 }
 
 pub(super) async fn handle_auto_delete(
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
     let settings = get_settings(store).await.map_err(|e| e.to_string())?;

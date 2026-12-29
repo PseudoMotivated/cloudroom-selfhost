@@ -4,8 +4,7 @@ pub mod error;
 pub mod types;
 
 pub use client::{
-    DEFAULT_SOCKET_CANDIDATES, DetectedBackend, LxcClient, LxcRequestOptions, RequestBody,
-    detect_backend,
+    DEFAULT_SOCKET_CANDIDATES, LxcClient, LxcRequestOptions, RequestBody, detect_socket,
 };
 pub use driver::{
     CORE_ENV_PATH, CORE_PORT_INTERNAL, LxcSandboxDriver, PORT_MAX, PORT_MIN, serialize_env_file,
@@ -13,6 +12,6 @@ pub use driver::{
 };
 pub use error::LxcError;
 pub use types::{
-    BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, ExecResult, HostHealth,
-    LxcBackendKind, SandboxBootstrap, SandboxDriver, SandboxState, SandboxSummary,
+    CreateSandboxOptions, ExecOptions, ExecOutcome, HostHealth, SandboxBootstrap, SandboxState,
+    SandboxSummary,
 };

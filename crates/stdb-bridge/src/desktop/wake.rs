@@ -3,7 +3,7 @@ use super::sandboxes::{SandboxViewState, WakeSource, build_view, make_store_id, 
 use super::{non_empty_str, sandbox_name_for_thread};
 use crate::AppState;
 use crate::config::{BridgeConfig, random_hex_32};
-use crate::stdb_client::{SandboxRecord, StateStore, StoreError, now_ms};
+use crate::stdb_client::{SandboxRecord, SpacetimeStore, StoreError, now_ms};
 use cloudroom_lxc_driver::{
     CORE_ENV_PATH, ExecOptions, SandboxBootstrap, SandboxState, serialize_env_file,
 };
@@ -82,7 +82,7 @@ async fn wait_for_core(state: &AppState, rec: &SandboxRecord) -> bool {
 
 async fn build_core_env(
     config: &BridgeConfig,
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     store_id: &str,
     core_token: &str,
     secrets: Option<&[String]>,

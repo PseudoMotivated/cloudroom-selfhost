@@ -1,6 +1,6 @@
 use super::settings::{get_settings, patch_settings};
 use super::{json_response, non_empty_str};
-use crate::stdb_client::{LoopRecord, StateStore, now_ms, unix_ms_to_iso8601};
+use crate::stdb_client::{LoopRecord, SpacetimeStore, now_ms, unix_ms_to_iso8601};
 use axum::response::Response;
 use cloudroom_selfhost_protocol::{LoopKind, LoopMode, LoopOrigin};
 use http::StatusCode;
@@ -49,7 +49,7 @@ fn format_loop_for_api(rec: &LoopRecord) -> Value {
 }
 
 pub(super) async fn handle_automations(
-    store: &dyn StateStore,
+    store: &SpacetimeStore,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
     let action = body.get("action").and_then(Value::as_str).unwrap_or("list");

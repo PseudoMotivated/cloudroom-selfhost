@@ -11,31 +11,24 @@ pub mod stdb_client;
 pub mod stdb_sync;
 
 use crate::config::BridgeConfig;
-use crate::stdb_client::StateStore;
+use crate::desktop::AgyLoginRun;
+use crate::stdb_client::SpacetimeStore;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use cloudroom_lxc_driver::SandboxDriver;
+use cloudroom_lxc_driver::LxcSandboxDriver;
 use http::StatusCode;
 use serde_json::{Map, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-pub struct AgyLoginRun {
-    pub child: tokio::process::Child,
-    pub stdin: Option<tokio::process::ChildStdin>,
-    pub home_dir: PathBuf,
-    pub started_at: Instant,
-}
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<BridgeConfig>,
-    pub store: Arc<dyn StateStore>,
-    pub driver: Arc<dyn SandboxDriver>,
+    pub store: Arc<SpacetimeStore>,
+    pub driver: Arc<LxcSandboxDriver>,
     pub http: reqwest::Client,
     pub started_at: Instant,
     pub wake_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -51,8 +44,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         config: BridgeConfig,
-        store: Arc<dyn StateStore>,
-        driver: Arc<dyn SandboxDriver>,
+        store: Arc<SpacetimeStore>,
+        driver: Arc<LxcSandboxDriver>,
     ) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -97,13 +90,17 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         }
     }
 
-    match state.driver.health().await {
+    match state
+        .driver
+        .health(state.config.storage_pool.as_deref())
+        .await
+    {
         Ok(health) => {
             body.insert(
                 "lxc".to_owned(),
                 json!({
                     "ok": true,
-                    "backend": health.backend.as_str(),
+                    "backend": health.backend,
                     "socketPath": health.socket_path,
                     "os": health.os,
                     "cpuCount": health.cpu_count,

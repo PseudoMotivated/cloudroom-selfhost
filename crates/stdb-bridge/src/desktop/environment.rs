@@ -2,7 +2,7 @@ use super::logins::parse_github_login;
 use super::non_empty_str;
 use super::settings::{get_settings, patch_settings};
 use crate::AppState;
-use crate::stdb_client::{StateStore, StoreError};
+use crate::stdb_client::{SpacetimeStore, StoreError};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -63,7 +63,7 @@ fn is_valid_github_repo(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-async fn build_environment_response(store: &dyn StateStore) -> Result<Map<String, Value>, StoreError> {
+async fn build_environment_response(store: &SpacetimeStore) -> Result<Map<String, Value>, StoreError> {
     let settings = get_settings(store).await?;
     let env_vars = store.list_env_secrets().await?;
     let variables: Vec<Value> = env_vars

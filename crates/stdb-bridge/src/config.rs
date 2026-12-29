@@ -98,31 +98,19 @@ pub struct BridgeConfig {
 
 impl BridgeConfig {
     pub fn load_from_env() -> Result<Self, ConfigError> {
-        Self::load(|key| match std::env::var(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidEnv {
-                key,
-                value: "<non-UTF-8>".to_owned(),
-                expected: "UTF-8 text",
-            }),
-        })
-    }
-
-    pub fn load_with<F>(get_env: F) -> Result<Self, ConfigError>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        Self::load(|key| Ok(get_env(key)))
-    }
-
-    fn load(
-        get_env: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        let non_empty = |key| -> Result<Option<String>, ConfigError> {
-            Ok(get_env(key)?
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()))
+        let non_empty = |key: &'static str| -> Result<Option<String>, ConfigError> {
+            match std::env::var(key) {
+                Ok(value) => {
+                    let trimmed = value.trim().to_owned();
+                    Ok((!trimmed.is_empty()).then_some(trimmed))
+                }
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidEnv {
+                    key,
+                    value: "<non-UTF-8>".to_owned(),
+                    expected: "UTF-8 text",
+                }),
+            }
         };
 
         let data_dir = match non_empty("CLOUDROOM_CONTROL_PLANE_DATA_DIR")? {
@@ -253,7 +241,11 @@ fn default_data_dir(
     if let Some(xdg) = non_empty("XDG_DATA_HOME")? {
         return Ok(PathBuf::from(xdg).join("cloudroom-selfhost"));
     }
-    let home = non_empty("HOME")?.unwrap_or_else(|| "/tmp".to_owned());
+    let home = non_empty("HOME")?.ok_or_else(|| ConfigError::InvalidEnv {
+        key: "HOME",
+        value: String::new(),
+        expected: "a non-empty directory path (or set CLOUDROOM_CONTROL_PLANE_DATA_DIR or XDG_DATA_HOME)",
+    })?;
     Ok(PathBuf::from(home)
         .join(".local")
         .join("share")
