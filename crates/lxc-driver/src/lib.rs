@@ -12,6 +12,6 @@ pub use driver::{
 };
 pub use error::LxcError;
 pub use types::{
-    CreateSandboxOptions, ExecOptions, ExecOutcome, HostHealth, SandboxBootstrap, SandboxState,
-    SandboxSummary,
+    CreateMachineOptions, CreateSandboxOptions, ExecOptions, ExecOutcome, HostHealth,
+    SandboxBootstrap, SandboxState, SandboxSummary,
 };

@@ -13,6 +13,7 @@ REQUEST_ID=""
 CORE_INSTALL_DIR=""
 BUILDER_SHA=""
 META_OUT=""
+ACP_MANIFEST=""
 INSTALL_GPU=0
 FORCE=0
 
@@ -34,6 +35,7 @@ Options:
   --core-version X.Y.Z       Pin Core release version when downloading from GitHub (or label local --core-bin)
   --builder-sha SHA40        Pin 40-hex builder revision stamped in container metadata
   --meta-out PATH            Write resolved JSON provenance metadata to PATH
+  --acp-manifest PATH        Install agents declared in PATH
   --gpu                      Install CUDA userspace libraries (NVIDIA GPU passthrough)
   --force                    Delete and rebuild existing template container of the same name
   -h, --help                 Show this help
@@ -55,6 +57,11 @@ while [ $# -gt 0 ]; do
     --core-version) CORE_VERSION=${2:-}; shift 2 ;;
     --builder-sha) BUILDER_SHA=${2:-}; shift 2 ;;
     --meta-out) META_OUT=${2:-}; shift 2 ;;
+    --acp-manifest)
+      [ -n "${2:-}" ] && [ -f "$2" ] || fail "--acp-manifest requires an existing file: ${2:-}"
+      ACP_MANIFEST=$2
+      shift 2
+      ;;
     --gpu) INSTALL_GPU=1; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -294,12 +301,20 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
   install -d -m 750 -o root -g cloudroom /etc/cloudroom
   install -d -m 700 -o cloudroom-agent -g cloudroom-agent \
     /code \
-    "$agent_home/.config/gh"
+    "$agent_home/.config/gh" \
+    "$agent_home/.cloudroom-machines"
 '
 
 echo "Installing Cloudroom harnesses..."
 $CLI file push "$REPO_ROOT/ops/sandbox/install-sandbox-harnesses.sh" "$NAME/tmp/install-sandbox-harnesses.sh" --mode 0755 --uid 0 --gid 0
 $CLI exec "$NAME" -- /tmp/install-sandbox-harnesses.sh
+
+if [ -n "$ACP_MANIFEST" ]; then
+  echo "Installing ACP agents..."
+  $CLI file push "$REPO_ROOT/ops/sandbox/install-acp-agents.sh" "$NAME/tmp/install-acp-agents.sh" --mode 0755 --uid 0 --gid 0
+  $CLI file push "$ACP_MANIFEST" "$NAME/tmp/acp-agents.json" --mode 0600 --uid 0 --gid 0
+  $CLI exec "$NAME" -- /tmp/install-acp-agents.sh /tmp/acp-agents.json
+fi
 
 echo "Configuring Core and in-sandbox agent sudo..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
@@ -339,6 +354,7 @@ ConditionPathExists=/etc/cloudroom/core.env
 [Service]
 EnvironmentFile=
 EnvironmentFile=-/etc/cloudroom/harnesses.env
+EnvironmentFile=-/etc/cloudroom/acp-agents.env
 EnvironmentFile=/etc/cloudroom/core.env
 NoNewPrivileges=no
 CapabilityBoundingSet=~
@@ -382,6 +398,10 @@ $CLI exec "$NAME" -- env \
   bash -euo pipefail -c '
   python3 - <<PY
 import json, os, pathlib
+try:
+    acp_agents = json.loads(pathlib.Path("/etc/cloudroom/acp-agents-meta.json").read_text(encoding="utf-8"))
+except FileNotFoundError:
+    acp_agents = []
 meta = {
     "name": os.environ["TPL_NAME"],
     "builderSha": os.environ["TPL_BUILDER_SHA"] or None,
@@ -389,6 +409,7 @@ meta = {
     "coreSha256": os.environ["TPL_CORE_SHA"],
     "gpu": os.environ["TPL_GPU"] == "true",
     "builtAt": os.environ["TPL_BUILT_AT"],
+    "acpAgents": acp_agents,
 }
 pathlib.Path("/etc/cloudroom/template-meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 PY
@@ -400,6 +421,10 @@ PY
   truncate -s 0 /etc/machine-id
   rm -f /var/lib/dbus/machine-id
 '
+
+if [ -n "$META_OUT" ]; then
+  TEMPLATE_META=$($CLI exec "$NAME" -- cat /etc/cloudroom/template-meta.json)
+fi
 
 $CLI stop "$NAME"
 
@@ -413,22 +438,16 @@ META_CFG=(
 $CLI config set "$NAME" "${META_CFG[@]}"
 
 if [ -n "$META_OUT" ]; then
-  python3 - "$META_OUT" "$NAME" "${BUILDER_SHA:-}" "$RESOLVED_CORE_VERSION" "$RESOLVED_CORE_SHA256" "$GPU_BOOL" "$BUILT_AT" <<'PY'
+  python3 -c '
 import json, os, sys
-out, name, sha, ver, core_sha, gpu, built_at = sys.argv[1:8]
+out = sys.argv[1]
+metadata = json.load(sys.stdin)
 tmp = out + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
-    json.dump({
-        "name": name,
-        "builderSha": sha or None,
-        "coreVersion": ver,
-        "coreSha256": core_sha,
-        "gpu": gpu == "true",
-        "builtAt": built_at,
-    }, f, indent=2)
+    json.dump(metadata, f, indent=2)
     f.write("\n")
 os.replace(tmp, out)
-PY
+' "$META_OUT" <<< "$TEMPLATE_META"
 fi
 
 BUILD_COMPLETE=1

@@ -1,7 +1,7 @@
 use cloudroom_selfhost_protocol::{
     CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
-    InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
-    SandboxLifecycle, ThreadLifecycleState,
+    InteractionState, LoopMode, LoopRunState, MachineLifecycle, QueuedMessageState, RelayAction,
+    RelayDeliveryState, SandboxLifecycle, ThreadLifecycleState,
 };
 use spacetimedb::ScheduleAt;
 
@@ -55,6 +55,21 @@ pub struct Sandbox {
     pub desired_state: DesiredSandboxState,
     pub lifecycle: SandboxLifecycle,
     pub generation: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = sandbox_machine, public)]
+#[derive(Debug, Clone)]
+pub struct SandboxMachine {
+    #[primary_key]
+    pub launch_key: String,
+    #[unique]
+    pub sandbox_name: String,
+    pub host_id: Option<String>,
+    pub gate_token_hash: Option<String>,
+    pub template_name: String,
+    pub lifecycle: MachineLifecycle,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

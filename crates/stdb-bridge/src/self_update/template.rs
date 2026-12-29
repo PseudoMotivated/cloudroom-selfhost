@@ -320,6 +320,7 @@ impl Candidate<'_, '_> {
             ("--image", &inputs.image),
             ("--core-bin", &update.conf.template_core_bin),
             ("--core-install-dir", &update.conf.template_core_install_dir),
+            ("--acp-manifest", &update.conf.acp_agents_manifest),
         ] {
             if !value.is_empty() {
                 build.args([flag, value]);

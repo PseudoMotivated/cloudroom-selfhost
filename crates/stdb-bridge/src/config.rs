@@ -22,6 +22,9 @@ pub const DEFAULT_SANDBOX_REAPER_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_CORE_READY_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SPACETIMEDB_URL: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
+pub const DEFAULT_GUI_URL: &str = "http://127.0.0.1:39886";
+pub const DEFAULT_GUI_DATA_DIR: &str = "/var/lib/cloudroom-gui";
+pub const DEFAULT_MACHINE_GATE_PORT: u16 = 39889;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -94,6 +97,9 @@ pub struct BridgeConfig {
     pub spacetimedb_url: String,
     pub spacetimedb_db: String,
     pub spacetimedb_token: Option<String>,
+    pub gui_url: String,
+    pub gui_data_dir: PathBuf,
+    pub machine_gate_port: u16,
 }
 
 impl BridgeConfig {
@@ -182,6 +188,17 @@ impl BridgeConfig {
         let spacetimedb_db =
             non_empty("SPACETIMEDB_DB")?.unwrap_or_else(|| DEFAULT_SPACETIMEDB_DB.to_owned());
         let spacetimedb_token = non_empty("SPACETIMEDB_TOKEN")?;
+        let gui_url = trim_trailing_slashes(
+            &non_empty("CLOUDROOM_GUI_URL")?.unwrap_or_else(|| DEFAULT_GUI_URL.to_owned()),
+        );
+        let gui_data_dir = non_empty("CLOUDROOM_GUI_DATA_DIR")?
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_GUI_DATA_DIR));
+        let machine_gate_port = parse_port_or_zero(
+            "CLOUDROOM_MACHINE_GATE_PORT",
+            non_empty("CLOUDROOM_MACHINE_GATE_PORT")?.as_deref(),
+            DEFAULT_MACHINE_GATE_PORT,
+        )?;
 
         let desktop_token = non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN")?;
         let identity = load_or_create_identity(
@@ -215,6 +232,9 @@ impl BridgeConfig {
             spacetimedb_url,
             spacetimedb_db,
             spacetimedb_token,
+            gui_url,
+            gui_data_dir,
+            machine_gate_port,
         })
     }
 
@@ -267,6 +287,21 @@ fn parse_port(raw: Option<&str>, fallback: u16) -> Result<u16, ConfigError> {
         return Err(ConfigError::InvalidPort(raw.to_owned()));
     }
     Ok(port)
+}
+
+fn parse_port_or_zero(
+    key: &'static str,
+    raw: Option<&str>,
+    default: u16,
+) -> Result<u16, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    raw.parse::<u16>().map_err(|_| ConfigError::InvalidEnv {
+        key,
+        value: raw.to_owned(),
+        expected: "a TCP port between 0 and 65535 (0 disables)",
+    })
 }
 
 fn parse_bool(key: &'static str, raw: Option<&str>, default: bool) -> Result<bool, ConfigError> {

@@ -3,6 +3,7 @@ mod automations;
 mod codex;
 mod environment;
 mod logins;
+mod machines;
 mod sandboxes;
 mod settings;
 mod wake;
@@ -14,6 +15,7 @@ pub use self::automations::loop_templates;
 use self::codex::handle_codex_accounts;
 use self::environment::handle_environment;
 use self::logins::handle_logins;
+use self::machines::handle_machines;
 use self::sandboxes::{handle_sandboxes, handle_vps};
 use self::settings::{handle_auto_delete, handle_handoff, handle_thread_access};
 pub use self::settings::unlimited_usage_response;
@@ -176,6 +178,7 @@ pub async fn handle_desktop_route(
 
     let result = match route {
         "sandboxes" => handle_sandboxes(&state, &payload).await,
+        "machines" => handle_machines(&state, &payload).await,
         "vps" => handle_vps(&state, &payload)
             .await
             .map(|v| (StatusCode::OK, v)),

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "agents": [
+    {
+      "id": "muse",
+      "displayName": "Muse Code",
+      "command": "muse",
+      "args": ["acp"],
+      "env": { "MUSE_NO_AUTO_UPDATE": "1" },
+      "supportsManualCompaction": true,
+      "stateDirs": [".config/muse", ".local/share/muse"]
+    }
+  ]
+}

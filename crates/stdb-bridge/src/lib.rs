@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod core_api;
 pub mod desktop;
+pub mod machine_gate;
 pub mod outbox;
 pub mod reaper;
 pub mod self_update;
@@ -128,6 +129,13 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             degraded = true;
             body.insert("templateStateError".to_owned(), json!(err));
         }
+    }
+
+    if state.config.machine_gate_port != 0 {
+        body.insert(
+            "machineGatePort".to_owned(),
+            json!(state.config.machine_gate_port),
+        );
     }
 
     if degraded {

@@ -2,7 +2,7 @@ mod env;
 mod exec;
 mod health;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use http::Method;
@@ -12,12 +12,10 @@ use tokio::net::TcpListener;
 use crate::client::{LxcClient, LxcRequestOptions, RequestBody, encode_uri_component};
 use crate::error::LxcError;
 use crate::types::{
-    CreateSandboxOptions, SandboxBootstrap, SandboxState, SandboxSummary,
+    CreateMachineOptions, CreateSandboxOptions, SandboxBootstrap, SandboxState, SandboxSummary,
 };
 
-use self::env::{
-    LxcInstance, extract_core_port, has_gpu_device, is_cloudroom_sandbox, map_state,
-};
+use self::env::{LxcInstance, extract_core_port, has_gpu_device, is_cloudroom_sandbox, map_state};
 pub use self::env::{serialize_env_file, validate_sandbox_name};
 
 pub const PORT_MIN: u16 = 20_000;
@@ -43,6 +41,76 @@ fn is_graceful_stop_timeout(err: &LxcError) -> bool {
         }
         _ => false,
     }
+}
+
+fn sandbox_config(
+    labels: BTreeMap<String, String>,
+    memory_limit: Option<String>,
+    cpu_limit: Option<String>,
+    pids_limit: Option<String>,
+) -> Map<String, Value> {
+    let mut config = Map::new();
+    for (raw_key, value) in labels {
+        let key = if raw_key.starts_with("user.cloudroom.") {
+            raw_key
+        } else {
+            format!("user.cloudroom.{raw_key}")
+        };
+        config.insert(key, Value::String(value));
+    }
+
+    if let Some(mem) = memory_limit.filter(|s| !s.is_empty()) {
+        config.insert("limits.memory".to_owned(), Value::String(mem));
+    }
+    if let Some(cpu) = cpu_limit.filter(|s| !s.is_empty()) {
+        config.insert("limits.cpu".to_owned(), Value::String(cpu));
+    }
+
+    config.insert(
+        "security.privileged".to_owned(),
+        Value::String("false".to_owned()),
+    );
+    config.insert(
+        "security.nesting".to_owned(),
+        Value::String("true".to_owned()),
+    );
+    let pids_limit = pids_limit
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PIDS_LIMIT.to_owned());
+    config.insert("limits.processes".to_owned(), Value::String(pids_limit));
+    config.insert(
+        "user.cloudroom.sandbox".to_owned(),
+        Value::String("true".to_owned()),
+    );
+    config
+}
+
+fn sandbox_devices(attach_gpu: bool, storage_pool: Option<String>) -> Map<String, Value> {
+    let mut devices = Map::new();
+    if attach_gpu {
+        devices.insert("gpu".to_owned(), json!({ "type": "gpu" }));
+    }
+    if let Some(pool) = storage_pool.filter(|s| !s.is_empty()) {
+        devices.insert(
+            "root".to_owned(),
+            json!({
+                "path": "/",
+                "type": "disk",
+                "pool": pool,
+            }),
+        );
+    }
+    devices
+}
+
+fn instance_proxy(port: u16) -> Value {
+    let address = format!("tcp:127.0.0.1:{port}");
+    json!({
+        "type": "proxy",
+        "bind": "instance",
+        "listen": address,
+        "connect": address,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -193,46 +261,18 @@ impl LxcSandboxDriver {
             SandboxBootstrap::Spare => None,
         };
 
-        let mut config = Map::new();
-        for (raw_key, value) in options.labels {
-            let key = if raw_key.starts_with("user.cloudroom.") {
-                raw_key
-            } else {
-                format!("user.cloudroom.{raw_key}")
-            };
-            config.insert(key, Value::String(value));
-        }
-
-        if let Some(mem) = options.memory_limit.filter(|s| !s.is_empty()) {
-            config.insert("limits.memory".to_owned(), Value::String(mem));
-        }
-        if let Some(cpu) = options.cpu_limit.filter(|s| !s.is_empty()) {
-            config.insert("limits.cpu".to_owned(), Value::String(cpu));
-        }
-
-        config.insert(
-            "security.privileged".to_owned(),
-            Value::String("false".to_owned()),
-        );
-        config.insert(
-            "security.nesting".to_owned(),
-            Value::String("true".to_owned()),
-        );
-        let pids_limit = options
-            .pids_limit
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_PIDS_LIMIT.to_owned());
-        config.insert("limits.processes".to_owned(), Value::String(pids_limit));
-        config.insert(
-            "user.cloudroom.sandbox".to_owned(),
-            Value::String("true".to_owned()),
+        let mut config = sandbox_config(
+            options.labels,
+            options.memory_limit,
+            options.cpu_limit,
+            options.pids_limit,
         );
         config.insert(
             "user.cloudroom.port".to_owned(),
             Value::String(options.core_port.to_string()),
         );
 
-        let mut devices = Map::new();
+        let mut devices = sandbox_devices(options.attach_gpu, options.storage_pool);
         devices.insert(
             "core-api".to_owned(),
             json!({
@@ -242,57 +282,9 @@ impl LxcSandboxDriver {
             }),
         );
         if let Some(cb_port) = options.callback_port.filter(|&p| p > 0) {
-            devices.insert(
-                "core-callback".to_owned(),
-                json!({
-                    "type": "proxy",
-                    "bind": "instance",
-                    "listen": format!("tcp:127.0.0.1:{cb_port}"),
-                    "connect": format!("tcp:127.0.0.1:{cb_port}"),
-                }),
-            );
+            devices.insert("core-callback".to_owned(), instance_proxy(cb_port));
         }
-        if options.attach_gpu {
-            devices.insert("gpu".to_owned(), json!({ "type": "gpu" }));
-        }
-        if let Some(pool) = options.storage_pool.filter(|s| !s.is_empty()) {
-            devices.insert(
-                "root".to_owned(),
-                json!({
-                    "path": "/",
-                    "type": "disk",
-                    "pool": pool,
-                }),
-            );
-        }
-
-        let mut body = Map::new();
-        body.insert("name".to_owned(), Value::String(name.to_owned()));
-        body.insert("type".to_owned(), Value::String("container".to_owned()));
-        body.insert(
-            "source".to_owned(),
-            json!({
-                "type": "copy",
-                "source": options.template,
-                "instance_only": true,
-            }),
-        );
-        body.insert("config".to_owned(), Value::Object(config));
-        body.insert("devices".to_owned(), Value::Object(devices));
-        if !options.profiles.is_empty() {
-            body.insert("profiles".to_owned(), json!(options.profiles));
-        }
-
-        self.client
-            .async_operation::<Value>(
-                Method::POST,
-                "/1.0/instances",
-                LxcRequestOptions {
-                    body: RequestBody::Json(Value::Object(body)),
-                    ..Default::default()
-                },
-                None,
-            )
+        self.clone_template(name, options.template, options.profiles, config, devices)
             .await?;
 
         let init_result = async {
@@ -321,6 +313,102 @@ impl LxcSandboxDriver {
         }
         .await;
 
+        self.finish_create(name, init_result).await?;
+        Ok((name.to_owned(), options.core_port))
+    }
+
+    pub async fn create_machine(
+        &self,
+        name: &str,
+        options: CreateMachineOptions,
+    ) -> Result<String, LxcError> {
+        validate_sandbox_name(name)?;
+        if options.template.trim().is_empty() {
+            return Err(LxcError::InvalidInput(
+                "Sandbox template name is required.".to_owned(),
+            ));
+        }
+        if options.machine_gate_port == 0 {
+            return Err(LxcError::InvalidInput(
+                "Invalid machine_gate_port: 0".to_owned(),
+            ));
+        }
+
+        let mut config = sandbox_config(
+            options.labels,
+            options.memory_limit,
+            options.cpu_limit,
+            options.pids_limit,
+        );
+        config.insert("user.cloudroom.machine".to_owned(), json!("true"));
+
+        let mut devices = sandbox_devices(options.attach_gpu, options.storage_pool);
+        devices.insert(
+            "machine-gate".to_owned(),
+            instance_proxy(options.machine_gate_port),
+        );
+        devices.insert("core-api".to_owned(), json!({ "type": "none" }));
+
+        self.clone_template(name, options.template, options.profiles, config, devices)
+            .await?;
+
+        let init_result = async {
+            match self.pull_file(name, CORE_ENV_PATH).await {
+                Ok(_) => self.delete_file(name, CORE_ENV_PATH).await?,
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+            self.start(name).await
+        }
+        .await;
+        self.finish_create(name, init_result).await?;
+        Ok(name.to_owned())
+    }
+
+    async fn clone_template(
+        &self,
+        name: &str,
+        template: String,
+        profiles: Vec<String>,
+        config: Map<String, Value>,
+        devices: Map<String, Value>,
+    ) -> Result<(), LxcError> {
+        let mut body = Map::new();
+        body.insert("name".to_owned(), Value::String(name.to_owned()));
+        body.insert("type".to_owned(), Value::String("container".to_owned()));
+        body.insert(
+            "source".to_owned(),
+            json!({
+                "type": "copy",
+                "source": template,
+                "instance_only": true,
+            }),
+        );
+        body.insert("config".to_owned(), Value::Object(config));
+        body.insert("devices".to_owned(), Value::Object(devices));
+        if !profiles.is_empty() {
+            body.insert("profiles".to_owned(), json!(profiles));
+        }
+
+        self.client
+            .async_operation::<Value>(
+                Method::POST,
+                "/1.0/instances",
+                LxcRequestOptions {
+                    body: RequestBody::Json(Value::Object(body)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn finish_create(
+        &self,
+        name: &str,
+        init_result: Result<(), LxcError>,
+    ) -> Result<(), LxcError> {
         if let Err(err) = init_result {
             if let Err(cleanup_err) = self.delete(name).await {
                 tracing::warn!(
@@ -331,8 +419,7 @@ impl LxcSandboxDriver {
             }
             return Err(err);
         }
-
-        Ok((name.to_owned(), options.core_port))
+        Ok(())
     }
 
     pub async fn start(&self, name: &str) -> Result<(), LxcError> {
