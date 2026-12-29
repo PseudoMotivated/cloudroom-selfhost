@@ -126,6 +126,15 @@ impl DesiredSandboxState {
         }
     }
 
+    /// Idle sleep preserves `Archived`; any other desired state transitions to `Stopped`.
+    #[must_use]
+    pub const fn after_idle_sleep(self) -> Self {
+        match self {
+            Self::Archived => Self::Archived,
+            Self::Running | Self::Stopped => Self::Stopped,
+        }
+    }
+
     pub fn to_sats_json(self) -> Value {
         match self {
             Self::Running => json!({ "running": [] }),
@@ -197,6 +206,28 @@ impl SandboxLifecycle {
     #[must_use]
     pub const fn is_running(&self) -> bool {
         matches!(self, Self::Running(_))
+    }
+
+    /// Updates `session_id` only for variants that can hold one (`Running`, `Stopped`).
+    #[must_use]
+    pub fn with_session(self, session_id: Option<String>) -> Self {
+        match self {
+            Self::Running(_) => Self::Running(session_id),
+            Self::Stopped(_) => Self::Stopped(session_id),
+            Self::Provisioning => Self::Provisioning,
+            Self::Missing => Self::Missing,
+        }
+    }
+
+    /// Computes lifecycle after a stop attempt given the observed LXD state.
+    #[must_use]
+    pub fn after_stop(self, observed: LxcObservedState) -> Self {
+        match observed {
+            LxcObservedState::Missing => Self::Missing,
+            LxcObservedState::Running | LxcObservedState::Stopped => {
+                Self::Stopped(self.session_id().map(ToOwned::to_owned))
+            }
+        }
     }
 
     /// Enforce legal sandbox lifecycle transitions:
@@ -833,6 +864,104 @@ pub enum ReaperAction {
     Keep,
     Sleep,
     Delete,
+}
+
+/// Observed LXD container state used for explicit wake/stop planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LxcObservedState {
+    Missing,
+    Stopped,
+    Running,
+}
+
+/// Explicit wake plan derived from `(has_record, LxcObservedState)`.
+/// Unregistered containers that already exist in LXD cannot fall through to `CreateFromTemplate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxWakePlan {
+    Reuse,
+    Resume,
+    CreateFromTemplate,
+    OrphanedExisting(LxcObservedState),
+}
+
+#[must_use]
+pub const fn resolve_wake_plan(has_record: bool, observed: LxcObservedState) -> SandboxWakePlan {
+    match (has_record, observed) {
+        (true, LxcObservedState::Running) => SandboxWakePlan::Reuse,
+        (true, LxcObservedState::Stopped) => SandboxWakePlan::Resume,
+        (_, LxcObservedState::Missing) => SandboxWakePlan::CreateFromTemplate,
+        (false, observed) => SandboxWakePlan::OrphanedExisting(observed),
+    }
+}
+
+/// Outcome of calling Core `POST /v1/drain {"hold": true}` before stopping a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Drained,
+    Busy,
+    Unreachable { reason: String },
+}
+
+impl DrainOutcome {
+    /// Only an explicitly `Busy` Core blocks stopping; drained or dead containers are stoppable.
+    #[must_use]
+    pub const fn is_stoppable(&self) -> bool {
+        !matches!(self, Self::Busy)
+    }
+}
+
+/// Explicit kind for automation records (`loop` vs one-shot `wake`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopKind {
+    Loop,
+    Wake,
+}
+
+impl LoopKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loop => "loop",
+            Self::Wake => "wake",
+        }
+    }
+
+    #[must_use]
+    pub fn from_opt_str(raw: Option<&str>) -> Self {
+        if raw == Some("wake") {
+            Self::Wake
+        } else {
+            Self::Loop
+        }
+    }
+}
+
+/// Explicit origin for automation records (`app` vs `agent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopOrigin {
+    App,
+    Agent,
+}
+
+impl LoopOrigin {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Agent => "agent",
+        }
+    }
+
+    #[must_use]
+    pub fn from_opt_str(raw: Option<&str>) -> Self {
+        if raw == Some("agent") {
+            Self::Agent
+        } else {
+            Self::App
+        }
+    }
 }
 
 const MS_PER_DAY: i64 = 86_400_000;
@@ -1704,6 +1833,60 @@ mod tests {
             .transition(CloudCommandState::Applied)
             .unwrap();
         assert!(applied.transition(CloudCommandState::Cancelled).is_err());
+    }
+
+    #[test]
+    fn wake_plan_drain_and_loop_metadata_enforce_invariants() {
+        assert_eq!(
+            resolve_wake_plan(true, LxcObservedState::Running),
+            SandboxWakePlan::Reuse
+        );
+        assert_eq!(
+            resolve_wake_plan(true, LxcObservedState::Stopped),
+            SandboxWakePlan::Resume
+        );
+        assert_eq!(
+            resolve_wake_plan(false, LxcObservedState::Missing),
+            SandboxWakePlan::CreateFromTemplate
+        );
+        assert_eq!(
+            resolve_wake_plan(false, LxcObservedState::Running),
+            SandboxWakePlan::OrphanedExisting(LxcObservedState::Running)
+        );
+        assert_eq!(
+            resolve_wake_plan(false, LxcObservedState::Stopped),
+            SandboxWakePlan::OrphanedExisting(LxcObservedState::Stopped)
+        );
+
+        assert_eq!(
+            DesiredSandboxState::Archived.after_idle_sleep(),
+            DesiredSandboxState::Archived
+        );
+        assert_eq!(
+            DesiredSandboxState::Running.after_idle_sleep(),
+            DesiredSandboxState::Stopped
+        );
+        assert_eq!(
+            SandboxLifecycle::Provisioning.with_session(Some("s1".into())),
+            SandboxLifecycle::Provisioning
+        );
+        assert_eq!(
+            SandboxLifecycle::Running(Some("s1".into())).after_stop(LxcObservedState::Running),
+            SandboxLifecycle::Stopped(Some("s1".into()))
+        );
+        assert_eq!(
+            SandboxLifecycle::Running(Some("s1".into())).after_stop(LxcObservedState::Missing),
+            SandboxLifecycle::Missing
+        );
+
+        assert!(DrainOutcome::Drained.is_stoppable());
+        assert!(!DrainOutcome::Busy.is_stoppable());
+        assert!(DrainOutcome::Unreachable { reason: "timeout".into() }.is_stoppable());
+
+        assert_eq!(LoopKind::from_opt_str(Some("wake")).as_str(), "wake");
+        assert_eq!(LoopKind::from_opt_str(None).as_str(), "loop");
+        assert_eq!(LoopOrigin::from_opt_str(Some("agent")).as_str(), "agent");
+        assert_eq!(LoopOrigin::from_opt_str(None).as_str(), "app");
     }
 }
 
