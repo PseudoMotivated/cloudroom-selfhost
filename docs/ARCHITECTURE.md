@@ -80,12 +80,11 @@ Optional Cloudroom plugin that subscribes to local GUI project/thread/event chan
 
 ### `patches/gui-selfhost-bootstrap.patch`
 
-Four-file patch applied to upstream `davidondrej/cloudroom` `gui/`:
+Three-file patch applied to upstream `davidondrej/cloudroom` `gui/`:
 
 - `account-auth.ts` — adds startup bootstrap (`CLOUDROOM_SELFHOST_BOOTSTRAP=1`) against `GET ${CLOUDROOM_WEBSITE_URL}/api/desktop/handoff`, and switches Codex sign-in to OpenAI's Device Code flow when running headlessly on a remote server.
 - `delivery.ts` — invokes bootstrap once at startup when no account credentials are stored.
 - `commands.ts` — exposes bootstrap on the Cloudroom service facade.
-- `account.ts` — uses `configuredWebsite()` instead of a hardcoded website URL in callback links.
 
 ---
 
@@ -144,7 +143,7 @@ Credentials for supported agent harnesses and GitHub are stored in SpacetimeDB (
 | LXD daemon | Unix socket | Service user in `lxd` group (`core.https_address` unset) |
 | Sandbox Core API | `127.0.0.1:20000..29999` -> container `:9840` | Host loopback only |
 
-Each sandbox runs unprivileged (`security.privileged=false`) with `cloudroom-core` under user `cloudroom` and agent processes under `cloudroom-agent` (primary group only, no `sudo`).
+Each sandbox runs unprivileged (`security.privileged=false`) behind `cloudroom-sandbox-acl`, with `cloudroom-core` under `cloudroom` and agent processes under `cloudroom-agent` (granted passwordless `sudo` inside the disposable container).
 
 `cloudroom-sandbox-acl` attached to `cloudroom-br0` (`10.244.0.1/24`) blocks:
 

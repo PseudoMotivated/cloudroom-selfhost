@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotently configure an isolated Incus/LXD bridge, ACL, and profile for Cloudroom sandboxes.
+# Idempotently configure an isolated LXD bridge, ACL, and profile for Cloudroom sandboxes.
 # Blocks container-to-container traffic and host/LAN RFC1918 traffic while
 # permitting outbound internet, bridge DNS, and control-plane callbacks on the bridge gateway.
 set -euo pipefail
@@ -72,15 +72,8 @@ command -v python3 >/dev/null || fail "python3 is required to compute ACL CIDR r
 
 detect_cli() {
   case "$BACKEND" in
-    incus) command -v incus >/dev/null || fail "incus CLI not found"; echo incus ;;
-    lxd)   command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
-    auto)
-      if command -v incus >/dev/null; then echo incus
-      elif command -v lxc >/dev/null; then echo lxc
-      else fail "neither incus nor lxc (LXD) CLI found"
-      fi
-      ;;
-    *) fail "invalid --backend: $BACKEND (expected auto, incus, or lxd)" ;;
+    lxd) command -v lxc >/dev/null || fail "lxc (LXD) CLI not found"; echo lxc ;;
+    *) fail "invalid --backend: $BACKEND (only lxd is supported)" ;;
   esac
 }
 
@@ -281,7 +274,7 @@ else
 fi
 
 # 2. Network ACL.
-# NOTE: In Incus/LXD ACLs, drop/reject rules take precedence over allow rules.
+# NOTE: In LXD ACLs, drop/reject rules take precedence over allow rules.
 # Therefore we exclude GW_IP/32 via CIDR complements in the RFC1918/bridge reject rules,
 # explicitly reject all gateway TCP/UDP ports except DNS (53) and CALLBACK_PORT, and
 # include an explicit allow rule for outbound internet.

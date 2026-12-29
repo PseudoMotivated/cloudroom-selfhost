@@ -32,7 +32,7 @@
 
 - name: Install the Tailnet Serve unit
   ansible.builtin.copy:
-    src: "{{ cloudroom_repo_root }}/ops/systemd/cloudroom-tailscale-serve.service"
+    src: "{{ cloudroom_repo_root }}/infra/systemd/cloudroom-tailscale-serve.service"
     dest: /etc/systemd/system/cloudroom-tailscale-serve.service
     owner: root
     group: root
