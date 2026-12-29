@@ -20,7 +20,6 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Howard Hinnant civil-from-days conversion to ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`).
 pub fn unix_ms_to_iso8601(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
@@ -362,7 +361,6 @@ pub fn parse_sats_bytes(value: &Value) -> Result<Vec<u8>, StoreError> {
     }
 }
 
-/// Escape single quotes for SpacetimeDB SQL string literals.
 pub fn sql_escape(input: &str) -> String {
     input.replace('\'', "''")
 }
@@ -416,8 +414,6 @@ fn parse_sql_rows(body: &Value) -> Result<Vec<HashMap<String, Value>>, StoreErro
     Ok(out)
 }
 
-/// Convert SpacetimeDB 2.x HTTP SQL positional `[tag, payload]` sums and positional products
-/// into canonical named SATS-JSON objects using the `algebraic_type` returned alongside `rows`.
 fn normalize_sats_sql_value(val: Value, ty: &Value) -> Value {
     let Some(ty_obj) = ty.as_object() else {
         return val;
@@ -658,7 +654,6 @@ fn row_to_outbox(row: &HashMap<String, Value>) -> Result<LoopOutboxItem, StoreEr
     })
 }
 
-/// Production `StateStore` backed by SpacetimeDB HTTP SQL + Reducer endpoints.
 #[derive(Clone)]
 pub struct SpacetimeStore {
     client: reqwest::Client,
@@ -1505,7 +1500,6 @@ struct MemoryData {
     cloud_commands: BTreeMap<String, CloudCommandRecord>,
 }
 
-/// In-memory `StateStore` for standalone unit and router tests.
 #[derive(Clone, Default)]
 pub struct MemoryStore {
     inner: Arc<RwLock<MemoryData>>,

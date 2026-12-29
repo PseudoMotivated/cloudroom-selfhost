@@ -48,8 +48,6 @@ struct PersistedIdentity {
     desktop_token: String,
 }
 
-/// Bootstrap authentication policy for `/api/desktop/handoff`.
-/// `RequireToken` always holds a non-empty token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapAuthPolicy {
     OpenLocalOnly,

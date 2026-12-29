@@ -1,6 +1,5 @@
 use thiserror::Error;
 
-/// Errors returned by the Incus/LXD Unix-socket client and sandbox driver.
 #[derive(Debug, Error)]
 pub enum LxcError {
     #[error("LXC API error ({status}): {message}")]
@@ -39,7 +38,6 @@ pub enum LxcError {
 }
 
 impl LxcError {
-    /// Returns `true` when this error represents an HTTP 404 or LXC `error_code` 404.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(
@@ -48,7 +46,6 @@ impl LxcError {
         )
     }
 
-    /// Returns `true` when this error represents a request or operation timeout.
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_))

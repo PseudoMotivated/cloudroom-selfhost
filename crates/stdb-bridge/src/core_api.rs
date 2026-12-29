@@ -21,11 +21,8 @@ use uuid::Uuid;
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Must match `core/src/session/relay.rs` `PARENT_ON_COMPUTER` verbatim.
 pub const PARENT_ON_COMPUTER: &str = "Not delivered: your parent runs on the user's computer, which this message can't reach. It still gets your reply when this turn ends.";
-/// Must match `core/src/session/relay.rs` `PARENT_BUSY` verbatim.
 pub const PARENT_BUSY: &str = "The other thread's Cloudroom is busy or updating. Try again shortly.";
-/// Matches `core/src/session/thread.rs` `NO_SESSION`.
 pub const NO_SESSION: &str = "It has no agent session yet: its setup is still running, or it failed.";
 
 const UNSUPPORTED_SAAS_OPS: &[&str] = &[
@@ -39,7 +36,6 @@ const UNSUPPORTED_SAAS_OPS: &[&str] = &[
     "launch",
 ];
 
-/// Explicit resolution of a cross-sandbox relay target.
 enum RelayTarget {
     Sandbox {
         record: Box<SandboxRecord>,
@@ -327,7 +323,6 @@ async fn handle_relay(
         }
     };
 
-    // `thread pin` records the pin without waking the target sandbox.
     if !action.is_forwarded() {
         let diag = json!({
             "pinned": true,
@@ -387,7 +382,6 @@ async fn handle_relay(
     }
 
     let is_report = action == RelayAction::Report;
-    // Strict body matching `Relayed` (#[serde(deny_unknown_fields)]) in core/src/session/relay.rs.
     let mut relayed = Map::new();
     relayed.insert("request_id".to_owned(), json!(request_id));
     relayed.insert("action".to_owned(), json!(action.as_str()));

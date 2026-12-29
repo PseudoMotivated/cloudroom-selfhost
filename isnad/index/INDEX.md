@@ -1,0 +1,20 @@
+# Isnad Decision Register Index
+
+Living map of the append-only architecture decision register in [`../entries/`](../entries/). Never edit or delete committed `NNNN.md` entries; compose new entries with:
+
+```bash
+python3 isnad/scripts/reglint compose --dir isnad/entries --parents <none|IDs> --source "<locator>" --matn-file -
+python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
+```
+
+## Entries
+
+- [0001.md](../entries/0001.md) — Control-plane split: stateless bridge, loopback SpacetimeDB (`127.0.0.1:3000`, Wasmtime JIT exception), LXD Unix socket, SATS-JSON decoding.
+- [0002.md](../entries/0002.md) — Sandbox network isolation (`cloudroom-br0`, IPv6 off, LXD 5.21+ bridge-level ACL, `GW_IP/32` CIDR complement rules).
+- [0003.md](../entries/0003.md) — Disposable sandbox privilege boundary (agent passwordless `sudo`, primary-group constraint, `CapabilityBoundingSet=~`, non-blocking boot wait, masked `udisks2.service`).
+- [0004.md](../entries/0004.md) — Privileged self-update inbox (`O_NOFOLLOW | O_NONBLOCK`), typed allowlisted operations, template directory `flock`, crash-recovery idempotency, and N-1 atomic template promotion.
+- [0005.md](../entries/0005.md) — CoW storage (`btrfs`/`zfs`), booted credential-free spare sandbox (`room-spare-*`), pre-clone `core.env` validation, and best-effort exec log cleanup.
+- [0006.md](../entries/0006.md) — Sandbox wake, `Provisioning` persistence before Core readiness probe, drain-before-stop reaper, and graceful-stop timeout fallback.
+- [0007.md](../entries/0007.md) — Upstream Cloudroom protocol contracts (zero-diff `core/`, 3-file bootstrap patch, verbatim relay errors, native Cloud VPS flag, Antigravity PTY login, 16-harness discovery contract).
+- [0008.md](../entries/0008.md) — Tailscale Serve caller-proof proxy (`tailnet-gui-proxy.mjs`) and constant-time typed auth proofs (`DesktopPrincipal`, `VerifiedCoreSandbox`).
+- [0009.md](../entries/0009.md) — Engineering hygiene: single `README.md`, black-box E2E-only testing ban, and zero-comment ratchet with `/delete-comment`.

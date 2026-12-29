@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-/**
- * Strictly READ-ONLY exporter of all projects, hosts, environments, threads, and events
- * from every online Cloudroom machine linked to your account via Cloudroom Connect.
- * Zero mutations or deletions at any source.
- *
- * Usage:
- *   node ops/migrate-pull-remote.mjs [--db ~/.gui-cloudroom/cloudroom.db] [--out ./migrate-staging]
- */
 
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
@@ -34,7 +26,6 @@ const { sourceDb, outDir } = parseArgs(process.argv.slice(2));
 mkdirSync(outDir, { recursive: true });
 const STAGING_DB = path.join(outDir, "remote-staging.db");
 
-// Read Connect relay credential strictly read-only from local Cloudroom DB
 const hostDb = new DatabaseSync(sourceDb, { readOnly: true });
 const credRow = hostDb
   .prepare("SELECT value FROM plugin_kv WHERE plugin_id='connect' AND key='relay-credential'")

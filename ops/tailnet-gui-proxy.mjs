@@ -1,16 +1,4 @@
 #!/usr/bin/env node
-/**
- * Zero-dependency Tailnet HTTP + WebSocket reverse proxy for Cloudroom GUI.
- *
- * Cloudroom's gui/apps/server requires `x-cloudroom-caller` (OS-user caller-proof)
- * for browser mutations and WebSockets (/ws, /ws/terminals/*). When accessed over
- * `tailscale serve --bg http://127.0.0.1:39887`, this proxy:
- *   1. Listens strictly on loopback (127.0.0.1:39887 by default).
- *   2. Optionally enforces Tailscale identity headers (`Tailscale-User-Login`).
- *   3. Completes Cloudroom's local filesystem caller-proof handshake automatically.
- *   4. Strips spoofed `x-cloudroom-caller` headers and injects the real token on
- *      every HTTP request and WebSocket upgrade without patching upstream `gui/`.
- */
 
 import http from "node:http";
 import net from "node:net";
@@ -291,7 +279,6 @@ server.on("upgrade", async (req, clientSocket, head) => {
     },
   );
 
-  // If upstream rejects WS with 401 (e.g. GUI restarted), drop cached token so next reconnect succeeds.
   let checkedFirstChunk = false;
   upstreamSocket.on("data", (chunk) => {
     if (!checkedFirstChunk) {

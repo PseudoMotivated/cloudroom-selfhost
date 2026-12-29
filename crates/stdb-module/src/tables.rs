@@ -35,7 +35,6 @@ pub struct LoginEntry {
     pub updated_at_ms: i64,
 }
 
-/// Canonical LXD sandbox record. Only `Running` and `Stopped` lifecycles carry a `session_id`.
 #[spacetimedb::table(accessor = sandbox, public)]
 #[derive(Debug, Clone)]
 pub struct Sandbox {
@@ -63,7 +62,6 @@ pub struct Sandbox {
 #[spacetimedb::table(accessor = history_chunk, public)]
 #[derive(Debug, Clone)]
 pub struct HistoryChunk {
-    /// `"<store_id>/<session_id>/<first:020>-<last:020>.jsonl.gz"`
     #[primary_key]
     pub chunk_key: String,
     #[index(btree)]
@@ -76,8 +74,6 @@ pub struct HistoryChunk {
     pub created_at_ms: i64,
 }
 
-/// Cross-sandbox relay delivery record. `Pending`/`Delivered` cannot hold error strings;
-/// `Failed`/`TargetGone` must hold a reason; terminal states cannot transition again.
 #[spacetimedb::table(accessor = relay_message, public)]
 #[derive(Debug, Clone)]
 pub struct RelayMessage {
@@ -94,7 +90,6 @@ pub struct RelayMessage {
     pub created_at_ms: i64,
 }
 
-/// Automation loop configuration. `LoopMode` prevents `Active` with `interval_secs == 0`.
 #[spacetimedb::table(accessor = automation_loop, public)]
 #[derive(Debug, Clone)]
 pub struct AutomationLoop {
@@ -122,8 +117,6 @@ pub struct LoopSchedule {
     pub loop_id: String,
 }
 
-/// Outbox row for each scheduled loop firing. `LoopRunState` enforces the exact transition
-/// graph `Pending -> Dispatched | Skipped | Failed`, `Dispatched -> Done | Failed`.
 #[spacetimedb::table(accessor = loop_run_outbox, public)]
 #[derive(Debug, Clone)]
 pub struct LoopRunOutbox {
@@ -148,8 +141,6 @@ pub struct DiagnosticLog {
     pub payload_json: String,
     pub created_at_ms: i64,
 }
-
-// Phase-2-ready tables (synced live by plugin/).
 
 #[spacetimedb::table(accessor = project, public)]
 #[derive(Debug, Clone)]
@@ -191,8 +182,6 @@ pub struct ThreadEvent {
     pub payload_json: String,
     pub created_at_ms: i64,
 }
-
-// Phase-2A consolidated SQLite domain tables (explicit compile-time state machines).
 
 #[spacetimedb::table(accessor = environment_row, public)]
 #[derive(Debug, Clone)]

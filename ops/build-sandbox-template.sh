@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Build an immutable Ubuntu 24.04 LXD sandbox template container ready for
-# copy-on-write cloning by crates/lxc-driver.
-# Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent"
-# with passwordless sudo (the disposable LXD sandbox is the security boundary).
 set -euo pipefail
 export PATH="/snap/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
@@ -123,7 +119,6 @@ LAUNCH_ARGS=(--profile default)
 [ -z "$REQUEST_ID" ] || LAUNCH_ARGS+=(-c "user.cloudroom.template.request=$REQUEST_ID")
 $CLI launch "$IMAGE" "$NAME" "${LAUNCH_ARGS[@]}" </dev/null
 
-# Wait for network and systemd readiness inside the container (non-blocking: never wait on snapd.seeded).
 echo "Waiting for container boot and network..."
 $CLI exec "$NAME" -- bash -euo pipefail -c '
   for _ in $(seq 30); do
@@ -204,7 +199,6 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
   gh --version | head -n 1
 '
 
-# Push local Core binary + helper scripts if provided (or found at core/target/release/cloudroom).
 if [ -z "$CORE_BIN" ] && [ -x "$REPO_ROOT/core/target/release/cloudroom" ] && [ -z "$CORE_VERSION" ]; then
   CORE_BIN="$REPO_ROOT/core/target/release/cloudroom"
 fi
@@ -293,7 +287,6 @@ $CLI exec "$NAME" -- bash -euo pipefail -c '
   id cloudroom-agent >/dev/null 2>&1 ||
     useradd --create-home --user-group --shell /bin/bash cloudroom-agent
 
-  # configure.py requires only the primary group.
   usermod -G "" cloudroom-agent
   agent_home=$(getent passwd cloudroom-agent | cut -d: -f6)
   chmod 700 /var/lib/cloudroom "$agent_home"
@@ -318,7 +311,6 @@ EOF
 
   rm -f /etc/cloudroom/core.env
   cat > /etc/cloudroom/core.env.template <<EOF
-# Populated per cloned sandbox by crates/lxc-driver before starting cloudroom.service.
 CLOUDROOM_TOKEN=REPLACE_WITH_64_HEX_TOKEN
 CLOUDROOM_LISTEN=127.0.0.1:9840
 CLOUDROOM_STORE=REPLACE_WITH_STORE_ID
@@ -339,9 +331,6 @@ data["agent_sudo"] = True
 p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
-  # Gate systemd unit on per-sandbox core.env and allow agent sudo inside the disposable container.
-  # CapabilityBoundingSet=~ resets the bounding set to the full available set (an empty value
-  # resets it to 0x0 and breaks cloudroom.service AmbientCapabilities).
   install -d -m 755 /etc/systemd/system/cloudroom.service.d
   cat > /etc/systemd/system/cloudroom.service.d/template-guard.conf <<EOF
 [Unit]
@@ -356,7 +345,6 @@ CapabilityBoundingSet=~
 EOF
   systemctl daemon-reload
   systemctl enable cloudroom.service
-  # Mask desktop removable-disk daemon that can stall headless container shutdown for 25-90s.
   systemctl mask udisks2.service >/dev/null 2>&1 || true
 '
 

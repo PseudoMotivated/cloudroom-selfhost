@@ -1,22 +1,7 @@
-//! Explicit state machines and validated domain types for self-update and
-//! atomic LXD sandbox template promotion.
-//!
-//! Invalid states are rejected at construction and deserialization boundaries:
-//! - Validated newtypes prevent malformed identifiers, paths, refs, and hashes.
-//! - `UpdateSpec` forbids incompatible field combinations across operations.
-//! - `TemplatePointer` guarantees `previous != active` and forbids partial
-//!   provenance on managed generations.
-//! - `TemplatePromotionPhase` enforces strict stage-by-stage transitions and
-//!   restricts failure stages to the phase where they can actually occur.
-
 use crate::StateError;
 use serde::{Deserialize, Serialize};
 
 pub const TEMPLATE_STATE_SCHEMA_VERSION: u32 = 1;
-
-// ---------------------------------------------------------------------------
-// Validated domain primitives
-// ---------------------------------------------------------------------------
 
 macro_rules! validated_string_newtype {
     ($(#[$meta:meta])* $name:ident, $field:literal, $validate:expr) => {
@@ -67,7 +52,6 @@ macro_rules! validated_string_newtype {
 }
 
 validated_string_newtype!(
-    /// Validated self-update request ID (`^[A-Za-z0-9._-]{1,64}$`).
     RequestId,
     "id",
     |s| {
@@ -86,7 +70,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Validated GitHub `owner/repo` identifier.
     GitRepo,
     "repo",
     |s| {
@@ -113,7 +96,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Validated Git branch, tag, or commit ref (`1..=80`, safe subset, no `..`).
     GitRef,
     "ref",
     |s| {
@@ -140,7 +122,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Exact 40-character lowercase hexadecimal Git commit SHA.
     GitSha,
     "builder_sha",
     |s| {
@@ -157,7 +138,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Strict `MAJOR.MINOR.PATCH` version string.
     SemVer,
     "core_version",
     |s| {
@@ -180,7 +160,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Exact 64-character lowercase SHA-256 hex digest.
     Sha256Hex,
     "core_sha256",
     |s| {
@@ -197,7 +176,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Valid LXD instance name (`^[a-z][a-z0-9-]{0,62}$`, not ending in `-`).
     TemplateName,
     "template_name",
     |s| {
@@ -227,7 +205,6 @@ validated_string_newtype!(
 );
 
 validated_string_newtype!(
-    /// Trimmed non-empty UTF-8 text without NUL bytes (`1..=4096` bytes).
     NonEmptyText,
     "text",
     |s| {
@@ -244,10 +221,6 @@ validated_string_newtype!(
         Ok(trimmed.to_owned())
     }
 );
-
-// ---------------------------------------------------------------------------
-// 1. Self-Update Request Specification (`spec.json`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,8 +265,6 @@ impl UpdateOperationKind {
     }
 }
 
-/// Closed union of allowed self-update operations.
-/// Each variant carries only the fields valid for that operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOperation {
     Ci {
@@ -347,7 +318,6 @@ impl UpdateOperation {
     }
 }
 
-/// Strictly validated request written to `/var/lib/cloudroom-selfupdate/spec.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "UpdateSpecWire", into = "UpdateSpecWire")]
 pub struct UpdateSpec {
@@ -510,11 +480,6 @@ impl From<UpdateSpec> for UpdateSpecWire {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Durable Template Registry Pointer State Machine (`template-state.json`)
-// ---------------------------------------------------------------------------
-
-/// Immutable provenance of a built and canary-verified sandbox template generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TemplateGeneration {
@@ -526,8 +491,6 @@ pub struct TemplateGeneration {
     pub promoted_at: NonEmptyText,
 }
 
-/// Either a fully-pinned `Managed` template generation or a pre-registry `Legacy` container.
-/// Partial provenance on a managed generation is unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TemplateSlot {
@@ -569,10 +532,6 @@ impl TemplateSlot {
     }
 }
 
-/// Atomic active/previous template pointer.
-///
-/// Invariant enforced by construction and deserialization:
-/// `previous` is either `None` or has a strictly distinct `TemplateName` from `active`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TemplatePointerWire", into = "TemplatePointerWire")]
 pub struct TemplatePointer {
@@ -631,8 +590,6 @@ impl TemplatePointer {
         self.previous.as_ref()
     }
 
-    /// Promote a verified generation to `active`, shifting prior `active` to `previous`
-    /// and returning any evicted `N-2` template name eligible for garbage collection.
     pub fn promote(
         self,
         candidate: TemplateGeneration,
@@ -660,7 +617,6 @@ impl TemplatePointer {
         Ok((next, evicted))
     }
 
-    /// Swap `active` and `previous`. Rejected when no `previous` generation exists.
     pub fn rollback(self) -> Result<Self, StateError> {
         let Some(prev) = self.previous else {
             return Err(StateError::IllegalTransition {
@@ -672,7 +628,6 @@ impl TemplatePointer {
     }
 }
 
-/// Closed set of stages at which a template candidate can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateFailureStage {
@@ -727,7 +682,6 @@ impl CandidateFailureStage {
     }
 }
 
-/// Validated fields describing a failed candidate build or canary verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CandidateFailureRecord {
@@ -741,7 +695,6 @@ pub struct CandidateFailureRecord {
     pub finished_at: NonEmptyText,
 }
 
-/// Terminal record of the most recent template update candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CandidateOutcome {
@@ -760,7 +713,6 @@ pub enum CandidateOutcome {
     },
 }
 
-/// Persisted template registry state (`/var/lib/cloudroom-selfupdate/template-state.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     try_from = "TemplateRegistryStateWire",
@@ -863,7 +815,6 @@ impl TemplateRegistryState {
         ))
     }
 
-    /// Record a failed candidate without altering the active/previous pointer.
     #[must_use]
     pub fn record_failure(self, failure: CandidateFailureRecord) -> Self {
         Self {
@@ -889,10 +840,6 @@ impl TemplateRegistryState {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Explicit Staged Promotion State Machine (`Idle -> Building -> Canary -> Terminal`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplatePromotionPhase {
@@ -1141,10 +1088,6 @@ impl TemplatePromotionPhase {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Validated Self-Update Result (`result.json`)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateResultStatus {
@@ -1209,19 +1152,15 @@ mod tests {
         let parsed: UpdateSpec = serde_json::from_str(valid_tpl).unwrap();
         assert_eq!(parsed.operation.kind(), UpdateOperationKind::Template);
 
-        // coreVersion on ci is unrepresentable
         let bad_ci = r#"{"id":"upd-2","source":"ci","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost","coreVersion":"0.1.9"}"#;
         assert!(serde_json::from_str::<UpdateSpec>(bad_ci).is_err());
 
-        // ref on template_rollback is unrepresentable
         let bad_rb = r#"{"id":"upd-3","source":"template_rollback","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost"}"#;
         assert!(serde_json::from_str::<UpdateSpec>(bad_rb).is_err());
 
-        // unknown field rejected
         let extra = r#"{"id":"upd-4","source":"ci","ref":"main","repo":"PseudoMotivated/cloudroom-selfhost","evil":1}"#;
         assert!(serde_json::from_str::<UpdateSpec>(extra).is_err());
 
-        // path traversal in ref rejected
         let traversal = r#"{"id":"upd-5","source":"ci","ref":"../etc","repo":"PseudoMotivated/cloudroom-selfhost"}"#;
         assert!(serde_json::from_str::<UpdateSpec>(traversal).is_err());
     }
@@ -1239,10 +1178,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seeded.active_template_name().as_str(), "cloudroom-sandbox");
-        // Cannot rollback with no previous generation
         assert!(seeded.clone().rollback(req1.clone(), ts.clone()).is_err());
 
-        // First promotion keeps legacy as previous, evicts nothing
         let g1 = make_gen("cloudroom-sandbox-gen1", 'a', "0.1.1");
         let (st1, evicted1) = seeded
             .promote(req1.clone(), g1.clone(), ts.clone())
@@ -1257,10 +1194,8 @@ mod tests {
             "cloudroom-sandbox"
         );
 
-        // Promoting the active name again is illegal
         assert!(st1.clone().promote(req2.clone(), g1, ts.clone()).is_err());
 
-        // Second promotion shifts gen1 to previous and evicts legacy
         let g2 = make_gen("cloudroom-sandbox-gen2", 'b', "0.1.2");
         let (st2, evicted2) = st1.promote(req2, g2, ts.clone()).unwrap();
         assert_eq!(evicted2.unwrap().as_str(), "cloudroom-sandbox");
@@ -1273,7 +1208,6 @@ mod tests {
             "cloudroom-sandbox-gen1"
         );
 
-        // Rollback swaps active and previous cleanly
         let st3 = st2.rollback(req3, ts).unwrap();
         assert_eq!(
             st3.active_template_name().as_str(),
@@ -1284,7 +1218,6 @@ mod tests {
             "cloudroom-sandbox-gen2"
         );
 
-        // Failure recording preserves active/previous pointer and round-trips cleanly
         let st4 = st3.record_failure(CandidateFailureRecord {
             request_id: RequestId::new("upd-4").unwrap(),
             candidate_name: TemplateName::new("cloudroom-sandbox-bad").unwrap(),
@@ -1320,7 +1253,6 @@ mod tests {
             )
             .unwrap();
 
-        // Cannot fail with a canary stage during Building
         assert!(
             building
                 .clone()
@@ -1331,10 +1263,8 @@ mod tests {
                 .is_err()
         );
 
-        // Cannot jump straight from Building to Promoted
         assert!(building.clone().promote(None, ts.clone()).is_err());
 
-        // Mismatched pinned Core version rejected before canary
         let wrong_ver = make_gen("cloudroom-sandbox-cand1", 'c', "0.1.9");
         assert!(
             building
@@ -1348,7 +1278,6 @@ mod tests {
             .begin_canary(right_gen.clone(), canary_name)
             .unwrap();
 
-        // Cannot fail with a build stage during VerifyingCanary
         assert!(
             canary
                 .clone()
@@ -1365,7 +1294,6 @@ mod tests {
         assert!(evicted.is_none());
         assert_eq!(promoted.label(), "promoted");
         assert_eq!(registry.active_template_name(), &right_gen.name);
-        // Terminal phase cannot transition again
         assert!(
             promoted
                 .fail(

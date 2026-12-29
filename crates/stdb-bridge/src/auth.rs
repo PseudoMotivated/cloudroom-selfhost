@@ -5,17 +5,12 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http::HeaderMap;
 use ring::digest::{SHA256, digest};
 
-/// Proof that a desktop/plugin request passed constant-time credential verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopPrincipal {
     AccountBasic { account_id: String },
     DesktopBearer,
 }
 
-/// Proof that a `/api/core/*` request passed constant-time token verification against
-/// `sandbox.core_token` and matched `x-cloudroom-store`.
-///
-/// Handlers that accept `&VerifiedCoreSandbox` cannot be called with an unverified `SandboxRecord`.
 #[derive(Debug, Clone)]
 pub struct VerifiedCoreSandbox(SandboxRecord);
 

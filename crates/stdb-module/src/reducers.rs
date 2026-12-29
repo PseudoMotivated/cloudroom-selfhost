@@ -66,10 +66,6 @@ fn clear_loop_schedules(ctx: &ReducerContext, loop_id: &str) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Config / Secrets / Logins
-// ---------------------------------------------------------------------------
-
 #[spacetimedb::reducer]
 pub fn set_config(
     ctx: &ReducerContext,
@@ -147,10 +143,6 @@ pub fn delete_login(ctx: &ReducerContext, name: String) -> Result<(), String> {
     ctx.db.login_entry().name().delete(&name);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Sandboxes (explicit SandboxLifecycle state machine)
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 #[spacetimedb::reducer]
@@ -265,10 +257,6 @@ pub fn delete_sandbox(ctx: &ReducerContext, thread_id: String) -> Result<(), Str
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// History chunks
-// ---------------------------------------------------------------------------
-
 #[spacetimedb::reducer]
 pub fn put_history_chunk(
     ctx: &ReducerContext,
@@ -299,10 +287,6 @@ pub fn put_history_chunk(
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Cross-sandbox relay (explicit RelayDeliveryState state machine)
-// ---------------------------------------------------------------------------
 
 #[spacetimedb::reducer]
 pub fn enqueue_relay(
@@ -349,10 +333,6 @@ pub fn ack_relay(
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Automation loops & native scheduling (explicit LoopMode + LoopRunState)
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 #[spacetimedb::reducer]
@@ -478,10 +458,6 @@ pub fn ack_loop_run(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostics
-// ---------------------------------------------------------------------------
-
 #[spacetimedb::reducer]
 pub fn append_diagnostic(
     ctx: &ReducerContext,
@@ -501,10 +477,6 @@ pub fn append_diagnostic(
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Phase-2 tables (explicit ThreadLifecycleState)
-// ---------------------------------------------------------------------------
 
 #[spacetimedb::reducer]
 pub fn upsert_project(
@@ -612,10 +584,6 @@ pub fn append_thread_event(
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Phase-2A Consolidated SQLite Domain Reducers
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 #[spacetimedb::reducer]

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Package the pinned runtime dependencies with prebuilt bridge and WASM artifacts.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

@@ -267,8 +267,6 @@ impl WakeSource {
     }
 }
 
-/// API view states for `/api/desktop/sandboxes`.
-/// Only `Awake` carries a live `SandboxRecord` and optional startup timing.
 enum SandboxViewState<'a> {
     New,
     Awake {
@@ -419,7 +417,6 @@ async fn build_core_env(
             env.insert(k, v);
         }
     }
-    // Inject GH_TOKEN from saved native "github" login if not explicitly overridden by env_secret
     if !env.contains_key("GH_TOKEN") {
         let gh_allowed = match secrets {
             None => true,
@@ -769,7 +766,6 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
     }
 }
 
-// Match the portable file payloads in upstream gui's cloudroom/sandboxes.ts.
 fn portable_login_files(name: &str, payload: &Value) -> Vec<(String, String, &'static str)> {
     let mut files = Vec::new();
     let mut add = |path: &str, content: &str| {
@@ -1028,8 +1024,6 @@ async fn ensure_sandbox_awake(
             let now = now_ms();
             let initial_session = non_empty_str(body.get("session"))
                 .or_else(|| existing.as_ref().and_then(|r| r.session_id().map(ToOwned::to_owned)));
-            // Persist as `Provisioning` before Core readiness probing so retries never re-clone
-            // over an already-created container if Core fails to start.
             let rec = SandboxRecord {
                 thread_id: thread.to_owned(),
                 sandbox_name: created_name,
@@ -1442,8 +1436,6 @@ async fn handle_vps(_state: &AppState, body: &Map<String, Value>) -> Result<Valu
         return Ok(json!({ "code": "SELFHOST", "expiresAt": null }));
     }
 
-    // Report VPS as disconnected so the UI treats this self-hosted LXD backend as native "Cloud"
-    // rather than labeling threads as "VPS".
     Ok(json!({
         "connected": false,
         "name": null,
@@ -1902,7 +1894,6 @@ async fn handle_antigravity(
             }
         }
         "begin" => {
-            // Reap stale sign-in attempts older than 10 minutes
             {
                 let mut map = state.agy_logins.lock().await;
                 let stale: Vec<String> = map
@@ -1928,8 +1919,6 @@ async fn handle_antigravity(
                 .await
                 .map_err(|e| format!("failed to create agy login temp dir: {e}"))?;
 
-            // Exact upstream mechanism from cloudroom/gui/plugins/accounts/src/antigravity.ts:
-            // runs official `agy acp --login --disable-telemetry` inside a PTY via `script`.
             let script_cmd = "cat | /usr/bin/script -q -c 'stty cols 4000 2>/dev/null; exec \"$AGY_BIN\" acp --login --disable-telemetry' /dev/null";
             let mut cmd = Command::new("/bin/sh");
             #[cfg(unix)]
@@ -1979,7 +1968,6 @@ async fn handle_antigravity(
                 }
             }
 
-            // Keep draining stdout in the background so agy never blocks on a full pipe.
             tokio::spawn(async move {
                 let mut drain = [0u8; 2048];
                 while let Ok(n) = stdout.read(&mut drain).await {
@@ -2105,7 +2093,6 @@ async fn handle_antigravity(
                 .await
                 .map_err(|e| e.to_string())?;
 
-            // Also push the fresh token + catalog into any already-running Cloud LXD sandboxes
             if let Ok(sandboxes) = store.list_sandboxes().await {
                 for sbx in sandboxes {
                     if sbx.desired_state == DesiredSandboxState::Running
@@ -3107,7 +3094,6 @@ pub async fn handle_desktop_route(
 ) -> Response {
     let route = raw_route.trim_end_matches('/');
 
-    // Local bootstrap endpoints (no desktop token required yet).
     if (route == "handoff" && (method == Method::GET || method == Method::POST))
         || (route == "redeem" && method == Method::POST)
     {

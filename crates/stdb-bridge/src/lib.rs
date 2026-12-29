@@ -536,7 +536,6 @@ mod tests {
         let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
         let client = reqwest::Client::new();
 
-        // Wake gates on Core HTTP readiness; the mock driver allocates 20000 first.
         let stub_core = Router::new().route(
             "/v1/health",
             axum::routing::get(|| async { Json(json!({ "status": "ready" })) }),
@@ -546,7 +545,6 @@ mod tests {
             let _ = axum::serve(stub_listener, stub_core).await;
         });
 
-        // /health
         let health: Value = client
             .get(format!("{base}/health"))
             .send()
@@ -558,7 +556,6 @@ mod tests {
         assert_eq!(health["ok"], true);
         assert_eq!(health["stdbOk"], true);
 
-        // /loops/templates.json
         let tpl: Value = client
             .get(format!("{base}/loops/templates.json"))
             .send()
@@ -569,7 +566,6 @@ mod tests {
             .unwrap();
         assert_eq!(tpl, json!([]));
 
-        // handoff requires bootstrap token when configured
         let unauth = client
             .post(format!("{base}/api/desktop/handoff"))
             .send()
@@ -588,7 +584,6 @@ mod tests {
             .unwrap();
         assert_eq!(handoff["sandboxes"]["token"], "a".repeat(64));
 
-        // desktop route rejects unauthenticated
         let resp = client
             .post(format!("{base}/api/desktop/sandboxes"))
             .json(&json!({ "action": "mode" }))
@@ -597,7 +592,6 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // desktop Basic auth works + wake creates sandbox
         let wake: Value = client
             .post(format!("{base}/api/desktop/sandboxes"))
             .header("Authorization", format!("Basic {basic}"))
@@ -611,7 +605,6 @@ mod tests {
         assert_eq!(wake["state"], "awake");
         assert_eq!(wake["startup"]["source"], "template");
 
-        // unlimited usage
         let usage: Value = client
             .post(format!("{base}/api/desktop/usage"))
             .header("Authorization", format!("Basic {basic}"))
@@ -657,7 +650,6 @@ mod tests {
         let base = spawn_router(Arc::new(AppState::new(test_config(None), store, driver))).await;
         let client = reqwest::Client::new();
 
-        // /api/core/uploads
         let uploads: Value = client
             .post(format!("{base}/api/core/uploads"))
             .bearer_auth("core-tok-1")
@@ -671,7 +663,6 @@ mod tests {
             .unwrap();
         let put_url = uploads["uploads"][0]["url"].as_str().unwrap().to_owned();
 
-        // PUT gzip chunk
         let chunk1 = gzip_jsonl(&[
             json!({ "sequence": 1, "kind": "a" }),
             json!({ "sequence": 2, "kind": "b" }),
@@ -685,7 +676,6 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // Duplicate PUT with If-None-Match: * returns 412
         let dup = client
             .put(&put_url)
             .header("If-None-Match", "*")
@@ -695,7 +685,6 @@ mod tests {
             .unwrap();
         assert_eq!(dup.status(), StatusCode::PRECONDITION_FAILED);
 
-        // Overlapping chunk tests deduplication
         let chunk2 = gzip_jsonl(&[
             json!({ "sequence": 2, "kind": "b-dup" }),
             json!({ "sequence": 3, "kind": "c" }),
@@ -723,7 +712,6 @@ mod tests {
         assert_eq!(page["records"].as_array().unwrap().len(), 3);
         assert_eq!(page["records"][1]["kind"], "b");
 
-        // /api/core/thread mismatch -> 409, continue -> 200
         let mismatch = client
             .post(format!("{base}/api/core/thread"))
             .bearer_auth("core-tok-1")
@@ -744,7 +732,6 @@ mod tests {
             .unwrap();
         assert_eq!(cont.status(), StatusCode::OK);
 
-        // /api/core/push -> 404
         let push = client
             .post(format!("{base}/api/core/push"))
             .bearer_auth("core-tok-1")
@@ -788,7 +775,6 @@ mod tests {
         let driver = Arc::new(MockDriver::default());
         let now = now_ms();
 
-        // Target parent sandbox is stopped and should be woken on relay
         driver.set_status("cr-thr-parent", SandboxState::Stopped);
         store
             .upsert_sandbox(SandboxRecord {
@@ -812,7 +798,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Child sandbox pointing to cloud parent
         store
             .upsert_sandbox(SandboxRecord {
                 thread_id: "thr_child".to_owned(),
@@ -835,7 +820,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Orphan child whose parent runs on the user's computer
         store
             .upsert_sandbox(SandboxRecord {
                 thread_id: "thr_orphan".to_owned(),
@@ -866,7 +850,6 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
 
-        // Relay tell with extra fields gets stripped to strict `Relayed` schema
         let resp = client
             .post(format!("{base}/api/core/relay"))
             .bearer_auth("child-tok")
@@ -895,7 +878,6 @@ mod tests {
             RelayDeliveryState::Delivered
         );
 
-        // Local parent missing -> 410 verbatim PARENT_ON_COMPUTER
         let gone = client
             .post(format!("{base}/api/core/relay"))
             .bearer_auth("orphan-tok")
@@ -926,7 +908,6 @@ mod tests {
         let base = spawn_router(state).await;
         let client = reqwest::Client::new();
 
-        // Unauthorized without token
         let unauth = client
             .get(format!("{base}/api/stdb/snapshot"))
             .send()
@@ -934,7 +915,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Sync project
         let p = client
             .post(format!("{base}/api/stdb/sync/project"))
             .bearer_auth(&token)
@@ -949,7 +929,6 @@ mod tests {
             .unwrap();
         assert_eq!(p.status(), StatusCode::OK);
 
-        // Sync thread
         let t = client
             .post(format!("{base}/api/stdb/sync/thread"))
             .bearer_auth(&token)
@@ -964,7 +943,6 @@ mod tests {
             .unwrap();
         assert_eq!(t.status(), StatusCode::OK);
 
-        // Sync event batch + duplicate sequence idempotency
         let e = client
             .post(format!("{base}/api/stdb/sync/event"))
             .bearer_auth(&token)
@@ -980,7 +958,6 @@ mod tests {
             .unwrap();
         assert_eq!(e.status(), StatusCode::OK);
 
-        // Verify snapshot + events deduplication
         let snap: Value = client
             .get(format!("{base}/api/stdb/snapshot"))
             .bearer_auth(&token)
@@ -1122,7 +1099,6 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let now = now_ms();
 
-        // 1. SandboxLifecycle: Missing -> Stopped is forbidden
         store
             .upsert_sandbox(SandboxRecord {
                 thread_id: "thr_sm".to_owned(),
@@ -1155,7 +1131,6 @@ mod tests {
                 .is_err()
         );
 
-        // 2. RelayDeliveryState: terminal Delivered cannot transition again; empty Failed rejected
         let rid = store
             .enqueue_relay("thr_a", "thr_b", "req_1", RelayAction::Tell, "{}")
             .await
@@ -1178,7 +1153,6 @@ mod tests {
                 .is_err()
         );
 
-        // 3. LoopMode: Active(0) rejected
         assert!(
             store
                 .upsert_loop(crate::stdb_client::LoopRecord {
@@ -1196,7 +1170,6 @@ mod tests {
                 .is_err()
         );
 
-        // 4. LoopRunState: Pending -> Done forbidden (must go through Dispatched); Skipped is terminal
         let oid = store.push_outbox("loop_1", "{}");
         assert!(
             store
@@ -1215,7 +1188,6 @@ mod tests {
                 .is_err()
         );
 
-        // 5. ThreadLifecycleState via HTTP: invalid status -> 400, Deleted -> Active -> 409
         let driver = Arc::new(MockDriver::default());
         let cfg = test_config(None);
         let token = cfg.desktop_token.clone();
@@ -1271,7 +1243,6 @@ mod tests {
         let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
         let client = reqwest::Client::new();
 
-        // Batch consolidate projects + environments + threads + events + queued + interactions + commands
         let resp: Value = client
             .post(format!("{base}/api/stdb/consolidate/batch"))
             .bearer_auth(&token)
@@ -1313,7 +1284,6 @@ mod tests {
         assert_eq!(resp["synced"]["commands"], 1);
         assert_eq!(resp["warnings"].as_array().unwrap().len(), 0);
 
-        // Verify snapshot exposes all consolidated counts
         let snap: Value = client
             .get(format!("{base}/api/stdb/snapshot"))
             .bearer_auth(&token)
@@ -1328,7 +1298,6 @@ mod tests {
         assert_eq!(snap["counts"]["pendingInteractions"], 1);
         assert_eq!(snap["counts"]["cloudCommands"], 1);
 
-        // Illegal transition on queued_message: Waiting -> Dispatched (must claim first) -> 409
         let bad_qm = client
             .post(format!("{base}/api/stdb/sync/queued-message"))
             .bearer_auth(&token)
@@ -1344,7 +1313,6 @@ mod tests {
             .unwrap();
         assert_eq!(bad_qm.status(), StatusCode::CONFLICT);
 
-        // Resolve interaction then reject double resolution -> 409
         let ok_res = client
             .post(format!("{base}/api/stdb/sync/interaction"))
             .bearer_auth(&token)

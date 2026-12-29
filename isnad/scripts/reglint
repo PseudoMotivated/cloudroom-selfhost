@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""reglint - read-only validator + draft composer for the append-only register.
+
+Usage:
+  reglint check [PATH ...] [--dir DIR] [--format human|json] [--strict]
+                [--git-base REF | --no-git] [--quiet]
+  reglint compose --parents IDS --source TEXT --matn-file F [--dir DIR]
+                  [--date D]
+  reglint graph [--dir DIR] [--format ascii|dot|json]
+  reglint next-id [--dir DIR]
+
+Rule catalog (see REGISTER_CONTRACT.md):
+  E001 committed file modified, E002 committed file deleted,
+  E003 invalid entry filename, E004 non-sequential ID,
+  E005 filename/header ID mismatch,
+  E101 encoding/line endings, E102 malformed header, E103 parents syntax,
+  E104 empty source, E105 invalid date,
+  E201 missing parent, E202 non-causal parent, E203 redundant parent,
+  E301 ancestor block on root, E302 missing ancestor block,
+  E303 ancestor set mismatch, E304 ancestor order violation,
+  E305 verbatim mismatch, E306 stray content in ancestor block,
+  E401 matn sentinel missing/mismatched/mis-separated, E402 empty matn,
+  E403 dangling ID reference, E404 reserved sentinel in matn,
+  W101 non-monotonic date, W401 ID pattern inside code fence,
+  W402 trailing whitespace / final newline drift.
+
+Exit codes: 0 pass, 1 violations, 2 usage/IO/git failure.
+Zero dependencies. Python 3.11+ stdlib only.
+"""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+SCHEMA_VERSION = 1
+HEADER_FIELDS = ("id", "parents", "source", "date")
+ENTRY_RE = re.compile(r"^(\d{4,})\.md$")
+ID_TOKEN_RE = re.compile(r"\b(\d{4,})\.md\b")
+SIGIL_RE = re.compile(r"(?:#|hadith\s+|entry\s+|ref\s+)(\d{4,})\b",
+                       re.IGNORECASE)
+ZEROPAD_RE = re.compile(r"(?<![\w:.])(0\d{3,})(?!\d)")
+TIME_RE = re.compile(r"\b\d{2}:\d{2}\b")
+HEX_RE = re.compile(r"\b0[xXoO][0-9a-fA-F]+\b")
+SENT_ANCESTORS = "<!-- REGISTER:ANCESTORS -->"
+SENT_ENTRY_RE = re.compile(r"^<!-- REGISTER:ENTRY (\d{4,}) -->$")
+SENT_MATN_RE = re.compile(r"^<!-- REGISTER:MATN (\d{4,}) -->$")
+SENT_ANY_RE = re.compile(r"^<!-- REGISTER:[A-Z]+( \d{4,})? -->$")
+ALLOWLIST = {"REGISTER_CONTRACT.md", "INDEX.md"}
+
+RULES = {
+    "E001": "Immutability: committed file modified",
+    "E002": "Immutability: committed file deleted",
+    "E003": "Folder integrity: invalid entry filename",
+    "E004": "Folder integrity: non-sequential ID",
+    "E005": "Folder integrity: filename/header ID mismatch",
+    "E101": "Encoding: must be UTF-8, LF, no BOM",
+    "E102": "Header: exactly id, parents, source, date in order",
+    "E103": "Header: parents syntax",
+    "E104": "Header: source must be non-empty",
+    "E105": "Header: date must be YYYY-MM-DD or UTC timestamp",
+    "E201": "DAG: parent must exist",
+    "E202": "DAG: parent must predate child",
+    "E203": "Branch rule: minimal direct parents",
+    "E301": "Ancestor block: forbidden on roots",
+    "E302": "Ancestor block: required on children",
+    "E303": "Ancestor block: must equal transitive closure",
+    "E304": "Ancestor block: ascending order, no dupes",
+    "E305": "Ancestor rule: verbatim copy",
+    "E306": "Ancestor block: no stray content, exact separators",
+    "E401": "Matn: sentinel missing, mismatched, or mis-separated",
+    "E402": "Matn: must be non-empty",
+    "E403": "Matn: no references outside ancestor closure",
+    "E404": "Matn: no raw sentinels outside code fences",
+    "W101": "Date: child older than parent",
+    "W401": "Matn: possible ID reference inside code fence",
+    "W402": "Format: trailing whitespace / final newline drift",
+}
+
+
+@dataclass
+class Diag:
+    code: str
+    file: object  # filename or None for register-level
+    line: object  # 1-based or None
+    message: str
+    expected: object = None
+    actual: object = None
+    fix_hint: str = ""
+    diff: str = ""
+
+    @property
+    def severity(self):
+        return "warning" if self.code.startswith("W") else "error"
+
+
+@dataclass
+class Entry:
+    id: str
+    path: str
+    header: list = field(default_factory=list)  # 4 raw lines
+    parents: list = field(default_factory=list)
+    source: str = ""
+    date: str = ""
+    matn_core: str = ""      # stripped matn body (no edge blank lines)
+    matn_lines: list = field(default_factory=list)  # raw matn lines
+    matn_start: int = 0      # 1-based line of first matn line
+    embedded: list = field(default_factory=list)  # (id, text, line)
+    fatal: bool = False      # E101: skip deeper checks
+    parents_broken: bool = False  # E103: parents line unusable
+
+    def atom(self):
+        return "\n".join(self.header) + "\n\n" + self.matn_core + "\n"
+
+    def atom_hash(self):
+        return hashlib.sha256(self.atom().encode("utf-8")).hexdigest()
+
+
+def fail(msg):
+    print(f"reglint: {msg}", file=sys.stderr)
+    return 2
+
+
+def is_fence(line):
+    s = line.strip()
+    return s.startswith("```") or s.startswith("~~~")
+
+
+def scan_outside_fences(lines):
+    """Yield (index, line, in_fence_after_processing_this_line)."""
+    in_fence = False
+    for i, line in enumerate(lines):
+        if is_fence(line):
+            yield i, line, True
+            in_fence = not in_fence
+        else:
+            yield i, line, in_fence
+
+
+# --- parsing ------------------------------------------------------------
+
+def read_entry(path, fname):
+    """Parse one entry file. Returns (Entry|None, [Diag])."""
+    diags = []
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        return None, [Diag("E003", fname, None, f"unreadable file: {e}",
+                            fix_hint="Check path and permissions.")]
+    fatal_enc = False
+    if raw.startswith(b"\xef\xbb\xbf"):
+        diags.append(Diag("E101", fname, 1, "UTF-8 BOM present.",
+                           fix_hint="Save as plain UTF-8 without BOM."))
+        fatal_enc = True
+    if b"\r" in raw:
+        diags.append(Diag("E101", fname, 1, "CR byte found (need LF only).",
+                           fix_hint="Convert line endings to LF."))
+        fatal_enc = True
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        diags.append(Diag("E101", fname, 1, f"invalid UTF-8: {e}.",
+                           fix_hint="Re-save the file as UTF-8."))
+        ent = Entry(id="?", path=path, fatal=True)
+        return ent, diags
+    if fatal_enc:
+        return Entry(id="?", path=path, fatal=True), diags
+    if not text.endswith("\n"):
+        diags.append(Diag("W402", fname, None, "missing final newline.",
+                           fix_hint="End the file with exactly one newline."))
+    elif text.endswith("\n\n"):
+        diags.append(Diag("W402", fname, None,
+                           "more than one trailing newline.",
+                           fix_hint="End the file with exactly one newline."))
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    if len(lines) < 6:
+        diags.append(Diag("E102", fname, 1, "file too short for header.",
+                           fix_hint="Rebuild via `reglint compose`."))
+        return Entry(id="?", path=path, fatal=True), diags
+
+    # header: exactly 4 lines, fixed order, "field: value", no trailing space
+    header_ok = True
+    seen = []
+    for i in range(4):
+        m = re.match(r"^([a-z_]+): (.*)$", lines[i])
+        if not m or (lines[i] != lines[i].rstrip()
+                      and m.group(2).strip() != ""):
+            diags.append(Diag(
+                "E102", fname, i + 1,
+                f"header line {i + 1} must be `field: value` exactly.",
+                fix_hint="Rebuild via `reglint compose`."))
+            header_ok = False
+            break
+        seen.append((m.group(1), m.group(2)))
+    if header_ok and [k for k, _ in seen] != list(HEADER_FIELDS):
+        diags.append(Diag(
+            "E102", fname, 1,
+            f"header fields must be exactly {', '.join(HEADER_FIELDS)}.",
+            actual={"fields": [k for k, _ in seen]},
+            fix_hint="Remove unknown fields; fix the order."))
+        header_ok = False
+    if not header_ok:
+        return Entry(id="?", path=path, fatal=True), diags
+    hid, hparents, hsource, hdate = (v for _, v in seen)
+    ent = Entry(id=hid, path=path, header=lines[:4], source=hsource,
+                date=hdate)
+
+    stem = fname[:-3] if fname.endswith(".md") else fname
+    if not re.fullmatch(r"\d{4,}", hid) or hid != stem:
+        diags.append(Diag("E005", fname, 1,
+                           f"header id `{hid}` must match filename `{fname}`.",
+                           expected={"id": stem}, actual={"id": hid},
+                           fix_hint="Fix the id line or rename the file."))
+    # parents syntax
+    if hparents == "none":
+        ent.parents = []
+    else:
+        parts = hparents.split(", ")
+        ok = (len(parts) == len(hparents.split(","))
+              and all(re.fullmatch(r"\d{4,}", p) for p in parts)
+              and len(set(parts)) == len(parts)
+              and [int(p) for p in parts] == sorted(int(p) for p in parts))
+        if not ok or not parts or parts == [""]:
+            diags.append(Diag(
+                "E103", fname, 2,
+                "parents must be `none` or unique ascending IDs "
+                "joined by `, `.",
+                actual={"parents": hparents},
+                fix_hint="Sort, dedupe, and comma-space separate the IDs."))
+            ent.parents_broken = True
+        else:
+            ent.parents = parts
+    if not hsource.strip():
+        diags.append(Diag("E104", fname, 3, "source must be non-empty.",
+                           fix_hint="Add one line saying where this came from."))
+    ok_date = False
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            datetime.strptime(hdate, fmt)
+            ok_date = True
+        except ValueError:
+            pass
+    if not ok_date:
+        diags.append(Diag(
+            "E105", fname, 4,
+            f"date `{hdate}` is not YYYY-MM-DD or UTC timestamp.",
+            fix_hint="Use the entry's creation date."))
+    diags.extend(parse_body(ent, lines, fname))
+    return ent, diags
+
+
+def parse_body(ent, lines, fname):
+    """Structure scan from line 5 on. Fills ent.matn/embedded."""
+    diags = []
+    n = len(lines)
+    if lines[4] != "":
+        diags.append(Diag(
+            "E401", fname, 5,
+            "exactly one blank line must follow the header.",
+            fix_hint="Rebuild via `reglint compose`."))
+        # continue best-effort from line 6 anyway
+    # fence map for lines[5:]
+    fence = {}
+    in_f = False
+    for i in range(5, n):
+        if is_fence(lines[i]):
+            fence[i] = True
+            in_f = not in_f
+        else:
+            fence[i] = in_f
+
+    def is_sent(i, rx):
+        return not fence.get(i, False) and rx.match(lines[i])
+
+    # locate top-level sentinels (column 0, outside fences)
+    anchors = anc_line = matn_line = None
+    matn_id = None
+    matn_count = 0
+    for i in range(5, n):
+        if fence.get(i, False):
+            continue
+        if lines[i] == SENT_ANCESTORS and anchors is None:
+            anchors, anc_line = True, i + 1
+        m = SENT_MATN_RE.match(lines[i])
+        if m:
+            matn_count += 1
+            if matn_line is None:
+                matn_line, matn_id = i + 1, m.group(1)
+    if ent.parents == [] and not ent.parents_broken:
+        # root: no ancestor sentinels allowed
+        for i in range(5, n):
+            if fence.get(i, False):
+                continue
+            if lines[i] == SENT_ANCESTORS or SENT_ENTRY_RE.match(lines[i]):
+                diags.append(Diag(
+                    "E301", fname, i + 1,
+                    "roots must not carry an ancestor block.",
+                    fix_hint="Delete the ancestor block or set parents."))
+                break
+    if ent.parents and anchors is None:
+        diags.append(Diag("E302", fname, 2,
+                           "child is missing <!-- REGISTER:ANCESTORS -->.",
+                           fix_hint="Rebuild via `reglint compose`."))
+    if matn_count == 0:
+        diags.append(Diag("E401", fname, None,
+                           "missing <!-- REGISTER:MATN <id> --> sentinel.",
+                           fix_hint="Rebuild via `reglint compose`."))
+        return diags
+    if matn_count > 1:
+        diags.append(Diag("E401", fname, matn_line,
+                           "matn sentinel appears more than once.",
+                           fix_hint="Keep exactly one matn sentinel."))
+    if matn_id != ent.id:
+        diags.append(Diag(
+            "E401", fname, matn_line,
+            f"matn sentinel id `{matn_id}` must match file id `{ent.id}`.",
+            expected={"id": ent.id}, actual={"id": matn_id},
+            fix_hint="Fix the sentinel id."))
+    # matn body: lines after first MATN sentinel to EOF
+    mi = matn_line - 1
+    if mi + 1 < n and lines[mi + 1] == "":
+        diags.append(Diag("E401", fname, matn_line + 1,
+                           "zero blank lines allowed after matn sentinel.",
+                           fix_hint="Start the matn body immediately."))
+    ent.matn_lines = lines[mi + 1:]
+    ent.matn_start = matn_line + 1
+    core = [ln for ln in ent.matn_lines]
+    while core and core[0] == "":
+        core.pop(0)
+    while core and core[-1] == "":
+        core.pop()
+    ent.matn_core = "\n".join(core)
+    if not ent.matn_core.strip():
+        diags.append(Diag("E402", fname, matn_line,
+                           "matn body is empty.",
+                           fix_hint="Add the new work after the sentinel."))
+    # raw sentinels inside matn (outside fences) are forbidden
+    for j, ln in enumerate(ent.matn_lines):
+        if fence.get(mi + 1 + j, False):
+            continue
+        if SENT_ANY_RE.match(ln) and not (
+                SENT_MATN_RE.match(ln) and ln == f"<!-- REGISTER:MATN "
+                f"{ent.id} -->"):
+            # any sentinel here is either a dup MATN (E401 above) or stray
+            if not SENT_MATN_RE.match(ln):
+                diags.append(Diag(
+                    "E404", fname, mi + 2 + j,
+                    "raw register sentinel inside matn prose.",
+                    fix_hint="Move it into a fenced code block or delete it."))
+    if ent.parents and anchors is not None and matn_line is not None:
+        diags.extend(parse_ancestors(ent, lines, fence, fname, anc_line,
+                                     matn_line))
+    return diags
+
+
+def parse_ancestors(ent, lines, fence, fname, anc_line, matn_line):
+    """Parse ENTRY blocks between ANCESTORS and MATN sentinels."""
+    diags = []
+    ai = anc_line - 1
+    # first line after ANCESTORS must be an ENTRY sentinel (zero blank)
+    i = ai + 1
+    if i >= len(lines) or not (not fence.get(i, False)
+                               and SENT_ENTRY_RE.match(lines[i])):
+        diags.append(Diag(
+            "E306", fname, i + 1 if i < len(lines) else len(lines),
+            "first ENTRY sentinel must follow ANCESTORS immediately.",
+            fix_hint="Rebuild via `reglint compose`."))
+        return diags
+    while True:
+        m = SENT_ENTRY_RE.match(lines[i])
+        eid = m.group(1)
+        eline = i + 1
+        # entry content runs to the next top-level ENTRY/MATN sentinel
+        j = i + 1
+        while j < len(lines):
+            if not fence.get(j, False) and (
+                    SENT_ENTRY_RE.match(lines[j])
+                    or SENT_MATN_RE.match(lines[j])):
+                break
+            j += 1
+        if j >= len(lines):
+            diags.append(Diag("E306", fname, eline,
+                               f"ENTRY {eid} never terminates.",
+                               fix_hint="Rebuild via `reglint compose`."))
+            return diags
+        block = lines[i + 1:j]
+        # block must end with exactly one blank separator line
+        if not block or block[-1] != "" or (len(block) > 1
+                                            and block[-2] == ""):
+            diags.append(Diag(
+                "E306", fname, eline,
+                f"ENTRY {eid} must end with exactly one blank line.",
+                fix_hint="Rebuild via `reglint compose`."))
+        content = block[:-1] if block and block[-1] == "" else block
+        ent.embedded.append((eid, "\n".join(content) + "\n", eline))
+        if SENT_MATN_RE.match(lines[j]):
+            break
+        i = j
+    return diags
+
+
+# --- cross-file checks --------------------------------------------------
+
+def closure(pid, by_id, seen=None):
+    """Transitive ancestor closure of one parent id (ascending)."""
+    if seen is None:
+        seen = set()
+    out = set()
+    stack = [pid]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur not in by_id:
+            continue
+        seen.add(cur)
+        out.add(cur)
+        stack.extend(by_id[cur].parents)
+    return sorted(out, key=int)
+
+
+def entry_closure(ent, by_id):
+    seen = set()
+    out = set()
+    for p in ent.parents:
+        for a in closure(p, by_id, seen):
+            out.add(a)
+    return sorted(out, key=int)
+
+
+def check_topology(entries, by_id):
+    diags = []
+    for ent in entries:
+        if ent.fatal:
+            continue
+        fname = os.path.basename(ent.path)
+        for p in ent.parents:
+            if p not in by_id:
+                diags.append(Diag(
+                    "E201", fname, 2, f"parent {p} does not exist.",
+                    actual={"parents": ent.parents},
+                    fix_hint=f"Create {p}.md first or drop it."))
+            elif int(p) >= int(ent.id):
+                diags.append(Diag(
+                    "E202", fname, 2,
+                    f"parent {p} must predate child {ent.id}.",
+                    actual={"parents": ent.parents},
+                    fix_hint="Parents must have smaller IDs (no cycles)."))
+        # redundant direct parent: listed A already an ancestor of listed B
+        if len(ent.parents) > 1 and all(p in by_id for p in ent.parents):
+            for a in ent.parents:
+                others = [p for p in ent.parents if p != a]
+                anc_of_others = set()
+                for b in others:
+                    anc_of_others.update(closure(b, by_id))
+                if a in anc_of_others:
+                    minimal = [p for p in ent.parents
+                               if not any(p != q and p in closure(q, by_id)
+                                          for q in ent.parents)]
+                    diags.append(Diag(
+                        "E203", fname, 2,
+                        f"redundant direct parent: {a} is already an "
+                        f"ancestor of another listed parent.",
+                        expected={"parents": minimal},
+                        actual={"parents": ent.parents},
+                        fix_hint=f"Change parents to "
+                        f"`{', '.join(minimal)}`."))
+    return diags
+
+
+def check_ancestors(entries, by_id):
+    diags = []
+    for ent in entries:
+        if ent.fatal or not ent.parents:
+            continue
+        fname = os.path.basename(ent.path)
+        want = []
+        if all(p in by_id and int(p) < int(ent.id) for p in ent.parents):
+            want = entry_closure(ent, by_id)
+        else:
+            continue  # E201/E202 already reported; closure unreliable
+        got = [eid for eid, _, _ in ent.embedded]
+        if set(got) != set(want):
+            missing = sorted(set(want) - set(got), key=int)
+            extra = sorted(set(got) - set(want), key=int)
+            diags.append(Diag(
+                "E303", fname, None,
+                "embedded ancestor set does not equal the transitive "
+                "closure of parents.",
+                expected={"closure": want},
+                actual={"embedded": got, "missing": missing,
+                        "extra": extra},
+                fix_hint="Rebuild via `reglint compose`."))
+            continue
+        if got != sorted(got, key=int) or len(set(got)) != len(got):
+            diags.append(Diag(
+                "E304", fname, None,
+                "embedded entries must be in strictly ascending ID order, "
+                "each exactly once.",
+                expected={"order": sorted(set(got), key=int)},
+                actual={"embedded": got},
+                fix_hint="Rebuild via `reglint compose`."))
+        for eid, text, eline in ent.embedded:
+            if eid not in by_id or by_id[eid].fatal:
+                continue
+            canon = by_id[eid].atom()
+            if text != canon:
+                exp_h = by_id[eid].atom_hash()
+                act_h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                diff = "".join(difflib.unified_diff(
+                    canon.splitlines(True), text.splitlines(True),
+                    f"{eid}.md (canonical)",
+                    f"{fname} (embedded at line {eline})"))
+                diags.append(Diag(
+                    "E305", fname, eline,
+                    f"embedded copy of {eid} differs from canonical "
+                    f"{eid}.md.",
+                    expected={"sha256": exp_h},
+                    actual={"sha256": act_h, "ancestor_id": eid},
+                    fix_hint=f"Re-embed canonical {eid} or run "
+                    f"`reglint compose`.",
+                    diff=diff))
+    return diags
+
+
+def id_tokens_in_line(line):
+    toks = set()
+    for m in ID_TOKEN_RE.finditer(line):
+        toks.add(m.group(1))
+    for m in SIGIL_RE.finditer(line):
+        toks.add(m.group(1))
+    scrubbed = TIME_RE.sub("  ", HEX_RE.sub("  ", line))
+    for m in ZEROPAD_RE.finditer(scrubbed):
+        toks.add(m.group(1))
+    return toks
+
+
+def check_references(entries, by_id):
+    diags = []
+    existing = set(by_id)
+    for ent in entries:
+        if ent.fatal:
+            continue
+        fname = os.path.basename(ent.path)
+        allowed = set(entry_closure(ent, by_id)) | {ent.id}
+        in_f = False
+        for j, ln in enumerate(ent.matn_lines):
+            lineno = ent.matn_start + j
+            if is_fence(ln):
+                in_f = not in_f
+                continue
+            for tok in sorted(id_tokens_in_line(ln), key=int):
+                if tok in existing and tok not in allowed:
+                    if in_f:
+                        diags.append(Diag(
+                            "W401", fname, lineno,
+                            f"ID {tok} inside a code fence is not an "
+                            f"ancestor (ignored by E403).",
+                            fix_hint="Reference only ancestors, or move "
+                            "the mention out of the fence."))
+                    else:
+                        diags.append(Diag(
+                            "E403", fname, lineno,
+                            f"matn references {tok}, outside the ancestor "
+                            f"closure.",
+                            expected={"allowed": sorted(allowed, key=int)},
+                            actual={"reference": tok},
+                            fix_hint=f"Add {tok} as a parent (via a new "
+                            f"entry) or drop the reference."))
+            if not in_f and ln != ln.rstrip():
+                diags.append(Diag(
+                    "W402", fname, lineno, "trailing whitespace in matn.",
+                    fix_hint="Strip trailing spaces."))
+    return diags
+
+
+def check_dates(entries, by_id):
+    diags = []
+    for ent in entries:
+        if ent.fatal:
+            continue
+        fname = os.path.basename(ent.path)
+        try:
+            mine = ent.date[:10]
+            datetime.strptime(mine, "%Y-%m-%d")
+        except ValueError:
+            continue  # E105 already reported
+        for p in ent.parents:
+            if p not in by_id:
+                continue
+            try:
+                theirs = by_id[p].date[:10]
+                datetime.strptime(theirs, "%Y-%m-%d")
+            except ValueError:
+                continue
+            if mine < theirs:
+                diags.append(Diag(
+                    "W101", fname, 4,
+                    f"date {mine} is older than parent {p} ({theirs}).",
+                    fix_hint="Check the entry date."))
+    return diags
+
+
+# --- loading + folder checks --------------------------------------------
+
+def load_register(rdir):
+    """Load all entries. Returns (entries, by_id, diags)."""
+    diags = []
+    entries = []
+    try:
+        names = sorted(os.listdir(rdir))
+    except OSError as e:
+        return None, None, [Diag("E003", None, None,
+                                  f"cannot list register dir: {e}",
+                                  fix_hint="Pass --dir <entries-dir>.")]
+    for name in names:
+        full = os.path.join(rdir, name)
+        if not name.endswith(".md") or not os.path.isfile(full):
+            continue
+        if name in ALLOWLIST:
+            continue
+        if not ENTRY_RE.match(name):
+            diags.append(Diag(
+                "E003", name, None,
+                f"`{name}` is not a valid NNNN.md entry name.",
+                fix_hint="Rename to the next sequential ID or move it "
+                "out of the register dir."))
+            continue
+        ent, d = read_entry(full, name)
+        diags.extend(d)
+        if ent is not None:
+            entries.append(ent)
+    entries.sort(key=lambda e: (e.fatal, e.id))
+    by_id = {}
+    for ent in entries:
+        if not ent.fatal and ent.id not in by_id:
+            by_id[ent.id] = ent
+    # E004: sequence must be 1..max contiguous
+    nums = sorted(int(i) for i in by_id)
+    if nums:
+        missing = [n for n in range(1, nums[-1] + 1) if n not in set(nums)]
+        width = max(4, len(str(nums[-1])))
+        for n in missing:
+            diags.append(Diag(
+                "E004", f"{n:0{width}d}.md (missing)", None,
+                f"gap in ID sequence: {n:0{width}d}.md is missing.",
+                fix_hint="IDs must be sequential with no gaps."))
+    return entries, by_id, diags
+
+
+def next_id(by_id):
+    if not by_id:
+        return "0001"
+    nxt = max(int(i) for i in by_id) + 1
+    width = max(4, len(str(nxt)))
+    return f"{nxt:0{width}d}"
+
+
+def git_diff_names(rdir, base):
+    """(modified_tracked, deleted_tracked) vs base, or raise on failure."""
+    def run(*args):
+        return subprocess.run(
+            ["git", "-C", rdir] + list(args), capture_output=True,
+            text=True, timeout=60)
+    chk = run("rev-parse", "--is-inside-work-tree")
+    if chk.returncode != 0:
+        raise RuntimeError("not a git repository (use --no-git)")
+    base_chk = run("rev-parse", "--verify", base)
+    if base_chk.returncode != 0:
+        raise RuntimeError(f"bad git base `{base}`")
+    mod = run("diff", "--name-only", "--diff-filter=MRTC", base, "--", ".")
+    if mod.returncode != 0:
+        raise RuntimeError("git diff failed")
+    del_diff = run("diff", "--name-only", "--diff-filter=D", base, "--", ".")
+    if del_diff.returncode != 0:
+        raise RuntimeError("git diff failed")
+    modified = {l.strip() for l in mod.stdout.splitlines() if l.strip()}
+    deleted = {l.strip() for l in del_diff.stdout.splitlines() if l.strip()}
+    return modified, deleted
+
+
+def check_git(rdir, base, entries):
+    diags = []
+    try:
+        modified, deleted = git_diff_names(rdir, base)
+    except RuntimeError as e:
+        return None, [Diag("E002", None, None, str(e),
+                            fix_hint="Pass --no-git outside git repos.")]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, [Diag("E002", None, None, f"git failed: {e}",
+                            fix_hint="Check git availability.")]
+    rel = {os.path.basename(e.path): e for e in entries}
+    for m in sorted(modified):
+        base_name = os.path.basename(m)
+        if ENTRY_RE.match(base_name) and base_name in rel:
+            diags.append(Diag(
+                "E001", base_name, None,
+                f"committed entry `{base_name}` differs from {base}.",
+                fix_hint="History is immutable; revert the edit."))
+    for d in sorted(deleted):
+        base_name = os.path.basename(d)
+        if ENTRY_RE.match(base_name):
+            diags.append(Diag(
+                "E002", base_name, None,
+                f"committed entry `{base_name}` is missing on disk.",
+                fix_hint="History is immutable; restore the file."))
+    return True, diags
+
+
+# --- output ---------------------------------------------------------------
+
+def fmt_human(diags, entries, by_id, rdir):
+    errs = [d for d in diags if d.severity == "error"]
+    warns = [d for d in diags if d.severity == "warning"]
+    out = []
+    by_file = {}
+    for d in diags:
+        by_file.setdefault(d.file or "(register)", []).append(d)
+    for fname in sorted(by_file, key=str):
+        fdiags = by_file[fname]
+        fe = sum(1 for d in fdiags if d.severity == "error")
+        fw = len(fdiags) - fe
+        out.append(f"FAIL  {fname} ({fe} error{'s' if fe != 1 else ''}"
+                   f"{f', {fw} warnings' if fw else ''})" if fe or fw
+                   else f"ok    {fname}")
+        for d in sorted(fdiags, key=lambda x: (x.line or 0, x.code)):
+            loc = f"line {d.line}" if d.line else "register"
+            out.append(f"\n  {d.code}  {loc}   {d.message}")
+            if d.diff:
+                for dl in d.diff.splitlines()[:12]:
+                    out.append(f"        | {dl[:100]}")
+            if d.fix_hint:
+                out.append(f"        hint:    {d.fix_hint}")
+    n = len(entries)
+    failed = len([f for f in by_file
+                  if any(d.severity == "error" for d in by_file[f])])
+    out.append(f"\nChecked {n} entr{'y' if n == 1 else 'ies'}: "
+               f"{n - failed} passed, {failed} failed "
+               f"({len(errs)} errors, {len(warns)} warnings).")
+    return "\n".join(out)
+
+
+def fmt_json(diags, entries, by_id, rdir, exit_code):
+    errs = sum(1 for d in diags if d.severity == "error")
+    warns = len(diags) - errs
+    children = set()
+    for ent in entries:
+        children.update(ent.parents)
+    ids = sorted(by_id, key=int)
+    return json.dumps({
+        "schema_version": SCHEMA_VERSION,
+        "ok": exit_code == 0,
+        "exit_code": exit_code,
+        "register": {
+            "dir": rdir,
+            "entry_count": len(entries),
+            "next_id": next_id(by_id),
+            "roots": [i for i in ids if not by_id[i].parents],
+            "leaves": [i for i in ids if i not in children],
+        },
+        "summary": {
+            "files_checked": len(entries),
+            "files_failed": len({d.file for d in diags
+                                 if d.severity == "error"}),
+            "errors": errs,
+            "warnings": warns,
+        },
+        "diagnostics": [{
+            "code": d.code,
+            "severity": d.severity,
+            "file": d.file,
+            "line": d.line,
+            "rule": RULES.get(d.code, ""),
+            "message": d.message,
+            "expected": d.expected,
+            "actual": d.actual,
+            "fix_hint": d.fix_hint,
+            **({"diff": d.diff} if d.diff else {}),
+        } for d in sorted(diags, key=lambda x: (str(x.file), x.line or 0,
+                                                x.code))],
+    }, indent=2)
+
+
+# --- compose ----------------------------------------------------------------
+
+def run_check(rdir, only=None, use_git=True, base="HEAD"):
+    entries, by_id, diags = load_register(rdir)
+    if entries is None:
+        return None, None, diags, 2
+    all_diags = list(diags)
+    all_diags.extend(check_topology(entries, by_id))
+    all_diags.extend(check_ancestors(entries, by_id))
+    all_diags.extend(check_references(entries, by_id))
+    all_diags.extend(check_dates(entries, by_id))
+    if use_git:
+        ok, gdiags = check_git(rdir, base, entries)
+        if ok is None:
+            return entries, by_id, gdiags, 2
+        all_diags.extend(gdiags)
+    if only is not None:
+        wanted = set()
+        for p in only:
+            wanted.add(os.path.basename(os.path.abspath(p)))
+            wanted.add(os.path.basename(p))
+        all_diags = [d for d in all_diags
+                     if d.file in wanted or d.file is None]
+    return entries, by_id, all_diags, 0
+
+
+def compose_entry(rdir, parents_raw, source, matn_text, date):
+    entries, by_id, diags = load_register(rdir)
+    if entries is None:
+        return fail(diags[0].message if diags else "cannot load register")
+    if any(d.severity == "error" for d in diags):
+        return fail("register has errors; fix them before composing.")
+    nid = next_id(by_id)
+    if parents_raw.strip().lower() == "none":
+        parents = []
+    else:
+        parts = [p.strip() for p in re.split(r"[,\s]+", parents_raw.strip())
+                 if p.strip()]
+        if len(set(parts)) != len(parts):
+            return fail("duplicate parent IDs.")
+        if not all(re.fullmatch(r"\d{4,}", p) for p in parts):
+            return fail("parents must be NNNN IDs or `none`.")
+        missing = [p for p in parts if p not in by_id]
+        if missing:
+            return fail(f"unknown parents: {', '.join(missing)}.")
+        parents = sorted(set(parts), key=int)
+        minimal = [p for p in parents
+                   if not any(p != q and p in closure(q, by_id)
+                              for q in parents)]
+        if minimal != parents:
+            print(f"reglint: redundant parents. Use: {', '.join(minimal)}",
+                  file=sys.stderr)
+            return 2
+    core = "\n".join(matn_text.splitlines()).strip("\n")
+    if not core.strip():
+        return fail("matn is empty.")
+    header = [f"id: {nid}", f"parents: {', '.join(parents) or 'none'}",
+              f"source: {source.strip()}", f"date: {date}"]
+    if not source.strip():
+        return fail("source must be non-empty.")
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        try:
+            datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return fail("date must be YYYY-MM-DD or UTC timestamp.")
+    text = "\n".join(header) + "\n\n"
+    if parents:
+        text += SENT_ANCESTORS + "\n"
+        clos = []
+        seen = set()
+        for p in parents:
+            for a in closure(p, by_id, seen):
+                if a not in clos:
+                    clos.append(a)
+        clos = sorted(clos, key=int)
+        for a in clos:
+            text += f"<!-- REGISTER:ENTRY {a} -->\n" + by_id[a].atom() + "\n"
+    text += f"<!-- REGISTER:MATN {nid} -->\n" + core + "\n"
+    dest = os.path.join(rdir, f"{nid}.md")
+    try:
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        return fail(f"{nid}.md already exists; refusing to overwrite.")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    # self-verify the new file
+    _, _, vdiags, code = run_check(rdir, only=[dest], use_git=False)
+    errs = [d for d in vdiags if d.severity == "error"]
+    if code != 0 or errs:
+        print(fmt_human(vdiags, entries, by_id, rdir))
+        return fail(f"composed {nid}.md failed self-check; inspect it.")
+    print(f"composed {nid}.md ({len(parents)} parents, "
+          f"{len(text)} bytes) and it passes check.")
+    return 0
+
+
+# --- graph / next-id / CLI --------------------------------------------------
+
+def cmd_graph(rdir, fmt):
+    entries, by_id, diags = load_register(rdir)
+    if entries is None:
+        return fail(diags[0].message if diags else "cannot load register")
+    ids = sorted(by_id, key=int)
+    children = set()
+    for ent in entries:
+        children.update(ent.parents)
+    roots = [i for i in ids if not by_id[i].parents]
+    leaves = [i for i in ids if i not in children]
+    if fmt == "json":
+        print(json.dumps({"roots": roots, "leaves": leaves,
+                          "edges": {i: by_id[i].parents for i in ids}},
+                         indent=2))
+    elif fmt == "dot":
+        print("digraph register {")
+        for i in ids:
+            print(f'  "{i}";')
+            for p in by_id[i].parents:
+                print(f'  "{p}" -> "{i}";')
+        print("}")
+    else:
+        print(f"roots:  {' '.join(roots) or '(none)'}")
+        print(f"leaves: {' '.join(leaves) or '(none)'}")
+        for i in ids:
+            ps = ", ".join(by_id[i].parents) or "none"
+            print(f"{i} <- {ps}")
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="reglint", description="Validate the append-only register.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check", help="validate the register or given files")
+    c.add_argument("paths", nargs="*", help="specific entry files")
+    c.add_argument("--dir", default=".",
+                   help="register directory (default: .)")
+    c.add_argument("--format", choices=("human", "json"), default=None)
+    c.add_argument("--strict", action="store_true",
+                   help="warnings become errors")
+    c.add_argument("--git-base", default="HEAD")
+    c.add_argument("--no-git", action="store_true",
+                   help="skip git history checks")
+    c.add_argument("--quiet", action="store_true")
+    m = sub.add_parser("compose", help="draft a new valid entry")
+    m.add_argument("--parents", required=True,
+                   help="`none` or comma-separated IDs")
+    m.add_argument("--source", required=True)
+    m.add_argument("--matn-file", required=True,
+                   help="file with the new matn (`-` = stdin)")
+    m.add_argument("--dir", default=".")
+    m.add_argument("--date", default=None,
+                   help="default: today UTC")
+    g = sub.add_parser("graph", help="print the DAG")
+    g.add_argument("--dir", default=".")
+    g.add_argument("--format", choices=("ascii", "dot", "json"),
+                   default="ascii")
+    n = sub.add_parser("next-id", help="print the next sequential ID")
+    n.add_argument("--dir", default=".")
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.cmd == "next-id":
+        entries, by_id, diags = load_register(args.dir)
+        if entries is None:
+            return fail(diags[0].message if diags else "cannot load")
+        print(next_id(by_id))
+        return 0
+    if args.cmd == "graph":
+        return cmd_graph(args.dir, args.format)
+    if args.cmd == "compose":
+        if args.matn_file == "-":
+            matn = sys.stdin.read()
+        else:
+            try:
+                with open(args.matn_file, encoding="utf-8") as f:
+                    matn = f.read()
+            except OSError as e:
+                return fail(f"cannot read matn file: {e}")
+        date = args.date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return compose_entry(args.dir, args.parents, args.source, matn, date)
+    # check
+    only = args.paths or None
+    if only:
+        for p in only:
+            if not os.path.isfile(p):
+                return fail(f"no such file: {p}")
+    entries, by_id, diags, code = run_check(
+        args.dir, only=only, use_git=not args.no_git, base=args.git_base)
+    if code == 2:
+        fmt = args.format or "human"
+        if fmt == "json":
+            print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False,
+                              "exit_code": 2, "error": diags[0].message
+                              if diags else "check failed"}, indent=2))
+        else:
+            print(f"reglint: {diags[0].message if diags else 'check failed'}",
+                  file=sys.stderr)
+        return 2
+    errs = [d for d in diags if d.severity == "error"]
+    warns = [d for d in diags if d.severity == "warning"]
+    failed = bool(errs) or (args.strict and bool(warns))
+    code = 1 if failed else 0
+    fmt = args.format
+    if fmt is None:
+        fmt = "human" if sys.stdout.isatty() else "json"
+    if not args.quiet or failed:
+        if fmt == "json":
+            print(fmt_json(diags, entries, by_id, args.dir, code))
+        else:
+            if diags or not args.quiet:
+                print(fmt_human(diags, entries, by_id, rdir=args.dir))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
