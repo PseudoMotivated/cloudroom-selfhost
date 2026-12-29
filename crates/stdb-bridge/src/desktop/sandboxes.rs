@@ -387,22 +387,14 @@ pub(super) async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
+            let lock = wake_lock_for(state, &thread).await;
+            let _guard = lock.lock().await;
             if let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
-                let status = safe_status(state, &rec.sandbox_name).await;
-                if status == SandboxState::Running {
-                    state
-                        .driver
-                        .stop(&rec.sandbox_name, true)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                if status != SandboxState::Missing {
-                    state
-                        .driver
-                        .delete(&rec.sandbox_name)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
+                state
+                    .driver
+                    .delete(&rec.sandbox_name)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 state.store.delete_sandbox(&thread).await.map_err(|e| e.to_string())?;
             }
             Ok((StatusCode::OK, build_view(&thread, SandboxViewState::Deleted)))

@@ -375,13 +375,11 @@ impl LxcSandboxDriver {
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), LxcError> {
-        let current = self.status(name).await?;
-        if current == SandboxState::Missing {
+        validate_sandbox_name(name)?;
+        if self.status(name).await? == SandboxState::Missing {
             return Ok(());
         }
-        if current == SandboxState::Running {
-            self.stop(name, true).await?;
-        }
+        self.stop(name, true).await?;
         let path = format!("/1.0/instances/{}", encode_uri_component(name));
         match self
             .client
@@ -390,6 +388,25 @@ impl LxcSandboxDriver {
         {
             Ok(_) => Ok(()),
             Err(err) if err.is_not_found() => Ok(()),
+            Err(LxcError::Api { ref message, .. })
+                if message.to_ascii_lowercase().contains("instance is running") =>
+            {
+                self.stop(name, true).await?;
+                match self
+                    .client
+                    .async_operation::<Value>(
+                        Method::DELETE,
+                        &path,
+                        LxcRequestOptions::default(),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.is_not_found() => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
             Err(err) => Err(err),
         }
     }

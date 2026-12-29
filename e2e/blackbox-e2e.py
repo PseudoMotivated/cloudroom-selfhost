@@ -216,7 +216,8 @@ def main() -> None:
         auth = {"Authorization": state["basic_auth"]}
 
         for tid in ("thr_e2e_parent", "thr_e2e_child", "thr_e2e_ephem"):
-            req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": tid})
+            code, _, raw = req("POST", "/api/desktop/sandboxes", headers=auth, body={"action": "delete", "thread": tid})
+            expect(code == 200, f"pre-clean delete {tid} failed ({code}): {raw}")
 
         code, wake1, raw = req(
             "POST",
