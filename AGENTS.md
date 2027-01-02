@@ -92,3 +92,4 @@ Every UI element and doc sentence must orient, convey state, or cut friction; de
 5. No decorative emojis in headers, buttons, or nav.
 6. Plain literal copy: zero startup filler (*elevate, supercharge, unleash, seamless, intuitive, empower*) and no redundant button-label descriptions.
 7. Match the domain: neither generic SaaS purple nor "warm oatmeal + editorial serif + terracotta + `//` headings".
+8. Banned vocabulary: never use the word `canonical` in code, docs, ADRs, commit messages, or replies.
