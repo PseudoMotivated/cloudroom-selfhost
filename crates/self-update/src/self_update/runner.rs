@@ -163,6 +163,7 @@ impl Runner {
     }
 
     pub(super) fn restart(&self, service: &str) -> ApplyResult<()> {
+        let _ = self.quiet(self.command("systemctl").args(["reset-failed", service]));
         self.run(self.command("systemctl").args(["restart", service]))
     }
 
