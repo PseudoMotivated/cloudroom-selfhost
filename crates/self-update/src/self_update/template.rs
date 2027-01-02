@@ -7,7 +7,7 @@ use crate::state_cli::{
 use cloudroom_host_state::{now_template_stamp, random_hex_32, read_template_state};
 use cloudroom_lxc_driver::{CreateCanaryOptions, InstanceConfig, LxcSandboxDriver, SandboxState};
 use cloudroom_selfhost_protocol::constants::{
-    CANARY_PREFIX, DEFAULT_BRIDGE_PORT, DEFAULT_CORE_PORT, LEGACY_TEMPLATE_NAME,
+    CANARY_PREFIX, DEFAULT_BRIDGE_PORT, DEFAULT_CORE_PORT, SANDBOX_PROFILE_NAME,
 };
 use cloudroom_selfhost_protocol::update::{
     CandidateFailureStage, CandidateOutcome, SemVer, Sha256Hex, TemplateName, UpdateOperation,
@@ -79,8 +79,8 @@ pub(super) fn rollback(update: &Update<'_>) -> ApplyResult<String> {
             "previous template container '{name}' no longer exists in LXD"
         ));
     }
-    let output = rollback_state(&update.paths.template_state, update.spec.id.as_str())
-        .map_err(|error| {
+    let output =
+        rollback_state(&update.paths.template_state, update.spec.id.as_str()).map_err(|error| {
             update.runner.log(format_args!("{error}"));
             "template pointer rollback failed".to_owned()
         })?;
@@ -114,7 +114,7 @@ pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResu
         update,
         runtime: &runtime,
         driver: &driver,
-        name: format!("{LEGACY_TEMPLATE_NAME}-{short}-{stamp}-{}", process::id()),
+        name: format!("{SANDBOX_PROFILE_NAME}-{short}-{stamp}-{}", process::id()),
         canary: format!("{CANARY_PREFIX}{short}-{}", process::id()),
     };
     if let Err(error) = candidate.build_and_verify(source, &inputs, port) {
@@ -125,7 +125,7 @@ pub(super) fn build_and_promote(update: &Update<'_>, source: &Path) -> ApplyResu
 }
 
 async fn prune_interrupted(update: &Update<'_>, driver: &LxcSandboxDriver) -> ApplyResult<()> {
-    let candidate_prefix = format!("{LEGACY_TEMPLATE_NAME}-");
+    let candidate_prefix = format!("{SANDBOX_PROFILE_NAME}-");
     let instances = driver
         .list_with_config()
         .await

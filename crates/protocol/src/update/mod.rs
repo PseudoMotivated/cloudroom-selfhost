@@ -1,9 +1,11 @@
+mod auto;
 mod spec;
 mod template;
 
 use crate::StateError;
 use serde::{Deserialize, Serialize};
 
+pub use auto::{AUTO_UPDATE_STATE_SCHEMA_VERSION, AutoUpdateState, PendingAutoUpdate};
 pub use spec::{
     UpdateOperation, UpdateOperationKind, UpdateResult, UpdateResultStatus, UpdateSpec,
 };

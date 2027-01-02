@@ -1,7 +1,7 @@
 use super::DEFAULT_REPO;
 use super::runner::env_value;
 use cloudroom_host_state::open_regular_read_nofollow;
-use cloudroom_selfhost_protocol::constants::LEGACY_TEMPLATE_NAME;
+use cloudroom_selfhost_protocol::constants::SANDBOX_PROFILE_NAME;
 use cloudroom_selfhost_protocol::update::{GitRepo, SemVer};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -17,13 +17,15 @@ pub(super) struct Config {
     pub template_core_bin: String,
     pub template_core_install_dir: String,
     pub acp_agents_manifest: String,
+    pub auto_update: bool,
+    pub auto_update_repo: Option<GitRepo>,
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut config = Self {
             allowed_repos: vec![GitRepo::new(DEFAULT_REPO).expect("default repository is valid")],
-            sandbox_profile: env_value("CLOUDROOM_SANDBOX_PROFILE", LEGACY_TEMPLATE_NAME),
+            sandbox_profile: env_value("CLOUDROOM_SANDBOX_PROFILE", SANDBOX_PROFILE_NAME),
             stdb_db: env_value("SPACETIMEDB_DB", "cloudroom"),
             local_selfhost_repo: String::new(),
             local_release_dir: String::new(),
@@ -32,6 +34,8 @@ impl Config {
             template_core_bin: String::new(),
             template_core_install_dir: String::new(),
             acp_agents_manifest: String::new(),
+            auto_update: false,
+            auto_update_repo: None,
         };
         let Some(file) = open_regular_read_nofollow(path)? else {
             return Ok(config);
@@ -87,6 +91,22 @@ impl Config {
                 &mut self.template_core_install_dir
             }
             "ACP_AGENTS_MANIFEST" if optional_path(value) => &mut self.acp_agents_manifest,
+            "AUTO_UPDATE" => {
+                self.auto_update = match value {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid()),
+                };
+                return Ok(());
+            }
+            "AUTO_UPDATE_REPO" => {
+                self.auto_update_repo = if value.is_empty() {
+                    None
+                } else {
+                    Some(GitRepo::new(value).map_err(|_| invalid())?)
+                };
+                return Ok(());
+            }
             "SANDBOX_PROFILE"
             | "STDB_DB"
             | "LOCAL_SELFHOST_REPO"

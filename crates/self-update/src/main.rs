@@ -21,8 +21,16 @@ fn main() {
                 std::process::exit(code);
             }
         }
+        Some("check-release") => {
+            if let Err(err) = self_update::run_check_release(&args[1..]) {
+                eprintln!("ERROR: {err}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("usage: cloudroom-self-update-apply <state|self-update-apply> [options]");
+            eprintln!(
+                "usage: cloudroom-self-update-apply <state|self-update-apply|check-release> [options]"
+            );
             std::process::exit(2);
         }
     }

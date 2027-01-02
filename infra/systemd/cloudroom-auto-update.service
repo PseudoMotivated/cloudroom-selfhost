@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for new Cloudroom self-host releases and queue atomic updates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+Environment=GH_CONFIG_DIR=/root/.config/gh
+ExecStart=/opt/cloudroom/cloudroom-self-update-apply check-release
+TimeoutStartSec=60

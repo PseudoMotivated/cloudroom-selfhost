@@ -33,6 +33,8 @@ machine_gate_port: 39889
 cloudroom_acp_agents: []
 tailnet_proxy_port: 39887
 allowed_selfupdate_repos: PseudoMotivated/cloudroom-selfhost
+auto_update_enabled: true
+auto_update_interval: 15m
 sandbox_template_core_version: "0.1.184"
 sandbox_template_core_archive_sha256: 26c90071c815a98247f8d0993700bbb8666a42a043f4de3b99a8819832ae7a86
 sandbox_template_gpu: false

@@ -191,6 +191,39 @@ lxc exec "$fixture" -- sh -c 'printf "%s\n" "LOCAL_RELEASE_DIR=/var/tmp/e2e-rele
 lxc exec "$fixture" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --plan local
 lxc exec "$fixture" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --apply local
 test "$(lxc exec "$fixture" -- /snap/bin/lxc exec room-thr-appliance-e2e -- cat /code/appliance-e2e)" = retained
+lxc exec "$fixture" -- sh -c 'printf "%s\n" "local" > /var/tmp/e2e-releases/LATEST'
+lxc exec "$fixture" -- systemctl start cloudroom-auto-update.service
+lxc exec "$fixture" -- python3 - <<'PYTHON'
+import json, pathlib, subprocess, time
+
+state_file = pathlib.Path("/var/lib/cloudroom-selfupdate/auto-update-state.json")
+result_file = pathlib.Path("/var/lib/cloudroom-selfupdate/result.json")
+
+def wait_for(predicate, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if state_file.is_file() and result_file.is_file():
+            state = json.loads(state_file.read_text())
+            result = json.loads(result_file.read_text())
+            if predicate(state, result):
+                return state, result
+        time.sleep(1)
+    raise AssertionError("timed out waiting for auto-update state")
+
+state, result = wait_for(lambda s, r: s.get("pending") is None and s.get("appliedTag") == "local" and r.get("status") == "ok")
+first_id = result["id"]
+subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
+time.sleep(2)
+assert json.loads(result_file.read_text())["id"] == first_id
+
+pathlib.Path("/var/tmp/e2e-releases/LATEST").write_text("broken-release\n")
+subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
+state, result = wait_for(lambda s, r: s.get("pending") is None and s.get("failedTag") == "broken-release" and r.get("status") == "error")
+failed_id = result["id"]
+subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
+time.sleep(2)
+assert json.loads(result_file.read_text())["id"] == failed_id
+PYTHON
 fixture_data "$fixture" verify
 
 lxc stop "$fixture" --timeout 120

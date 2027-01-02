@@ -47,6 +47,11 @@
       ansible.builtin.systemd_service:
         name: cloudroom-selfupdate.path
         state: restarted
+    - name: Restart the automatic release timer
+      ansible.builtin.systemd_service:
+        name: cloudroom-auto-update.timer
+        state: restarted
+      when: not ansible_check_mode and (auto_update_enabled | bool)
     - name: Restart systemd-journald
       ansible.builtin.systemd_service:
         name: systemd-journald.service
@@ -215,10 +220,19 @@
         force: false
         content: |
           ALLOWED_REPOS="{{ allowed_selfupdate_repos }}"
+          AUTO_UPDATE="{{ 'true' if auto_update_enabled | bool else 'false' }}"
           SANDBOX_PROFILE="{{ lxd_profile }}"
           STDB_DB="{{ stdb_db }}"
           CORE_VERSION_DEFAULT="{{ sandbox_template_core_version }}"
           TEMPLATE_BASE_IMAGE="{{ server_base_image }}"
+
+    - name: Converge automatic release update policy
+      ansible.builtin.lineinfile:
+        path: "{{ env_dir }}/self-update.conf"
+        regexp: '^AUTO_UPDATE='
+        line: 'AUTO_UPDATE="{{ ''true'' if auto_update_enabled | bool else ''false'' }}"'
+        create: true
+        mode: "0600"
 
     - name: Install Cloudroom operational scripts
       ansible.builtin.copy:
@@ -296,8 +310,17 @@
         owner: root
         group: root
         mode: "0644"
-      loop: [cloudroom-selfupdate.service, cloudroom-selfupdate.path]
+      loop: [cloudroom-selfupdate.service, cloudroom-selfupdate.path, cloudroom-auto-update.service]
       notify: [Reload Cloudroom units, Restart the updater watcher]
+
+    - name: Install the automatic release timer unit
+      ansible.builtin.template:
+        src: cloudroom-auto-update.timer.j2
+        dest: /etc/systemd/system/cloudroom-auto-update.timer
+        owner: root
+        group: root
+        mode: "0644"
+      notify: [Reload Cloudroom units, Restart the automatic release timer]
 
     - name: Converge authenticated Tailnet access
       ansible.builtin.import_tasks: tailscale.yml
@@ -366,4 +389,11 @@
         name: cloudroom-selfupdate.path
         enabled: true
         state: started
+      when: not ansible_check_mode
+
+    - name: Converge the automatic release timer
+      ansible.builtin.systemd_service:
+        name: cloudroom-auto-update.timer
+        enabled: "{{ auto_update_enabled | bool }}"
+        state: "{{ 'started' if auto_update_enabled | bool else 'stopped' }}"
       when: not ansible_check_mode

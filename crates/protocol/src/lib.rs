@@ -14,7 +14,7 @@ pub mod update;
 pub use config::ConfigKey;
 pub use constants::{
     CANARY_PREFIX, DEFAULT_BRIDGE_PORT, DEFAULT_CORE_PORT, DEFAULT_GUI_PORT,
-    DEFAULT_MACHINE_GATE_PORT, DEFAULT_PROXY_PORT, LEGACY_TEMPLATE_NAME, SPARE_PREFIX,
+    DEFAULT_MACHINE_GATE_PORT, DEFAULT_PROXY_PORT, SANDBOX_PROFILE_NAME, SPARE_PREFIX,
 };
 pub use encoding::{
     is_valid_launch_key, is_valid_thread_id, percent_encode_segment, sanitize_segment,

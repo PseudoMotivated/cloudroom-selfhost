@@ -1,10 +1,13 @@
 mod artifacts;
+pub mod auto_update;
 mod conf;
 mod gui;
 mod infra;
 mod runner;
 mod template;
 mod transaction;
+
+pub use auto_update::run_check_release;
 
 use cloudroom_host_state::{now_ms, open_regular_read_nofollow, write_json_atomic};
 use cloudroom_selfhost_protocol::time::unix_ms_to_iso8601;
@@ -17,7 +20,7 @@ use runner::{Runner, Stage, env_path, env_value, open_output};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use transaction::{Transaction, parent};
+use transaction::{JournalKind, Transaction, parent, remove};
 
 const DEFAULT_REPO: &str = "PseudoMotivated/cloudroom-selfhost";
 const OPT_DIR: &str = "/opt/cloudroom";
@@ -33,8 +36,9 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
     let paths = Paths::load();
     if !paths.spec.exists()
         && !paths.spec.is_symlink()
-        && !paths.journal(false).exists()
-        && !paths.journal(true).exists()
+        && !paths.journal(JournalKind::Artifacts).exists()
+        && !paths.journal(JournalKind::Gui).exists()
+        && !paths.journal(JournalKind::Infra).exists()
     {
         return Ok(());
     }
@@ -81,6 +85,7 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
         .as_ref()
         .is_some_and(|result| result["id"] == spec.id.as_str())
     {
+        let _ = remove(&paths.spec);
         return Ok(());
     }
 
@@ -122,7 +127,7 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
 
     let result = match result {
         Ok(message) => {
-            if let Err(error) = write_result(
+            match write_result(
                 &paths.result,
                 spec.id.clone(),
                 Some(&spec),
@@ -130,16 +135,24 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
                 UpdateResultStatus::Ok,
                 &message,
             ) {
-                if !committed(read_result(&paths.result).as_ref(), &spec.id)
-                    && let Some((transaction, journal)) = paths.read_transaction()?
-                {
-                    transaction.rollback(&runner, &journal)?;
+                Ok(written) => {
+                    if let Err(error) = auto_update::reconcile_after_apply(&paths, &written) {
+                        runner.log(format_args!("WARN: {error}"));
+                    }
                 }
-                return Err(error);
+                Err(error) => {
+                    if !committed(read_result(&paths.result).as_ref(), &spec.id)
+                        && let Some((transaction, journal)) = paths.read_transaction()?
+                    {
+                        transaction.rollback(&runner, &journal)?;
+                    }
+                    return Err(error);
+                }
             }
             if let Some((transaction, journal)) = paths.read_transaction()? {
                 transaction.finish(&runner, &journal, true)?;
             }
+            let _ = remove(&paths.spec);
             Ok(())
         }
         Err(mut error) => {
@@ -150,7 +163,7 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
                 error = format!("{cause}. {rollback_error}");
             }
             runner.log(format_args!("ERROR: {error}"));
-            if let Err(write_error) = write_result(
+            match write_result(
                 &paths.result,
                 spec.id.clone(),
                 Some(&spec),
@@ -158,8 +171,18 @@ pub fn run_self_update_apply(_args: &[String]) -> Result<(), String> {
                 UpdateResultStatus::Error,
                 &error,
             ) {
-                runner.log(format_args!("ERROR: {write_error}"));
+                Ok(written) => {
+                    if let Err(reconcile_error) =
+                        auto_update::reconcile_after_apply(&paths, &written)
+                    {
+                        runner.log(format_args!("WARN: {reconcile_error}"));
+                    }
+                }
+                Err(write_error) => {
+                    runner.log(format_args!("ERROR: {write_error}"));
+                }
             }
+            let _ = remove(&paths.spec);
             Err(error)
         }
     };
@@ -205,7 +228,7 @@ fn write_result(
     sha: &str,
     status: UpdateResultStatus,
     message: &str,
-) -> ApplyResult<()> {
+) -> ApplyResult<UpdateResult> {
     let text = |value: &str| NonEmptyText::new(value).map_err(|error| error.to_string());
     let result = UpdateResult {
         id,
@@ -220,7 +243,8 @@ fn write_result(
         message: text(message)?,
         finished_at: text(&unix_ms_to_iso8601(now_ms()))?,
     };
-    write_json_atomic(path, &result, 0o644)
+    write_json_atomic(path, &result, 0o644)?;
+    Ok(result)
 }
 
 struct Paths {
@@ -228,6 +252,7 @@ struct Paths {
     spec: PathBuf,
     result: PathBuf,
     template_state: PathBuf,
+    auto_update_state: PathBuf,
     log: PathBuf,
     lock: PathBuf,
 }
@@ -244,6 +269,7 @@ impl Paths {
             result: request_dir.join("result.json"),
             template_state: env_path("CLOUDROOM_TEMPLATE_STATE_FILE")
                 .unwrap_or_else(|| request_dir.join("template-state.json")),
+            auto_update_state: request_dir.join("auto-update-state.json"),
             log: request_dir.join("status.log"),
             lock: PathBuf::from(env_value(
                 "CLOUDROOM_UPDATE_LOCK_FILE",
@@ -253,17 +279,17 @@ impl Paths {
         }
     }
 
-    fn journal(&self, artifacts: bool) -> PathBuf {
-        self.request_dir.join(if artifacts {
-            ".apply-artifacts.json"
-        } else {
-            ".apply-gui.json"
+    fn journal(&self, kind: JournalKind) -> PathBuf {
+        self.request_dir.join(match kind {
+            JournalKind::Artifacts => ".apply-artifacts.json",
+            JournalKind::Gui => ".apply-gui.json",
+            JournalKind::Infra => ".apply-infra.json",
         })
     }
 
     fn read_transaction(&self) -> ApplyResult<Option<(Transaction, PathBuf)>> {
-        for artifacts in [true, false] {
-            let path = self.journal(artifacts);
+        for kind in [JournalKind::Artifacts, JournalKind::Gui, JournalKind::Infra] {
+            let path = self.journal(kind);
             match fs::read(&path) {
                 Ok(raw) => {
                     let transaction = serde_json::from_slice(&raw).map_err(|error| {

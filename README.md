@@ -65,7 +65,9 @@ Idle sandboxes can stop to free capacity. If your retention settings delete a sa
 
 ## Update and back up
 
-From the Ubuntu host, apply the latest release with one command.
+New GitHub Releases are applied automatically. A systemd timer (`cloudroom-auto-update.timer`) checks every 15 minutes for a newer published release, queues an atomic release update through `cloudroom-selfupdate.service`, rolls back automatically if convergence or health checks fail, and skips retrying a failed release tag until a newer release is published. To disable automatic updates or change the interval, set `auto_update_enabled: false` or `auto_update_interval` in `/etc/cloudroom-selfhost/local.yml` and apply.
+
+From the Ubuntu host, you can also apply the latest release immediately with one command.
 
 ```bash
 lxc exec cloudroom-server -- cloudroom-self-update --apply

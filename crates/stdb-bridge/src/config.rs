@@ -1,7 +1,7 @@
 use cloudroom_host_state::{random_hex_32 as gen_random_hex_32, read_template_state};
 use cloudroom_selfhost_protocol::constants::{
     DEFAULT_BRIDGE_PORT, DEFAULT_MACHINE_GATE_PORT as PROTOCOL_MACHINE_GATE_PORT,
-    LEGACY_TEMPLATE_NAME,
+    SANDBOX_PROFILE_NAME,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -15,7 +15,7 @@ pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LISTEN_PORT: u16 = DEFAULT_BRIDGE_PORT;
 pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
-pub const DEFAULT_SANDBOX_PROFILE: &str = LEGACY_TEMPLATE_NAME;
+pub const DEFAULT_SANDBOX_PROFILE: &str = SANDBOX_PROFILE_NAME;
 pub const DEFAULT_TEMPLATE_STATE_FILE: &str = "/var/lib/cloudroom-selfupdate/template-state.json";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";

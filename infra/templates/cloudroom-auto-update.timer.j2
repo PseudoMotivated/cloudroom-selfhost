@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically check for new Cloudroom self-host releases
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec={{ auto_update_interval }}
+RandomizedDelaySec=2m
+Persistent=true
+Unit=cloudroom-auto-update.service
+
+[Install]
+WantedBy=timers.target

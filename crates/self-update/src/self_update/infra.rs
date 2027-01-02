@@ -1,7 +1,8 @@
-use super::{ApplyResult, Update, template};
+use super::transaction::{Swap, TransactionKind, sibling};
+use super::{ApplyResult, OPT_DIR, Update, template};
 use cloudroom_selfhost_protocol::update::{GitSha, UpdateOperation};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
     let ansible = update
@@ -67,6 +68,9 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         ));
         command.arg("--check");
     } else {
+        if from_release {
+            start_infra_transaction(update)?;
+        }
         update.runner.log(format_args!(
             "Converging durable server infrastructure (ansible-playbook)..."
         ));
@@ -91,4 +95,34 @@ pub(super) fn run(update: &mut Update<'_>) -> ApplyResult<String> {
         }
         Ok(format!("Converged server infrastructure ({revision})"))
     }
+}
+
+fn start_infra_transaction(update: &Update<'_>) -> ApplyResult<()> {
+    let opt = Path::new(OPT_DIR);
+    let targets = [
+        opt.join("cloudroom-stdb-bridge"),
+        opt.join("cloudroom-self-update-apply"),
+        opt.join("cloudroom_stdb_module.wasm"),
+        opt.join("spacetimedb"),
+        PathBuf::from("/opt/cloudroom-gui"),
+        opt.join("verified-release"),
+    ];
+    let mut swaps = Vec::with_capacity(targets.len());
+    for live in targets {
+        swaps.push(Swap::new(
+            live.clone(),
+            sibling(&live, ".infra-prev"),
+            sibling(&live, ".infra-restore"),
+            false,
+        )?);
+    }
+    let restart_gui = Path::new("/opt/cloudroom-gui").symlink_metadata().is_ok();
+    update.start_transaction(
+        TransactionKind::Infra {
+            database: update.conf.stdb_db.clone(),
+            restart_gui,
+        },
+        swaps,
+    )?;
+    Ok(())
 }

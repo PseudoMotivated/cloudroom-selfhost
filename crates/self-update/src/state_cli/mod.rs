@@ -50,7 +50,10 @@ fn parse_flags(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>
     Ok((kv, bools))
 }
 
-pub(super) fn req_flag<'a>(kv: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str, String> {
+pub(super) fn req_flag<'a>(
+    kv: &'a BTreeMap<String, String>,
+    name: &str,
+) -> Result<&'a str, String> {
     kv.get(name)
         .map(String::as_str)
         .ok_or_else(|| format!("missing required option --{name}"))
@@ -261,6 +264,10 @@ fn cmd_active_template(kv: &BTreeMap<String, String>) -> Result<(), String> {
 fn cmd_show_status(kv: &BTreeMap<String, String>) -> Result<(), String> {
     let state_path = PathBuf::from(req_flag(kv, "state")?);
     let result_path = PathBuf::from(req_flag(kv, "result")?);
+    let auto_state_path = kv
+        .get("auto-state")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| result_path.with_file_name("auto-update-state.json"));
 
     let template_state: Option<TemplateRegistryState> = read_template_state(&state_path)?;
     let last_result: Option<Value> =
@@ -270,12 +277,15 @@ fn cmd_show_status(kv: &BTreeMap<String, String>) -> Result<(), String> {
                     .map_err(|e| format!("invalid json in {}: {e}", result_path.display()))
             })
             .transpose()?;
+    let auto_update_state =
+        crate::self_update::auto_update::read_auto_update_state(&auto_state_path)?;
 
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "templateState": template_state,
             "lastResult": last_result,
+            "autoUpdateState": auto_update_state,
         }))
         .map_err(|e| e.to_string())?
     );

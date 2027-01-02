@@ -7,6 +7,13 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
+pub(super) enum JournalKind {
+    Artifacts,
+    Gui,
+    Infra,
+}
+
 impl Update<'_> {
     pub(super) fn start_transaction(
         &self,
@@ -21,8 +28,12 @@ impl Update<'_> {
         for swap in &transaction.swaps {
             swap.back_up(self.runner)?;
         }
-        let artifacts = matches!(transaction.kind, TransactionKind::Artifacts { .. });
-        write_json_atomic(&self.paths.journal(artifacts), &transaction, 0o600)?;
+        let journal = match transaction.kind {
+            TransactionKind::Artifacts { .. } => JournalKind::Artifacts,
+            TransactionKind::Gui { .. } => JournalKind::Gui,
+            TransactionKind::Infra { .. } => JournalKind::Infra,
+        };
+        write_json_atomic(&self.paths.journal(journal), &transaction, 0o600)?;
         Ok(transaction)
     }
 }
@@ -37,6 +48,10 @@ pub(super) enum TransactionKind {
     Gui {
         release: PathBuf,
     },
+    Infra {
+        database: String,
+        restart_gui: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,10 +65,13 @@ impl Transaction {
     pub(super) fn rollback(&self, runner: &Runner, journal: &Path) -> ApplyResult<()> {
         let mut errors = Vec::new();
         match self.kind {
-            TransactionKind::Artifacts { .. } => {
-                runner.log(format_args!("Rolling back to previous bridge + updater + WASM..."))
-            }
+            TransactionKind::Artifacts { .. } => runner.log(format_args!(
+                "Rolling back to previous bridge + updater + WASM..."
+            )),
             TransactionKind::Gui { .. } => runner.log(format_args!("Restoring previous GUI...")),
+            TransactionKind::Infra { .. } => runner.log(format_args!(
+                "Rolling back failed release convergence to previous verified release..."
+            )),
         }
         for swap in self.swaps.iter().rev() {
             if let Err(error) = swap.restore(runner) {
@@ -85,6 +103,28 @@ impl Transaction {
                 TransactionKind::Gui { .. } => {
                     if let Err(error) = runner.restart("cloudroom-gui.service") {
                         errors.push(error);
+                    }
+                }
+                TransactionKind::Infra {
+                    database,
+                    restart_gui,
+                } => {
+                    let wasm = Path::new(OPT_DIR).join("cloudroom_stdb_module.wasm");
+                    if wasm.is_file()
+                        && let Err(error) = artifacts::restore_module(runner, database, &wasm)
+                    {
+                        errors.push(error);
+                    }
+                    if let Err(error) = runner.restart("cloudroom-bridge.service") {
+                        errors.push(error);
+                    }
+                    if *restart_gui {
+                        if let Err(error) = runner.restart("cloudroom-gui.service") {
+                            errors.push(error);
+                        }
+                        if let Err(error) = runner.restart("cloudroom-tailnet-proxy.service") {
+                            errors.push(error);
+                        }
                     }
                 }
             }
