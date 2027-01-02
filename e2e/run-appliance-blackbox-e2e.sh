@@ -194,10 +194,16 @@ test "$(lxc exec "$fixture" -- /snap/bin/lxc exec room-thr-appliance-e2e -- cat 
 lxc exec "$fixture" -- sh -c 'printf "%s\n" "local" > /var/tmp/e2e-releases/LATEST'
 lxc exec "$fixture" -- systemctl start cloudroom-auto-update.service
 lxc exec "$fixture" -- python3 - <<'PYTHON'
-import json, pathlib, subprocess, time
+import hashlib, json, pathlib, shutil, subprocess, time, urllib.request
 
 state_file = pathlib.Path("/var/lib/cloudroom-selfupdate/auto-update-state.json")
 result_file = pathlib.Path("/var/lib/cloudroom-selfupdate/result.json")
+journal_file = pathlib.Path("/var/lib/cloudroom-selfupdate/.apply-infra.json")
+bridge_bin = pathlib.Path("/opt/cloudroom/cloudroom-stdb-bridge")
+verified_file = pathlib.Path("/opt/cloudroom/verified-release")
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def wait_for(predicate, timeout=300):
     deadline = time.time() + timeout
@@ -212,17 +218,49 @@ def wait_for(predicate, timeout=300):
 
 state, result = wait_for(lambda s, r: s.get("pending") is None and s.get("appliedTag") == "local" and r.get("status") == "ok")
 first_id = result["id"]
+pre_bridge_sha = sha256(bridge_bin)
+pre_verified = verified_file.read_text().strip()
+
 subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
 time.sleep(2)
 assert json.loads(result_file.read_text())["id"] == first_id
 
-pathlib.Path("/var/tmp/e2e-releases/LATEST").write_text("broken-release\n")
+botched_dir = pathlib.Path("/var/tmp/e2e-releases/botched")
+shutil.copytree("/var/tmp/e2e-releases/local", botched_dir)
+(botched_dir / "SOURCE_REVISION").write_text("000000000000000000000000000000000000dead\n")
+bad_bridge = botched_dir / "cloudroom-stdb-bridge-linux-x86_64"
+bad_bridge.write_text("#!/bin/sh\nexit 1\n")
+bad_bridge.chmod(0o755)
+assets = [
+    "SOURCE_REVISION",
+    "cloudroom-selfhost-ops.tar.gz",
+    "cloudroom-stdb-bridge-linux-x86_64",
+    "cloudroom-self-update-apply-linux-x86_64",
+    "cloudroom_stdb_module.wasm",
+    "spacetime-x86_64-unknown-linux-gnu.tar.gz",
+    "cloudroom-gui-linux-x86_64.tar.gz",
+]
+(botched_dir / "SHA256SUMS.txt").write_text(
+    "".join(f"{sha256(botched_dir / name)}  {name}\n" for name in assets)
+)
+
+pathlib.Path("/var/tmp/e2e-releases/LATEST").write_text("botched\n")
 subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
-state, result = wait_for(lambda s, r: s.get("pending") is None and s.get("failedTag") == "broken-release" and r.get("status") == "error")
+state, result = wait_for(lambda s, r: s.get("pending") is None and s.get("failedTag") == "botched" and r.get("status") == "error")
 failed_id = result["id"]
+assert state.get("appliedTag") == "local", state
+assert not journal_file.exists(), "rollback journal was not cleaned up"
+assert sha256(bridge_bin) == pre_bridge_sha, "bridge binary was not rolled back"
+assert verified_file.read_text().strip() == pre_verified, "verified-release was not rolled back"
+
+with urllib.request.urlopen("http://127.0.0.1:9860/health", timeout=15) as resp:
+    health = json.load(resp)
+assert health["stdbOk"] and health["lxc"]["ok"] and not health.get("degraded"), health
+
 subprocess.run(["systemctl", "start", "cloudroom-auto-update.service"], check=True)
 time.sleep(2)
 assert json.loads(result_file.read_text())["id"] == failed_id
+print("BOTCHED_UPDATE_ROLLBACK_OK")
 PYTHON
 fixture_data "$fixture" verify
 
