@@ -1,18 +1,13 @@
-use super::logins::inject_saved_logins;
 use super::non_empty_str;
-use super::wake::wake_lock_for;
 use crate::AppState;
-use crate::config::random_hex_32;
-use crate::stdb_client::{MachineLifecycle, SandboxMachineRecord, now_ms};
+use crate::activation::{activate_machine, requested, wake_lock_for};
+use crate::stdb_client::{MachineLifecycle, SandboxMachineRecord};
+use cloudroom_host_state::{lock_template_directory, now_ms, random_hex_32, sha256_hex};
 use cloudroom_lxc_driver::{CreateMachineOptions, ExecOptions, SandboxState};
+use cloudroom_selfhost_protocol::is_valid_launch_key;
 use http::StatusCode;
-use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(digest(&SHA256, bytes).as_ref())
-}
 
 pub fn machine_sandbox_name(launch_key: &str) -> String {
     let hash = sha256_hex(launch_key.as_bytes());
@@ -24,11 +19,28 @@ fn unwrap_launch_key(raw: &str) -> String {
         && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw)
         && items.len() == 2
         && items[0].is_string()
-        && let Some(inner) = items[1].as_str().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(inner) = items[1].as_str()
     {
-        return inner.to_owned();
+        return inner.trim().to_owned();
     }
     raw.to_owned()
+}
+
+fn require_launch_key(body: &Map<String, Value>) -> Result<String, (StatusCode, Value)> {
+    let Some(raw_key) = non_empty_str(body.get("key")) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing machine key." }),
+        ));
+    };
+    let key = unwrap_launch_key(&raw_key);
+    if !is_valid_launch_key(&key) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid machine key." }),
+        ));
+    }
+    Ok(key)
 }
 
 async fn resolve_machine_record(
@@ -37,6 +49,9 @@ async fn resolve_machine_record(
 ) -> Result<Option<SandboxMachineRecord>, String> {
     if let Some(raw_key) = non_empty_str(body.get("key")) {
         let key = unwrap_launch_key(&raw_key);
+        if !is_valid_launch_key(&key) {
+            return Err("Invalid machine key.".to_owned());
+        }
         if let Some(rec) = state
             .store
             .get_sandbox_machine(&key)
@@ -84,10 +99,10 @@ async fn handle_allocate(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(raw_key) = non_empty_str(body.get("key")) else {
-        return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
+    let key = match require_launch_key(body) {
+        Ok(k) => k,
+        Err(resp) => return Ok(resp),
     };
-    let key = unwrap_launch_key(&raw_key);
     let gate_port = state.config.machine_gate_port;
     if gate_port == 0 {
         return Ok((
@@ -121,14 +136,7 @@ async fn handle_allocate(
                 .await
                 .map_err(|e| e.to_string())?;
         } else {
-            if status == SandboxState::Stopped {
-                state
-                    .driver
-                    .start(&existing.sandbox_name)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                inject_saved_logins(state, &existing.sandbox_name).await;
-            }
+            activate_machine(state, &existing, status).await?;
             if existing.lifecycle != MachineLifecycle::Running {
                 state
                     .store
@@ -151,7 +159,7 @@ async fn handle_allocate(
 
     let template_path = state.config.template_state_path.clone();
     let _template_lock = tokio::task::spawn_blocking(move || {
-        crate::state_cli::lock_template_directory(&template_path, false)
+        lock_template_directory(&template_path, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -168,6 +176,11 @@ async fn handle_allocate(
 
     let sandbox_name = machine_sandbox_name(&key);
     let now = now_ms();
+    let access = match requested(body) {
+        Ok(access) => access,
+        Err(error) => return Ok((StatusCode::BAD_REQUEST, json!({ "error": error }))),
+    };
+    state.store.save_machine_access(&key, &access).await?;
     let allocating = SandboxMachineRecord {
         launch_key: key.clone(),
         sandbox_name: sandbox_name.clone(),
@@ -209,7 +222,7 @@ async fn handle_allocate(
         return Err(err.to_string());
     }
 
-    inject_saved_logins(state, &sandbox_name).await;
+    crate::credentials::machine(state, &sandbox_name, &key, true).await?;
     state
         .store
         .update_sandbox_machine_state(&key, MachineLifecycle::Running)
@@ -308,10 +321,10 @@ async fn handle_mint_grant(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(raw_key) = non_empty_str(body.get("key")) else {
-        return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
+    let key = match require_launch_key(body) {
+        Ok(k) => k,
+        Err(resp) => return Ok(resp),
     };
-    let key = unwrap_launch_key(&raw_key);
     let Some(host_id) = non_empty_str(body.get("hostId")) else {
         return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing hostId." })));
     };
@@ -414,15 +427,7 @@ async fn handle_resume(
             json!({ "error": format!("Sandbox container {} no longer exists.", rec.sandbox_name) }),
         ));
     }
-    if status == SandboxState::Stopped {
-        crate::reaper::enforce_max_running_machines(state, &rec.launch_key).await;
-        state
-            .driver
-            .start(&rec.sandbox_name)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    inject_saved_logins(state, &rec.sandbox_name).await;
+    activate_machine(state, &rec, status).await?;
     state
         .store
         .update_sandbox_machine_state(&rec.launch_key, MachineLifecycle::Running)
@@ -480,10 +485,10 @@ async fn handle_reconcile_cleanup(
     state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
-    let Some(raw_key) = non_empty_str(body.get("key")) else {
-        return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing machine key." })));
+    let key = match require_launch_key(body) {
+        Ok(k) => k,
+        Err(resp) => return Ok(resp),
     };
-    let key = unwrap_launch_key(&raw_key);
     let lock = wake_lock_for(state, &format!("machine:{key}")).await;
     let _guard = lock.lock().await;
     let deterministic = machine_sandbox_name(&key);

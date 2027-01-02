@@ -132,9 +132,9 @@ lxc exec "$CONTAINER" -- env CLOUDROOM_RELEASE_STAGE="$remote_stage" CLOUDROOM_R
         -e "{\"cloudroom_require_data_mount\":true}"
 
     if [ ! -e /var/lib/cloudroom-selfupdate/template-state.json ]; then
-      bridge=/opt/cloudroom/cloudroom-stdb-bridge
+      updater=/opt/cloudroom/cloudroom-self-update-apply
       request_file="$CLOUDROOM_RELEASE_STAGE/initial-template.json"
-      "$bridge" state write-spec --file "$request_file" --id "bootstrap-$(date +%s)" \
+      "$updater" state write-spec --file "$request_file" --id "bootstrap-$(date +%s)" \
         --source template --repo PseudoMotivated/cloudroom-selfhost --ref "$CLOUDROOM_RELEASE_SHA"
       CLOUDROOM_TRUSTED_SOURCE="$release_source" CLOUDROOM_TRUSTED_SPEC="$request_file" \
         /usr/local/lib/cloudroom-selfhost/apply-update.sh

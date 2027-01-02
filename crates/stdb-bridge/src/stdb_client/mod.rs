@@ -1,9 +1,11 @@
 mod mutations;
+mod policy;
 mod queries;
 mod sats;
+mod settings;
 
 use self::sats::parse_sql_rows;
-pub use self::sats::{now_ms, parse_sats_bytes, unix_ms_to_iso8601};
+pub use self::sats::parse_sats_bytes;
 pub use cloudroom_selfhost_protocol::{
     CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
     InteractionState, LoopMode, LoopRunState, MachineLifecycle, QueuedMessageState, RelayAction,
@@ -40,9 +42,7 @@ pub struct SandboxRecord {
     pub core_url: String,
     pub core_token: String,
     pub parent_thread_id: Option<String>,
-    pub environment_id: Option<String>,
-    pub secrets: Option<Vec<String>>,
-    pub allow_mac: bool,
+    pub access: cloudroom_selfhost_protocol::credentials::Access,
     pub gpu_attached: bool,
     pub desired_state: DesiredSandboxState,
     pub lifecycle: SandboxLifecycle,

@@ -1,21 +1,23 @@
 mod automations;
-pub(crate) mod history;
+mod history;
 mod launch;
 mod query;
 mod relay;
 
-pub use history::{format_chunk_filename, handle_file_upload, parse_chunk_filename};
+pub use crate::history_codec::{format_chunk_filename, parse_chunk_filename};
+pub use history::handle_file_upload;
 pub use relay::{NO_SESSION, PARENT_BUSY, PARENT_ON_COMPUTER};
 
 use self::automations::handle_automation;
 use self::relay::handle_relay;
 use crate::AppState;
 use crate::auth::authenticate_core;
-use crate::stdb_client::now_ms;
-use axum::Json;
+use crate::http_util::{empty_response, json_response};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use cloudroom_host_state::now_ms;
+pub use cloudroom_selfhost_protocol::{is_valid_thread_id, percent_encode_segment, sanitize_segment};
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -31,52 +33,6 @@ const UNSUPPORTED_SAAS_OPS: &[&str] = &[
     "mac",
     "limit",
 ];
-
-fn json_response(status: StatusCode, body: Value) -> Response {
-    (status, Json(body)).into_response()
-}
-
-fn empty_response(status: StatusCode) -> Response {
-    status.into_response()
-}
-
-pub fn sanitize_segment(segment: &str) -> Option<&str> {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return None;
-    }
-    if segment
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
-    {
-        Some(segment)
-    } else {
-        None
-    }
-}
-
-pub fn is_valid_thread_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("thr_").or_else(|| id.strip_prefix("sbx_")) else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.len() <= 60
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-pub fn percent_encode_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push_str(&format!("{b:02X}"));
-        }
-    }
-    out
-}
 
 pub async fn handle_core_op(
     State(state): State<Arc<AppState>>,

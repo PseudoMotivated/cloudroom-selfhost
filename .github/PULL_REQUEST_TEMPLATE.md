@@ -6,6 +6,7 @@
 
 - [ ] `cargo clippy --locked --workspace --exclude cloudroom-stdb-module --all-targets -- -D warnings`
 - [ ] `cargo build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge`
+- [ ] `cargo build --locked --release -p cloudroom-self-update --bin cloudroom-self-update-apply`
 - [ ] `cargo build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown`
 - [ ] `python3 ops/release/comment-lint.py --check`
 - [ ] `python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human`

@@ -21,3 +21,6 @@ python3 isnad/scripts/reglint check --dir isnad/entries --strict --format human
 - [0010.md](../entries/0010.md) — Modular decomposition (`desktop/`, `stdb_client/`), Rust privileged updater (`self_update/` + allowlisted `conf.rs`), complete non-E2E test removal, and lifecycle-grouped `ops/{host,sandbox,release,migrate}/` (refines `0004`, `0009`).
 - [0011.md](../entries/0011.md) — No fallbacks that leave a degraded install (FFmpeg, not X11).
 - [0012.md](../entries/0012.md) — General ACP sandbox infrastructure and framework (not Muse-only).
+- [0013.md](../entries/0013.md) — Privilege-plane binary split (`crates/self-update`), shared leaf crates (`crates/host-state`, `crates/protocol/{constants,encoding,time}`), acyclic bridge layers, shared `gui-caller-proof.mjs`, and modular E2E suite (refines `0010`).
+- [0014.md](../entries/0014.md) — Explicit credential authority (`credentials/`), unified workload activation (`activation/`), `parent_session` forwarding, strict `thread_id`/`launch_key` validation, and host Antigravity CLI provisioning (refines `0013`).
+- [0015.md](../entries/0015.md) — Damnatio memoria for legacy clutter and backwards-compatibility shims (user verbatim directive, extends `0014`).

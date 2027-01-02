@@ -31,6 +31,9 @@ jobs:
       - name: Build cloudroom-stdb-bridge (linux-x86_64)
         run: cargo build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge
 
+      - name: Build cloudroom-self-update-apply (linux-x86_64)
+        run: cargo build --locked --release -p cloudroom-self-update --bin cloudroom-self-update-apply
+
       - name: Build cloudroom-stdb-module (wasm32-unknown-unknown)
         run: cargo build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown
 

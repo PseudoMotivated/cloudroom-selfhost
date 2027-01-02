@@ -1,46 +1,92 @@
 use super::{empty_response, json_response, percent_encode_segment, sanitize_segment};
 use crate::AppState;
-use crate::stdb_client::{HistoryChunk, SandboxRecord, StoreError, now_ms};
+use crate::auth::safe_equal;
+use crate::history_codec::{decode_records, format_chunk_filename, parse_chunk_filename};
+use crate::stdb_client::{HistoryChunk, SandboxRecord, StoreError};
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
+use cloudroom_host_state::now_ms;
 use cloudroom_selfhost_protocol::SandboxLifecycle;
-use flate2::read::GzDecoder;
 use http::{HeaderMap, Method, StatusCode};
+use ring::hmac;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::sync::Arc;
 
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_SIG_PARAM: &str = "sig";
+const UPLOAD_SIG_DOMAIN: &str = "cloudroom-history-upload-v1";
 
-pub fn parse_chunk_filename(filename: &str) -> Option<(u64, u64)> {
-    let stem = filename.strip_suffix(".jsonl.gz")?;
-    let (first_s, last_s) = stem.split_once('-')?;
-    if first_s.is_empty()
-        || first_s.len() > 20
-        || last_s.is_empty()
-        || last_s.len() > 20
-        || !first_s.bytes().all(|b| b.is_ascii_digit())
-        || !last_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let first: u64 = first_s.parse().ok()?;
-    let last: u64 = last_s.parse().ok()?;
-    if first > last {
-        return None;
-    }
-    Some((first, last))
+fn upload_signing_message(store_id: &str, session_id: &str, filename: &str) -> String {
+    format!("{UPLOAD_SIG_DOMAIN}\n{store_id}/{session_id}/{filename}")
 }
 
-pub fn format_chunk_filename(first: u64, last: u64) -> String {
-    format!("{first:020}-{last:020}.jsonl.gz")
+fn sign_upload(core_token: &str, store_id: &str, session_id: &str, filename: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, core_token.as_bytes());
+    let message = upload_signing_message(store_id, session_id, filename);
+    hex::encode(hmac::sign(&key, message.as_bytes()).as_ref())
+}
+
+fn verify_upload_sig(
+    core_token: &str,
+    store_id: &str,
+    session_id: &str,
+    filename: &str,
+    presented_hex: &str,
+) -> bool {
+    let Ok(tag) = hex::decode(presented_hex) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, core_token.as_bytes());
+    let message = upload_signing_message(store_id, session_id, filename);
+    hmac::verify(&key, message.as_bytes(), &tag).is_ok()
+}
+
+fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(header) = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let prefix = "bearer ";
+    if header.len() < prefix.len() || !header[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    let presented = header[prefix.len()..].trim();
+    !presented.is_empty() && safe_equal(presented, expected_token)
+}
+
+fn is_upload_authorized(
+    headers: &HeaderMap,
+    query: &BTreeMap<String, String>,
+    sandbox: &SandboxRecord,
+    safe_session: &str,
+    filename: &str,
+) -> bool {
+    if sandbox.core_token.is_empty() {
+        return false;
+    }
+    if let Some(sig) = query.get(UPLOAD_SIG_PARAM)
+        && verify_upload_sig(
+            &sandbox.core_token,
+            &sandbox.store_id,
+            safe_session,
+            filename,
+            sig,
+        )
+    {
+        return true;
+    }
+    verify_bearer_token(headers, &sandbox.core_token)
 }
 
 pub async fn handle_file_upload(
     State(state): State<Arc<AppState>>,
     Path((store, session, file)): Path<(String, String, String)>,
+    Query(query): Query<BTreeMap<String, String>>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -71,8 +117,8 @@ pub async fn handle_file_upload(
         );
     };
 
-    match state.store.get_sandbox_by_store(safe_store).await {
-        Ok(Some(_)) => {}
+    let sandbox = match state.store.get_sandbox_by_store(safe_store).await {
+        Ok(Some(sbx)) => sbx,
         Ok(None) => {
             return json_response(StatusCode::NOT_FOUND, json!({ "error": "Unknown store." }));
         }
@@ -82,6 +128,13 @@ pub async fn handle_file_upload(
                 json!({ "error": err.to_string() }),
             );
         }
+    };
+
+    if !is_upload_authorized(&headers, &query, &sandbox, safe_session, &file) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Unauthorized." }),
+        );
     }
 
     let data = match to_bytes(body, MAX_UPLOAD_BODY_BYTES).await {
@@ -120,46 +173,6 @@ pub async fn handle_file_upload(
             json!({ "error": err.to_string() }),
         ),
     }
-}
-
-pub(crate) fn decode_records(
-    chunks: Vec<HistoryChunk>,
-    after: u64,
-    limit: usize,
-) -> Result<(Vec<Value>, bool), String> {
-    let mut sorted = chunks;
-    sorted.sort_by(|a, b| {
-        (a.first_seq, a.last_seq, &a.chunk_key).cmp(&(b.first_seq, b.last_seq, &b.chunk_key))
-    });
-
-    let mut found: BTreeMap<u64, Value> = BTreeMap::new();
-    for chunk in sorted {
-        let mut decoder = GzDecoder::new(chunk.gzip_bytes.as_slice());
-        let mut text = String::new();
-        decoder
-            .read_to_string(&mut text)
-            .map_err(|e| format!("failed to gunzip chunk {}: {e}", chunk.chunk_key))?;
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: Value = serde_json::from_str(line)
-                .map_err(|e| format!("invalid JSONL record in {}: {e}", chunk.chunk_key))?;
-            if let Some(seq) = record.get("sequence").and_then(Value::as_u64) {
-                found.entry(seq).or_insert(record);
-            }
-        }
-    }
-
-    let safe_limit = limit.clamp(1, 10_000);
-    let mut matched: Vec<Value> = found
-        .into_iter()
-        .filter(|(seq, _)| *seq > after)
-        .map(|(_, rec)| rec)
-        .collect();
-    let more = matched.len() > safe_limit;
-    matched.truncate(safe_limit);
-    Ok((matched, more))
 }
 
 pub(super) async fn handle_records(
@@ -281,9 +294,10 @@ pub(super) fn handle_uploads(
             );
         };
         let filename = format_chunk_filename(first, last);
+        let sig = sign_upload(&sandbox.core_token, &sandbox.store_id, session, &filename);
         uploads.push(json!({
             "url": format!(
-                "{proto}://{host}/files/{}/{}/{filename}",
+                "{proto}://{host}/files/{}/{}/{filename}?{UPLOAD_SIG_PARAM}={sig}",
                 percent_encode_segment(&sandbox.store_id),
                 percent_encode_segment(session)
             )

@@ -17,6 +17,7 @@ upstream_sha=$(manifest_value gui_upstream_revision)
 
 mkdir -p "$dest" "$stage/node"
 cp "$root/target/release/cloudroom-stdb-bridge" "$dest/cloudroom-stdb-bridge-linux-x86_64"
+cp "$root/target/release/cloudroom-self-update-apply" "$dest/cloudroom-self-update-apply-linux-x86_64"
 cp "$root/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm" "$dest/cloudroom_stdb_module.wasm"
 revision=$(git -C "$root" rev-parse HEAD)
 printf '%s\n' "$revision" > "$dest/SOURCE_REVISION"
@@ -54,6 +55,7 @@ tar -C "$stage/runtime" -czf "$dest/cloudroom-gui-linux-x86_64.tar.gz" .
 (
   cd "$dest"
   sha256sum SOURCE_REVISION cloudroom-selfhost-ops.tar.gz cloudroom-stdb-bridge-linux-x86_64 \
+    cloudroom-self-update-apply-linux-x86_64 \
     cloudroom_stdb_module.wasm spacetime-x86_64-unknown-linux-gnu.tar.gz \
     cloudroom-gui-linux-x86_64.tar.gz > SHA256SUMS.txt
 )

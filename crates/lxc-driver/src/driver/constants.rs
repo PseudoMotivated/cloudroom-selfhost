@@ -1,0 +1,13 @@
+pub const PORT_MIN: u16 = 20_000;
+pub const PORT_MAX: u16 = 29_999;
+pub const CORE_PORT_INTERNAL: u16 = 9840;
+pub const CORE_ENV_PATH: &str = "/etc/cloudroom/core.env";
+pub(super) const CORE_ENV_MODE: &str = "0640";
+pub(super) const DEFAULT_PIDS_LIMIT: &str = "8192";
+pub(super) const START_TIMEOUT_SECONDS: u64 = 30;
+pub(super) const STOP_TIMEOUT_SECONDS: u64 = 30;
+pub(super) const LABEL_PREFIX: &str = "user.cloudroom.";
+pub(super) const LABEL_SANDBOX: &str = "user.cloudroom.sandbox";
+pub(super) const LABEL_PORT: &str = "user.cloudroom.port";
+pub(super) const LABEL_MACHINE: &str = "user.cloudroom.machine";
+pub(super) const LABEL_CANARY: &str = "user.cloudroom.canary";

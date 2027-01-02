@@ -4,7 +4,7 @@ pub(crate) use self::proof::CallerProofClient;
 use crate::AppState;
 use crate::auth::safe_equal;
 use crate::stdb_client::MachineLifecycle;
-use ring::digest::{SHA256, digest};
+use cloudroom_host_state::sha256_hex;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -178,7 +178,7 @@ async fn authenticate_machine_token(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let token_hash = hex::encode(digest(&SHA256, trimmed.as_bytes()).as_ref());
+    let token_hash = sha256_hex(trimmed.as_bytes());
     let machines = state
         .store
         .list_sandbox_machines()

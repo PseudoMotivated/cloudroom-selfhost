@@ -3,8 +3,6 @@ use cloudroom_stdb_bridge::config::BridgeConfig;
 use cloudroom_stdb_bridge::machine_gate::{bind_machine_gate, spawn_machine_gate};
 use cloudroom_stdb_bridge::outbox::spawn_outbox_worker;
 use cloudroom_stdb_bridge::reaper::spawn_reaper_worker;
-use cloudroom_stdb_bridge::self_update::run_self_update_apply;
-use cloudroom_stdb_bridge::state_cli::run_state_cli;
 use cloudroom_stdb_bridge::stdb_client::SpacetimeStore;
 use cloudroom_stdb_bridge::{AppState, build_router};
 use std::sync::Arc;
@@ -13,40 +11,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(first) = args.first()
-        && first == "state"
-    {
-        if let Err(err) = run_state_cli(&args[1..]) {
-            eprintln!("cloudroom-stdb-bridge state error: {err}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    if let Some(first) = args.first()
-        && first == "self-update-apply"
-    {
-        if let Err(err) = run_self_update_apply(&args[1..]) {
-            eprintln!("ERROR: {err}");
-            let code = err
-                .strip_prefix("self-update failed (exit ")
-                .and_then(|message| message.split_once(')'))
-                .and_then(|(code, _)| code.parse::<i32>().ok())
-                .unwrap_or(1);
-            std::process::exit(code);
-        }
-        return Ok(());
-    }
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(run_server())
-}
-
-async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -71,10 +37,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let outbox_handle = spawn_outbox_worker(state.clone(), shutdown_rx.clone());
     let reaper_handle = spawn_reaper_worker(state.clone(), shutdown_rx.clone());
+    let credentials_handle =
+        cloudroom_stdb_bridge::credentials::spawn_worker(state.clone(), shutdown_rx.clone());
 
     let listener = TcpListener::bind(&bind_addr).await?;
     let gate_listener = bind_machine_gate(&state).await?;
-    let gate_handle = gate_listener.map(|sock| spawn_machine_gate(sock, state.clone(), shutdown_rx.clone()));
+    let gate_handle = gate_listener
+        .map(|sock| spawn_machine_gate(sock, state.clone(), shutdown_rx.clone()));
     let spare_handle = cloudroom_stdb_bridge::spare::spawn_worker(state.clone(), shutdown_rx);
     info!(
         listen = %format!("http://{bind_addr}"),
@@ -99,6 +68,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = reaper_handle.await {
         warn!(error = %err, "reaper worker join error");
+    }
+    if let Err(err) = credentials_handle.await {
+        warn!(error = %err, "credentials worker join error");
     }
     if let Err(err) = spare_handle.await {
         warn!(error = %err, "spare worker join error");

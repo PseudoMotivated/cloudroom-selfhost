@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 axum = { workspace = true }
 base64 = { workspace = true }
+cloudroom-host-state = { path = "../host-state" }
 cloudroom-lxc-driver = { path = "../lxc-driver" }
 cloudroom-selfhost-protocol = { path = "../protocol" }
 flate2 = { workspace = true }

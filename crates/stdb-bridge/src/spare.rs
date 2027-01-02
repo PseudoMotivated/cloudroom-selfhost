@@ -1,13 +1,13 @@
 use crate::AppState;
+use cloudroom_host_state::{lock_template_directory, read_template_state};
 use cloudroom_lxc_driver::{CreateSandboxOptions, ExecOptions, SandboxBootstrap, SandboxState};
+use cloudroom_selfhost_protocol::constants::SPARE_PREFIX as PREFIX;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-
-const PREFIX: &str = "room-spare-";
 
 pub struct Spare {
     pub name: String,
@@ -112,11 +112,11 @@ async fn refill(state: &AppState) -> Result<(), String> {
     clean_unassigned(state, slot.as_ref()).await?;
     let path = state.config.template_state_path.clone();
     let _template_lock = tokio::task::spawn_blocking(move || {
-        crate::state_cli::lock_template_directory(&path, false)
+        lock_template_directory(&path, false)
     })
     .await
     .map_err(|e| e.to_string())??;
-    let Some(registry) = crate::state_cli::read_template_state(&state.config.template_state_path)?
+    let Some(registry) = read_template_state(&state.config.template_state_path)?
     else {
         return Ok(());
     };

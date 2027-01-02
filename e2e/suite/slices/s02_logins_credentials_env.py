@@ -203,7 +203,7 @@ def s02_n01_status_shape(ctx):
 def s02_n02_object_roundtrip(ctx):
     snap = _snap(ctx, ["cursor"])
     try:
-        value = {"token": "cur_" + uuid.uuid4().hex, "label": ctx.unique_id("s02")}
+        value = {"apiKey": "cur_" + uuid.uuid4().hex}
         code, data, raw = _login_save(ctx, "cursor", value)
         expect(code == 200 and isinstance(data, dict) and data.get("ok") is True, "cursor save failed (" + str(code) + "): " + raw)
         got = _login_get(ctx, "cursor")
@@ -781,7 +781,9 @@ def s02_a07_codex_use_invalid_id(ctx):
     keep_selected = before.get("selected")
     try:
         tag = uuid.uuid4().hex[:8]
-        code, _d, raw = _codex(ctx, {"action": "add", "tokens": {"access_token": "sk-use" + tag, "id_token": _jwt("s02use+" + tag + "@example.com", "u_" + tag, "plus")}, "name": "S02 Use"})
+        far_exp = int(time.time()) + 30 * 86_400
+        acc_tok = ctx.make_fake_jwt({"exp": far_exp, "https://api.openai.com/auth": {"chatgpt_account_id": "acct_" + tag, "chatgpt_plan_type": "plus"}})
+        code, _d, raw = _codex(ctx, {"action": "add", "tokens": {"access_token": acc_tok, "refresh_token": "rt-use-" + tag, "id_token": _jwt("s02use+" + tag + "@example.com", "u_" + tag, "plus")}, "name": "S02 Use"})
         expect(code == 200, "codex add failed: " + raw)
         listed = _codex_list(ctx)
         valid_id = [a.get("id") for a in listed["accounts"] if a.get("id") not in keep_ids][0]
@@ -869,16 +871,16 @@ def s02_a13_arbitrary_name_hidden(ctx):
 
 
 def s02_a14_string_object_encoding(ctx):
-    snap = _snap(ctx, ["cursor"])
+    snap = _snap(ctx, ["pi"])
     try:
         as_string = json.dumps({"mode": "s02", "n": 7})
-        code, _d, raw = _login_save(ctx, "cursor", as_string)
-        expect(code == 200, "cursor string save failed: " + raw)
-        expect(_login_get(ctx, "cursor") == as_string, "JSON string values must not be re-encoded")
+        code, _d, raw = _login_save(ctx, "pi", as_string)
+        expect(code == 200, "pi string save failed: " + raw)
+        expect(json.loads(_login_get(ctx, "pi")) == {"mode": "s02", "n": 7}, "JSON string values must decode back to the same object")
         as_object = {"mode": "s02", "n": 7}
-        code, _d, raw = _login_save(ctx, "cursor", as_object)
-        expect(code == 200, "cursor object save failed: " + raw)
-        expect(json.loads(_login_get(ctx, "cursor")) == as_object, "object values must decode back to the same object")
+        code, _d, raw = _login_save(ctx, "pi", as_object)
+        expect(code == 200, "pi object save failed: " + raw)
+        expect(json.loads(_login_get(ctx, "pi")) == as_object, "object values must decode back to the same object")
     finally:
         _restore(ctx, snap)
 
@@ -902,8 +904,10 @@ def s02_a15_hostile_github_inert(ctx):
         expect("INJECTED: yes" not in hosts or "oauth_token: tokINJECTED: yes" in hosts, "injected newlines must be stripped from the token")
         expect("eviluser: injected" in hosts, "injected newline in login must be stripped to one line")
         gitconfig = _read_file(ctx, sandbox, "/home/cloudroom-agent/.gitconfig")
+        gitconfig_lines = gitconfig.strip().splitlines()
         expect("BadName" in gitconfig, "injected newline in display name must be stripped")
-        expect(len(gitconfig.strip().splitlines()) == 7, "gitconfig must stay 7 lines")
+        expect(not any(ln.strip() == "Name" for ln in gitconfig_lines), "injected newline created an extra gitconfig line")
+        expect(len(gitconfig_lines) == 8, "gitconfig must stay 8 lines, got " + str(len(gitconfig_lines)))
     finally:
         _restore(ctx, snap)
 
@@ -960,7 +964,7 @@ def s02_a18_codex_managed_native_separation(ctx):
     expect(status_map["codex"] is True, "codex status must be true after native save")
     guest = json.loads(ctx.sandbox_read_file(sandbox, "/home/cloudroom-agent/.codex/auth.json") or "{}")
     expect(guest["tokens"]["refresh_token"] == "rt-native-1", "native codex must reach thread sandbox: " + repr(guest))
-    mach_codex = json.loads(_mach_read("s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") or "{}")
+    mach_codex = json.loads(_mach_read(ctx, "s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") or "{}")
     expect(mach_codex["tokens"]["refresh_token"] == "rt-native-1", "native codex must reach full machine: " + repr(mach_codex))
     code, added_a, raw = _codex(ctx, {"action": "add", "use": False, "tokens": {"access_token": _jwt("a@example.com", "acct_a", "pro", {"exp": far_exp}), "refresh_token": "rt-managed-a", "id_token": _jwt("a@example.com", "acct_a", "pro")}})
     expect(code == 200 and added_a["selected"] is None and len(added_a["accounts"]) == 1, "add(use=false) must not steal selection from native (" + str(code) + "): " + raw)
@@ -972,7 +976,7 @@ def s02_a18_codex_managed_native_separation(ctx):
     expect(code == 200 and used_a["selected"] == acct_a_id, "use A failed (" + str(code) + "): " + raw)
     guest = json.loads(ctx.sandbox_read_file(sandbox, "/home/cloudroom-agent/.codex/auth.json") or "{}")
     expect(guest["tokens"]["refresh_token"] == "", "use managed must strip refresh_token in sandbox: " + repr(guest))
-    mach_codex = json.loads(_mach_read("s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") or "{}")
+    mach_codex = json.loads(_mach_read(ctx, "s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") or "{}")
     expect(mach_codex["tokens"]["refresh_token"] == "", "use managed must strip refresh_token in machine: " + repr(mach_codex))
     code, native_slot, _r = _login(ctx, {"action": "get", "name": "codex"})
     expect("rt-native-1" in (native_slot.get("value") or ""), "managed codex overwrote native login slot: " + repr(native_slot))
@@ -987,7 +991,7 @@ def s02_a18_codex_managed_native_separation(ctx):
     code, _, raw = _login(ctx, {"action": "remove", "name": "codex"})
     expect(code == 200, "remove native codex failed (" + str(code) + "): " + raw)
     expect(ctx.sandbox_read_file(sandbox, "/home/cloudroom-agent/.codex/auth.json") is None, "codex auth.json not scrubbed from sandbox on remove")
-    expect(_mach_read("s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") is None, "machine codex auth.json not scrubbed on remove")
+    expect(_mach_read(ctx, "s02-cred-mach-full", "/home/cloudroom-agent/.codex/auth.json") is None, "machine codex auth.json not scrubbed on remove")
 
 
 def s02_a19_claude_method_switching(ctx):
@@ -1060,7 +1064,7 @@ def s02_a22_pi_fanout_stamp(ctx):
     code, _, raw = _login(ctx, {"action": "save", "name": "pi", "value": {"provider": "initial-v1"}})
     expect(code == 200, "save pi failed (" + str(code) + "): " + raw)
     expect(json.loads(ctx.sandbox_read_file(sandbox, "/home/cloudroom-agent/.pi/agent/auth.json") or "{}") == {"provider": "initial-v1"}, "pi missing from thread sandbox")
-    expect(json.loads(_mach_read("s02-pi-mach-full", "/home/cloudroom-agent/.pi/agent/auth.json") or "{}") == {"provider": "initial-v1"}, "pi missing from full machine")
+    expect(json.loads(_mach_read(ctx, "s02-pi-mach-full", "/home/cloudroom-agent/.pi/agent/auth.json") or "{}") == {"provider": "initial-v1"}, "pi missing from full machine")
     code, _, raw = _post(ctx, "sandboxes", {"action": "stop", "thread": thread})
     expect(code == 200, "stop thread failed (" + str(code) + "): " + raw)
     ctx.sandbox_write_file_stopped(sandbox, "/home/cloudroom-agent/.pi/agent/auth.json", json.dumps({"provider": "guest-rotated-token"}))
@@ -1141,8 +1145,7 @@ def s02_a26_traversal_login_inert(ctx):
     tag = ctx.run_id.replace("_", "")
     evil = "../../etc/s02pwn" + tag
     code, _, raw = _login(ctx, {"action": "save", "name": evil, "value": "pwn"})
-    expect(code == 200, "storing unknown login name must stay 200, got " + str(code) + " " + raw[:200])
-    ctx.register_cleanup(lambda: _login(ctx, {"action": "remove", "name": evil}))
+    expect(code == 400, "traversal login name must be rejected with 400, got " + str(code) + " " + raw[:200])
     expect("s02pwn" not in _logins_status(ctx)[1], "traversal login name reflected in status")
     thread = ctx.unique_id("s02a26")
     ctx.ensure_sandbox(thread, timeout=300.0)

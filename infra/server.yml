@@ -83,6 +83,9 @@
         cache_valid_time: 3600
       when: cloudroom_artifacts | length > 0
 
+    - name: Provision the host Antigravity login and renewal CLI
+      ansible.builtin.import_tasks: antigravity.yml
+
     - name: Check for nested LXD
       ansible.builtin.command: lxc query /1.0
       register: lxd_probe

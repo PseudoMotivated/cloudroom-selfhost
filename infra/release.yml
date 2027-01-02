@@ -15,6 +15,7 @@
     group: root
   loop:
     - { src: cloudroom-stdb-bridge-linux-x86_64, dest: cloudroom-stdb-bridge, mode: "0755" }
+    - { src: cloudroom-self-update-apply-linux-x86_64, dest: cloudroom-self-update-apply, mode: "0755" }
     - { src: cloudroom_stdb_module.wasm, dest: cloudroom_stdb_module.wasm, mode: "0644" }
   register: bridge_files
   diff: false

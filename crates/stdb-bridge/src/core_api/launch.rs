@@ -1,14 +1,15 @@
 use super::{json_response, query};
 use crate::AppState;
-use crate::stdb_client::{SandboxRecord, ThreadLifecycleState, ThreadRowRecord, now_ms};
+use crate::activation::{Request, activate, requested};
+use crate::stdb_client::{SandboxRecord, ThreadLifecycleState, ThreadRowRecord};
 use axum::response::Response;
+use cloudroom_host_state::{now_ms, sha256_hex};
 use cloudroom_selfhost_protocol::{DesiredSandboxState, SandboxLifecycle};
 use http::StatusCode;
-use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
 
 fn derive_thread_id(kind: &str, sender: &str, request_id: &str) -> String {
-    let hash = hex::encode(digest(&SHA256, format!("{kind}:{sender}:{request_id}").as_bytes()).as_ref());
+    let hash = sha256_hex(format!("{kind}:{sender}:{request_id}").as_bytes());
     format!("thr_{}", &hash[..16])
 }
 
@@ -74,11 +75,7 @@ struct SessionSpec {
     harness: Option<String>,
     model: Option<String>,
     reasoning: Option<String>,
-    title: Option<String>,
     prompt: Option<String>,
-    project_id: String,
-    thread_id: String,
-    parent_thread: Option<String>,
 }
 
 async fn create_core_session(
@@ -97,17 +94,6 @@ async fn create_core_session(
     if let Some(v) = &spec.reasoning {
         payload.insert("reasoning".to_owned(), json!(v));
     }
-    if let Some(v) = &spec.title {
-        payload.insert("title".to_owned(), json!(v));
-    }
-    if let Some(v) = &spec.prompt {
-        payload.insert("prompt".to_owned(), json!(v));
-    }
-    if let Some(v) = &spec.parent_thread {
-        payload.insert("parent_thread".to_owned(), json!(v));
-    }
-    payload.insert("thread_id".to_owned(), json!(spec.thread_id));
-    payload.insert("project_id".to_owned(), json!(spec.project_id));
     let url = format!("{}/v1/sessions", sandbox.core_url.trim_end_matches('/'));
     let response = state
         .http
@@ -194,61 +180,59 @@ async fn spawn_thread(
     } else {
         None
     };
-    let mut wake_body = Map::new();
-    if let Some(p) = &parent {
-        wake_body.insert("parent".to_owned(), json!(p));
-    }
-    if let Some(secrets) = body.get("secrets") {
-        wake_body.insert("secrets".to_owned(), secrets.clone());
-    }
-    if let Some(allow_mac) = body.get("allow_mac") {
-        wake_body.insert("allow_mac".to_owned(), allow_mac.clone());
-    }
-    let wake_result =
-        crate::desktop::wake_sandbox_for_thread(state, &thread_id, &wake_body).await;
-    let (_, view) = match wake_result {
-        Ok(pair) => pair,
-        Err(err) => {
-            return json_response(StatusCode::BAD_GATEWAY, json!({ "error": err }));
-        }
+    let access = match requested(body).and_then(|request| sender.access.delegate(request)) {
+        Ok(access) => access,
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error })),
     };
-    if view.get("state").and_then(Value::as_str) != Some("awake") {
-        let issue = view
-            .get("issue")
-            .and_then(Value::as_str)
-            .unwrap_or("Sandbox did not wake.");
-        return json_response(StatusCode::BAD_GATEWAY, json!({ "error": issue }));
-    }
-    let sandbox = match state.store.get_sandbox(&thread_id).await {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
-            return json_response(
-                StatusCode::BAD_GATEWAY,
-                json!({ "error": "Sandbox record missing after wake." }),
-            );
-        }
-        Err(err) => {
-            return json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": err.to_string() }),
-            );
-        }
+    let request = Request::Open {
+        access,
+        parent: parent.clone(),
+        session: None,
+    };
+    let sandbox = match activate(state, &thread_id, request).await {
+        Ok(ready) => ready.record,
+        Err(error) => return json_response(StatusCode::BAD_GATEWAY, json!({ "error": error })),
     };
     let spec = SessionSpec {
         request_id: format!("{kind}_{request_id}"),
         harness: harness.clone(),
         model: model.clone(),
         reasoning: reasoning.clone(),
-        title: title.clone(),
         prompt: prompt.clone(),
-        project_id: project_id.clone(),
-        thread_id: thread_id.clone(),
-        parent_thread: parent.clone(),
     };
     let session_id = match create_core_session(state, &sandbox, &spec).await {
         Ok(id) => id,
         Err((status, message)) => return json_response(status, json!({ "error": message })),
     };
+    if let Some(prompt_text) = spec.prompt.filter(|s| !s.trim().is_empty()) {
+        let relay_url = format!(
+            "{}/v1/sessions/{}/relay",
+            sandbox.core_url.trim_end_matches('/'),
+            super::percent_encode_segment(&session_id)
+        );
+        let http = state.http.clone();
+        let core_token = sandbox.core_token.clone();
+        let req_id = format!("{}_prompt", spec.request_id);
+        tokio::spawn(async move {
+            let body = json!({
+                "request_id": req_id,
+                "action": "tell",
+                "text": prompt_text,
+            });
+            for _ in 0..20 {
+                match http
+                    .post(&relay_url)
+                    .bearer_auth(&core_token)
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => break,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+                }
+            }
+        });
+    }
     if let Err(err) = state
         .store
         .update_sandbox_state(

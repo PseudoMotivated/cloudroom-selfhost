@@ -9,6 +9,7 @@ assets=(
   SOURCE_REVISION
   cloudroom-selfhost-ops.tar.gz
   cloudroom-stdb-bridge-linux-x86_64
+  cloudroom-self-update-apply-linux-x86_64
   cloudroom_stdb_module.wasm
   spacetime-x86_64-unknown-linux-gnu.tar.gz
   cloudroom-gui-linux-x86_64.tar.gz

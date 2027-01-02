@@ -9,6 +9,7 @@ TasksMax={{ tailnet_proxy_tasks_max }}
 Type=simple
 User={{ service_user }}
 Group={{ service_user }}
+Environment=CLOUDROOM_GUI_DATA_DIR={{ gui_data_dir }}
 EnvironmentFile={{ env_dir }}/tailnet-proxy.env
 ExecStart=/opt/cloudroom-gui/node/bin/node /usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs
 NoNewPrivileges=yes

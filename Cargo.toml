@@ -2,8 +2,10 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/host-state",
     "crates/stdb-module",
     "crates/lxc-driver",
+    "crates/self-update",
     "crates/stdb-bridge",
 ]
 

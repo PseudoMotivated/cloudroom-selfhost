@@ -28,6 +28,10 @@ if [ -x "$REPO_ROOT/target/release/cloudroom-stdb-bridge" ]; then
   lxc file push "$REPO_ROOT/target/release/cloudroom-stdb-bridge" "${SERVER_CT}/opt/cloudroom/cloudroom-stdb-bridge.new" --mode 0755 --uid 0 --gid 0
   lxc exec "$SERVER_CT" -- mv -f /opt/cloudroom/cloudroom-stdb-bridge.new /opt/cloudroom/cloudroom-stdb-bridge
 fi
+if [ -x "$REPO_ROOT/target/release/cloudroom-self-update-apply" ]; then
+  lxc file push "$REPO_ROOT/target/release/cloudroom-self-update-apply" "${SERVER_CT}/opt/cloudroom/cloudroom-self-update-apply.new" --mode 0755 --uid 0 --gid 0
+  lxc exec "$SERVER_CT" -- mv -f /opt/cloudroom/cloudroom-self-update-apply.new /opt/cloudroom/cloudroom-self-update-apply
+fi
 if [ -f "$REPO_ROOT/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm" ]; then
   lxc file push "$REPO_ROOT/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm" "${SERVER_CT}/opt/cloudroom/cloudroom_stdb_module.wasm" --mode 0644 --uid 0 --gid 0
 fi
@@ -77,7 +81,7 @@ active = {key: meta[key] for key in ("name", "builderSha", "coreVersion", "coreS
 active["promotedAt"] = meta["builtAt"]
 print(json.dumps({"schemaVersion": 1, "pointer": {"active": active}}))
 PY
-  fixture_name=$(/opt/cloudroom/cloudroom-stdb-bridge state active-template --state "$fixture_state")
+  fixture_name=$(/opt/cloudroom/cloudroom-self-update-apply state active-template --state "$fixture_state")
   if [ "$fixture_name" != "cloudroom-sandbox" ]; then
     echo "Expected fixture template metadata to name cloudroom-sandbox, got: $fixture_name" >&2
     exit 1
@@ -115,7 +119,10 @@ EOF
   done
 '
 
+lxc exec "$CLIENT_CT" -- rm -rf /opt/cloudroom/scenarios
 lxc file push "$E2E_DIR/blackbox-e2e.py" "${CLIENT_CT}/opt/cloudroom/blackbox-e2e.py" --mode 0755
+lxc file push "$E2E_DIR/e2e_client.py" "${CLIENT_CT}/opt/cloudroom/e2e_client.py" --mode 0644
+tar -C "$E2E_DIR" -cf - scenarios | lxc exec "$CLIENT_CT" -- tar -C /opt/cloudroom -xf -
 lxc file push "$REPO_ROOT/ops/host/action-graph.sh" "${CLIENT_CT}/opt/cloudroom/action-graph.sh" --mode 0755
 lxc file push "$REPO_ROOT/ops/migrate/consolidate-to-stdb.sh" "${CLIENT_CT}/opt/cloudroom/consolidate-to-stdb.sh" --mode 0755
 
@@ -197,7 +204,7 @@ lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --pl
 
 lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template main --core-version 0.1.99
 
-PROMOTED_TPL=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+PROMOTED_TPL=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-self-update-apply state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
 echo "Promoted active template: ${PROMOTED_TPL}"
 [[ "$PROMOTED_TPL" == cloudroom-sandbox-* ]] || { echo "Expected promoted generation name, got: $PROMOTED_TPL" >&2; exit 1; }
 
@@ -242,7 +249,7 @@ check_failed_template() {
 
 lxc exec "$SERVER_CT" -- env EXPECTED_TPL="$PROMOTED_TPL" EXPECTED_STAGES="$expected_stages" PARENT_CT="$PARENT_CT" bash -euo pipefail -c '
   export PATH="/snap/bin:$PATH"
-  STATUS_JSON=$(/opt/cloudroom/cloudroom-stdb-bridge state show-status \
+  STATUS_JSON=$(/opt/cloudroom/cloudroom-self-update-apply state show-status \
     --state /var/lib/cloudroom-selfupdate/template-state.json \
     --result /var/lib/cloudroom-selfupdate/result.json)
   echo "$STATUS_JSON"
@@ -278,10 +285,10 @@ lxc exec "$CLIENT_CT" -- env \
   python3 /opt/cloudroom/blackbox-e2e.py --verify-template-wake "$PROMOTED_TPL" thr_e2e_post_fail
 
 lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template-rollback
-ROLLED_BACK=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+ROLLED_BACK=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-self-update-apply state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
 test "$ROLLED_BACK" = "cloudroom-sandbox" || { echo "Expected rollback to cloudroom-sandbox, got: $ROLLED_BACK" >&2; exit 1; }
 lxc exec "$SERVER_CT" -- runuser -u cloudroom-ctrl -- cloudroom-self-update --template-rollback
-RESTORED=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-stdb-bridge state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
+RESTORED=$(lxc exec "$SERVER_CT" -- /opt/cloudroom/cloudroom-self-update-apply state active-template --state /var/lib/cloudroom-selfupdate/template-state.json)
 test "$RESTORED" = "$PROMOTED_TPL" || { echo "Expected roll-forward to $PROMOTED_TPL, got: $RESTORED" >&2; exit 1; }
 
 for tid in thr_e2e_post_promo thr_e2e_post_fail; do

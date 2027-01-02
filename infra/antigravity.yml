@@ -1,0 +1,50 @@
+---
+- name: Identify the host CLI architecture
+  ansible.builtin.command: uname -m
+  changed_when: false
+  check_mode: false
+  register: agy_host
+
+- name: Install verified Antigravity CLI
+  vars:
+    agy_platforms:
+      x86_64:
+        archive: linux-x64/cli_linux_x64.tar.gz
+        sha512: ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
+      aarch64:
+        archive: linux-arm/cli_linux_arm64.tar.gz
+        sha512: 4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265
+    agy: "{{ agy_platforms[agy_host.stdout] }}"
+    agy_release: 1.6.4-4620199824064512
+    agy_dir: "/opt/antigravity-{{ agy_release }}"
+  block:
+    - name: Create the versioned CLI directory
+      ansible.builtin.file:
+        path: "{{ agy_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Fetch pinned Antigravity archive
+      ansible.builtin.get_url:
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/{{ agy_release }}/{{ agy.archive }}"
+        dest: "{{ agy_dir }}/cli.tar.gz"
+        checksum: "sha512:{{ agy.sha512 }}"
+        mode: "0644"
+      when: not ansible_check_mode
+
+    - name: Extract the pinned CLI
+      ansible.builtin.unarchive:
+        src: "{{ agy_dir }}/cli.tar.gz"
+        dest: "{{ agy_dir }}"
+        remote_src: true
+        include: [antigravity]
+        creates: "{{ agy_dir }}/antigravity"
+        mode: "0755"
+      when: not ansible_check_mode
+
+    - name: Publish the host CLI
+      ansible.builtin.file:
+        src: "{{ agy_dir }}/antigravity"
+        dest: /usr/local/bin/agy
+        state: link
+        force: "{{ ansible_check_mode }}"

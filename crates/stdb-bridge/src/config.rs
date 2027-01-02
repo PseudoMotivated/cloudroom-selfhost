@@ -1,4 +1,8 @@
-use ring::rand::{SecureRandom, SystemRandom};
+use cloudroom_host_state::{random_hex_32 as gen_random_hex_32, read_template_state};
+use cloudroom_selfhost_protocol::constants::{
+    DEFAULT_BRIDGE_PORT, DEFAULT_MACHINE_GATE_PORT as PROTOCOL_MACHINE_GATE_PORT,
+    LEGACY_TEMPLATE_NAME,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -8,10 +12,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
-pub const DEFAULT_LISTEN_PORT: u16 = 9860;
+pub const DEFAULT_LISTEN_PORT: u16 = DEFAULT_BRIDGE_PORT;
 pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
-pub const DEFAULT_SANDBOX_PROFILE: &str = "cloudroom-sandbox";
+pub const DEFAULT_SANDBOX_PROFILE: &str = LEGACY_TEMPLATE_NAME;
 pub const DEFAULT_TEMPLATE_STATE_FILE: &str = "/var/lib/cloudroom-selfupdate/template-state.json";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";
 pub const DEFAULT_SANDBOX_CPU_LIMIT: &str = "4";
@@ -24,7 +28,7 @@ pub const DEFAULT_SPACETIMEDB_URL: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_SPACETIMEDB_DB: &str = "cloudroom";
 pub const DEFAULT_GUI_URL: &str = "http://127.0.0.1:39886";
 pub const DEFAULT_GUI_DATA_DIR: &str = "/var/lib/cloudroom-gui";
-pub const DEFAULT_MACHINE_GATE_PORT: u16 = 39889;
+pub const DEFAULT_MACHINE_GATE_PORT: u16 = PROTOCOL_MACHINE_GATE_PORT;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -244,16 +248,13 @@ impl BridgeConfig {
     }
 
     pub fn resolve_active_sandbox_template(&self) -> Result<Option<String>, String> {
-        Ok(crate::state_cli::read_template_state(&self.template_state_path)?
+        Ok(read_template_state(&self.template_state_path)?
             .map(|registry| registry.active_template_name().as_str().to_owned()))
     }
 }
 
 pub fn random_hex_32() -> Result<String, ConfigError> {
-    let rng = SystemRandom::new();
-    let mut bytes = [0u8; 32];
-    rng.fill(&mut bytes).map_err(|_| ConfigError::Random)?;
-    Ok(hex::encode(bytes))
+    gen_random_hex_32().map_err(|_| ConfigError::Random)
 }
 
 fn default_data_dir(

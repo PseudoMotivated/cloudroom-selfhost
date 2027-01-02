@@ -1,9 +1,11 @@
 use crate::stdb_client::{
-    CloudCommandRecord, EnvironmentRowRecord, PendingInteractionRecord, QueuedMessageRecord, now_ms,
+    CloudCommandRecord, EnvironmentRowRecord, PendingInteractionRecord, ProjectRecord,
+    QueuedMessageRecord, ThreadRowRecord,
 };
+use cloudroom_host_state::now_ms;
 use cloudroom_selfhost_protocol::{
     ClaimedMessage, CloudCommandKind, CloudCommandState, EnvironmentLifecycle, InteractionState,
-    QueuedMessageState, StateError,
+    QueuedMessageState, StateError, ThreadLifecycleState,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -139,28 +141,52 @@ pub struct SyncCommandPayload {
     pub reason: Option<String>,
 }
 
+pub(super) struct PreparedEvent {
+    pub thread_id: String,
+    pub sequence: u64,
+    pub kind: String,
+    pub payload_json: String,
+}
+
+fn non_empty_opt(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn trimmed_or(value: &Option<String>, default: &str) -> String {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_owned()
+}
+
+fn resolve_json_string(raw: Option<&str>, fallback: Option<&Value>) -> String {
+    match raw {
+        Some(text) => text.to_owned(),
+        None => fallback
+            .map(Value::to_string)
+            .unwrap_or_else(|| "{}".to_owned()),
+    }
+}
+
 fn parse_queued_state(body: &SyncQueuedMessagePayload) -> Result<QueuedMessageState, StateError> {
     if let Some(raw) = body.state.as_deref() {
         let state = match raw.trim().to_ascii_lowercase().as_str() {
-            "waiting" | "queued" => QueuedMessageState::Waiting(
-                body.waiting_on.clone().filter(|s| !s.trim().is_empty()),
-            ),
+            "waiting" | "queued" => QueuedMessageState::Waiting(non_empty_opt(&body.waiting_on)),
             "claimed" => QueuedMessageState::Claimed(ClaimedMessage {
                 claim_token: body.claim_token.clone().unwrap_or_default(),
                 claimed_at_ms: body.claimed_at_ms.unwrap_or_else(now_ms),
             }),
             "dispatched" | "sent" => QueuedMessageState::Dispatched,
             "cancelled" | "canceled" => QueuedMessageState::Cancelled(
-                body.reason
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "cancelled".to_owned()),
+                non_empty_opt(&body.reason).unwrap_or_else(|| "cancelled".to_owned()),
             ),
             "failed" | "error" => QueuedMessageState::Failed(
-                body.reason
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "drain_failed".to_owned()),
+                non_empty_opt(&body.reason).unwrap_or_else(|| "drain_failed".to_owned()),
             ),
             other => {
                 return Err(StateError::InvalidValue {
@@ -192,9 +218,56 @@ fn parse_queued_state(body: &SyncQueuedMessagePayload) -> Result<QueuedMessageSt
     {
         return Ok(QueuedMessageState::Failed(reason.to_owned()));
     }
-    Ok(QueuedMessageState::Waiting(
-        body.waiting_on.clone().filter(|s| !s.trim().is_empty()),
-    ))
+    Ok(QueuedMessageState::Waiting(non_empty_opt(&body.waiting_on)))
+}
+
+pub(super) fn build_project_record(
+    body: &SyncProjectPayload,
+    now: i64,
+) -> Result<ProjectRecord, String> {
+    if body.id.trim().is_empty() || body.name.trim().is_empty() {
+        return Err("id and name are required.".to_owned());
+    }
+    Ok(ProjectRecord {
+        id: body.id.trim().to_owned(),
+        name: body.name.trim().to_owned(),
+        repo_url: non_empty_opt(&body.repo_url),
+        default_branch: non_empty_opt(&body.default_branch),
+        created_at_ms: now,
+        updated_at_ms: now,
+    })
+}
+
+pub(super) fn build_thread_record(
+    body: &SyncThreadPayload,
+    now: i64,
+) -> Result<ThreadRowRecord, String> {
+    if body.id.trim().is_empty() || body.project_id.trim().is_empty() {
+        return Err("id and projectId are required.".to_owned());
+    }
+    let status = ThreadLifecycleState::parse(&body.status).map_err(|e| e.to_string())?;
+    Ok(ThreadRowRecord {
+        id: body.id.trim().to_owned(),
+        project_id: body.project_id.trim().to_owned(),
+        title: non_empty_opt(&body.title),
+        status,
+        parent_thread_id: non_empty_opt(&body.parent_thread_id),
+        sandbox_thread_id: non_empty_opt(&body.sandbox_thread_id),
+        created_at_ms: now,
+        updated_at_ms: now,
+    })
+}
+
+pub(super) fn build_event_record(item: &SyncEventItem) -> Result<PreparedEvent, String> {
+    if item.thread_id.trim().is_empty() || item.kind.trim().is_empty() {
+        return Err("threadId and kind are required on every event.".to_owned());
+    }
+    Ok(PreparedEvent {
+        thread_id: item.thread_id.trim().to_owned(),
+        sequence: item.sequence,
+        kind: item.kind.trim().to_owned(),
+        payload_json: resolve_json_string(item.payload_json.as_deref(), item.payload.as_ref()),
+    })
 }
 
 pub(super) fn build_env_record(
@@ -213,20 +286,11 @@ pub(super) fn build_env_record(
     Ok(EnvironmentRowRecord {
         id: body.id.trim().to_owned(),
         project_id: body.project_id.trim().to_owned(),
-        host_id: body
-            .host_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("host_local")
-            .to_owned(),
-        name: body.name.clone().filter(|s| !s.trim().is_empty()),
-        branch_name: body.branch_name.clone().filter(|s| !s.trim().is_empty()),
+        host_id: trimmed_or(&body.host_id, "host_local"),
+        name: non_empty_opt(&body.name),
+        branch_name: non_empty_opt(&body.branch_name),
         is_worktree: body.is_worktree,
-        owner_thread_id: body
-            .owner_thread_id
-            .clone()
-            .filter(|s| !s.trim().is_empty()),
+        owner_thread_id: non_empty_opt(&body.owner_thread_id),
         lifecycle,
         created_at_ms: now,
         updated_at_ms: now,
@@ -248,10 +312,7 @@ pub(super) fn build_queued_record(
         id: body.id.trim().to_owned(),
         thread_id: body.thread_id.trim().to_owned(),
         content: body.content.clone(),
-        sender_thread_id: body
-            .sender_thread_id
-            .clone()
-            .filter(|s| !s.trim().is_empty()),
+        sender_thread_id: non_empty_opt(&body.sender_thread_id),
         model: body.model.clone().unwrap_or_default(),
         sort_key: body.sort_key.trim().to_owned(),
         send_at_ms: body.send_at_ms,
@@ -274,27 +335,13 @@ pub(super) fn build_interaction_record(
         body.reason.as_deref(),
     )
     .map_err(|e| e.to_string())?;
-    let payload_json = match &body.payload_json {
-        Some(raw) => raw.clone(),
-        None => body
-            .payload
-            .as_ref()
-            .map(Value::to_string)
-            .unwrap_or_else(|| "{}".to_owned()),
-    };
     Ok(PendingInteractionRecord {
         id: body.id.trim().to_owned(),
         thread_id: body.thread_id.trim().to_owned(),
-        origin_kind: body
-            .origin_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("provider")
-            .to_owned(),
-        provider_id: body.provider_id.clone().filter(|s| !s.trim().is_empty()),
-        plugin_id: body.plugin_id.clone().filter(|s| !s.trim().is_empty()),
-        payload_json,
+        origin_kind: trimmed_or(&body.origin_kind, "provider"),
+        provider_id: non_empty_opt(&body.provider_id),
+        plugin_id: non_empty_opt(&body.plugin_id),
+        payload_json: resolve_json_string(body.payload_json.as_deref(), body.payload.as_ref()),
         state,
         expires_at_ms: body.expires_at_ms,
         created_at_ms: now,
@@ -315,19 +362,11 @@ pub(super) fn build_command_record(
         body.reason.as_deref(),
     )
     .map_err(|e| e.to_string())?;
-    let input_json = match &body.input_json {
-        Some(raw) => raw.clone(),
-        None => body
-            .input
-            .as_ref()
-            .map(Value::to_string)
-            .unwrap_or_else(|| "{}".to_owned()),
-    };
     Ok(CloudCommandRecord {
         id: body.id.trim().to_owned(),
         thread_id: body.thread_id.trim().to_owned(),
         kind,
-        input_json,
+        input_json: resolve_json_string(body.input_json.as_deref(), body.input.as_ref()),
         state,
         created_at_ms: now,
         updated_at_ms: now,

@@ -1,9 +1,11 @@
 use super::{json_response, sanitize_segment};
 use crate::AppState;
-use crate::desktop::unlimited_usage_response;
-use crate::stdb_client::{SandboxRecord, ThreadLifecycleState, unix_ms_to_iso8601};
+use crate::history_codec::decode_records;
+use crate::http_util::unlimited_usage_response;
+use crate::stdb_client::{SandboxRecord, ThreadLifecycleState};
 use axum::response::Response;
 use cloudroom_lxc_driver::SandboxState;
+use cloudroom_selfhost_protocol::time::unix_ms_to_iso8601;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -295,7 +297,7 @@ pub(super) async fn handle_chat(
             state.store.list_history_chunks_by_store(&rec.store_id).await
         };
         match chunks {
-            Ok(chunks) => match super::history::decode_records(chunks, after, limit) {
+            Ok(chunks) => match decode_records(chunks, after, limit) {
                 Ok((decoded, has_more)) => {
                     records = decoded;
                     more = has_more;

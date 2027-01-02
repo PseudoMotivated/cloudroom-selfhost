@@ -47,9 +47,9 @@ EOF
 
 fail() { echo "cloudroom-self-update error: $*" >&2; exit 1; }
 
-find_bridge_bin() {
+find_updater_bin() {
   local cand
-  for cand in /opt/cloudroom/cloudroom-stdb-bridge /usr/local/bin/cloudroom-stdb-bridge "$(command -v cloudroom-stdb-bridge 2>/dev/null || true)"; do
+  for cand in /opt/cloudroom/cloudroom-self-update-apply /usr/local/bin/cloudroom-self-update-apply "$(command -v cloudroom-self-update-apply 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       echo "$cand"
       return 0
@@ -105,15 +105,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-BRIDGE_BIN=$(find_bridge_bin || true)
+UPDATER_BIN=$(find_updater_bin || true)
+[ -n "$UPDATER_BIN" ] || fail "cloudroom-self-update-apply binary not found"
 
 if [ "$SHOW_STATUS" = 1 ]; then
-  if [ -n "$BRIDGE_BIN" ]; then
-    "$BRIDGE_BIN" state show-status --state "$TEMPLATE_STATE_FILE" --result "$RESULT_FILE"
-  else
-    [ -r "$TEMPLATE_STATE_FILE" ] && { echo "--- template-state.json ---"; cat "$TEMPLATE_STATE_FILE"; }
-    [ -r "$RESULT_FILE" ] && { echo "--- result.json ---"; cat "$RESULT_FILE"; } || echo "No update result recorded yet."
-  fi
+  "$UPDATER_BIN" state show-status --state "$TEMPLATE_STATE_FILE" --result "$RESULT_FILE"
   [ -r "$LOG_FILE" ] && { echo "--- status.log ---"; cat "$LOG_FILE"; }
   exit 0
 fi
@@ -146,36 +142,17 @@ fi
 
 [[ "$TIMEOUT_SECS" =~ ^[1-9][0-9]{0,5}$ ]] || fail "--timeout must be a positive number of seconds"
 REQ_ID="upd-$(date +%s)-$$"
-if [ -n "$BRIDGE_BIN" ]; then
-  SPEC_ARGS=(
-    state write-spec
-    --file "$SPEC_FILE"
-    --id "$REQ_ID"
-    --source "$SOURCE"
-    --repo "$REPO"
-  )
-  [ -n "$REF" ] && SPEC_ARGS+=(--ref "$REF")
-  [ -n "$CORE_VERSION" ] && SPEC_ARGS+=(--core-version "$CORE_VERSION")
-  [ "$TEMPLATE_GPU" = 1 ] && SPEC_ARGS+=(--gpu)
-  "$BRIDGE_BIN" "${SPEC_ARGS[@]}"
-else
-  TMP_SPEC="${REQ_DIR}/inbox/.spec.${REQ_ID}.tmp"
-  python3 - "$TMP_SPEC" "$REQ_ID" "$SOURCE" "$REF" "$REPO" "$CORE_VERSION" "$TEMPLATE_GPU" <<'PY'
-import json, sys
-out, rid, src, ref, repo, cver, gpu = sys.argv[1:8]
-doc = {"id": rid, "source": src, "repo": repo}
-if ref:
-    doc["ref"] = ref
-if src == "template":
-    if cver:
-        doc["coreVersion"] = cver
-    doc["gpu"] = gpu == "1"
-with open(out, "w", encoding="utf-8") as f:
-    json.dump(doc, f, indent=2)
-    f.write("\n")
-PY
-  mv -f "$TMP_SPEC" "$SPEC_FILE"
-fi
+SPEC_ARGS=(
+  state write-spec
+  --file "$SPEC_FILE"
+  --id "$REQ_ID"
+  --source "$SOURCE"
+  --repo "$REPO"
+)
+[ -n "$REF" ] && SPEC_ARGS+=(--ref "$REF")
+[ -n "$CORE_VERSION" ] && SPEC_ARGS+=(--core-version "$CORE_VERSION")
+[ "$TEMPLATE_GPU" = 1 ] && SPEC_ARGS+=(--gpu)
+"$UPDATER_BIN" "${SPEC_ARGS[@]}"
 
 echo "Queued update $REQ_ID ($SOURCE:${REF:-local} from $REPO); waiting for completion..."
 DEADLINE=$(( $(date +%s) + TIMEOUT_SECS ))

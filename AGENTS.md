@@ -2,6 +2,8 @@
 
 Audience: omnimaths. State invariants, contracts, and failure modes directly; omit tutorials and filler.
 
+**Before doing anything**: read `isnad/index/INDEX.md` and every relevant entry in `isnad/entries/` before planning, editing, or running commands.
+
 ## Architecture & Invariants
 
 ![Modularity standard: cohesive domain modules (GOOD) vs. tangled monolith (BAD)](assets/modularity-good-bad.jpg)

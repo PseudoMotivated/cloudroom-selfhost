@@ -38,7 +38,8 @@ impl SpacetimeStore {
 
     pub async fn upsert_sandbox(&self, record: SandboxRecord) -> Result<SandboxRecord, StoreError> {
         let secrets_json = record
-            .secrets
+            .access
+            .keys()
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
@@ -50,9 +51,9 @@ impl SpacetimeStore {
             record.core_url,
             record.core_token,
             sats_opt(record.parent_thread_id.clone()),
-            sats_opt(record.environment_id.clone()),
+            sats_opt(record.access.environment()),
             sats_opt(secrets_json),
-            record.allow_mac,
+            record.access.mac(),
             record.gpu_attached,
             record.desired_state.to_sats_json(),
             record.lifecycle.to_sats_json(),
@@ -89,7 +90,7 @@ impl SpacetimeStore {
     pub async fn put_history_chunk(
         &self,
         chunk: HistoryChunk,
-        _if_none_match_star: bool,
+        if_none_match_star: bool,
     ) -> Result<(), StoreError> {
         let args = json!([
             chunk.chunk_key,
@@ -98,6 +99,7 @@ impl SpacetimeStore {
             chunk.first_seq,
             chunk.last_seq,
             chunk.gzip_bytes,
+            if_none_match_star,
         ]);
         self.call_reducer("put_history_chunk", args).await?;
         Ok(())

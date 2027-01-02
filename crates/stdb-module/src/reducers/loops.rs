@@ -8,11 +8,14 @@ use crate::tables::{
     AutomationLoop, LoopRunOutbox, LoopSchedule, automation_loop, loop_run_outbox, loop_schedule,
 };
 
+const MAX_SCHEDULE_STEP_SECS: u64 = 7 * 86_400;
+
 pub fn next_schedule_at(now: Timestamp, interval_secs: u64) -> Result<ScheduleAt, String> {
     if interval_secs == 0 {
         return Err("interval_secs must be greater than 0 to schedule a loop".into());
     }
-    let micros = interval_secs
+    let step_secs = interval_secs.min(MAX_SCHEDULE_STEP_SECS);
+    let micros = step_secs
         .checked_mul(1_000_000)
         .and_then(|m| i64::try_from(m).ok())
         .ok_or_else(|| format!("interval_secs overflow: {interval_secs}"))?;
@@ -21,6 +24,21 @@ pub fn next_schedule_at(now: Timestamp, interval_secs: u64) -> Result<ScheduleAt
         .checked_add(duration)
         .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
     Ok(ScheduleAt::Time(next_ts))
+}
+
+fn insert_next_schedule(ctx: &ReducerContext, loop_id: String, next_secs: u64) {
+    match next_schedule_at(ctx.timestamp, next_secs) {
+        Ok(scheduled_at) => {
+            ctx.db.loop_schedule().insert(LoopSchedule {
+                scheduled_id: 0,
+                scheduled_at,
+                loop_id,
+            });
+        }
+        Err(err) => {
+            log::error!("failed to reschedule loop {loop_id}: {err}");
+        }
+    }
 }
 
 fn clear_loop_schedules(ctx: &ReducerContext, loop_id: &str) {
@@ -113,6 +131,25 @@ pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
     }
 
     let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(remaining_secs) = loop_row.mode.active_interval_secs()
+        && remaining_secs > MAX_SCHEDULE_STEP_SECS
+    {
+        let elapsed_secs = now_ms
+            .div_euclid(1_000)
+            .saturating_sub(loop_row.updated_at_ms.div_euclid(1_000))
+            .max(0) as u64;
+        let next_remaining = remaining_secs.saturating_sub(elapsed_secs);
+        if next_remaining > 0 {
+            ctx.db.automation_loop().loop_id().update(AutomationLoop {
+                updated_at_ms: now_ms,
+                mode: LoopMode::Active(next_remaining),
+                ..loop_row
+            });
+            insert_next_schedule(ctx, arg.loop_id, next_remaining);
+            return;
+        }
+    }
+
     ctx.db.loop_run_outbox().insert(LoopRunOutbox {
         id: 0,
         loop_id: arg.loop_id.clone(),
@@ -130,7 +167,7 @@ pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
         return;
     }
 
-    match compute_next_fire_secs(&loop_row.schedule_json, now_ms / 1000) {
+    match compute_next_fire_secs(&loop_row.schedule_json, now_ms.div_euclid(1_000)) {
         Ok(Some(next_secs)) => {
             ctx.db.automation_loop().loop_id().update(AutomationLoop {
                 last_run_at_ms: Some(now_ms),
@@ -138,18 +175,7 @@ pub fn run_scheduled_loop(ctx: &ReducerContext, arg: LoopSchedule) {
                 mode: LoopMode::Active(next_secs),
                 ..loop_row
             });
-            match next_schedule_at(ctx.timestamp, next_secs) {
-                Ok(scheduled_at) => {
-                    ctx.db.loop_schedule().insert(LoopSchedule {
-                        scheduled_id: 0,
-                        scheduled_at,
-                        loop_id: arg.loop_id,
-                    });
-                }
-                Err(err) => {
-                    log::error!("failed to reschedule loop {}: {err}", arg.loop_id);
-                }
-            }
+            insert_next_schedule(ctx, arg.loop_id, next_secs);
         }
         Ok(None) => {
             ctx.db.automation_loop().loop_id().update(AutomationLoop {

@@ -226,8 +226,20 @@ def s03_n06(ctx: SuiteContext) -> None:
     expect(data.get("allow_mac") is True and data.get("unlockable") is True, f"secrets flags wrong: {json.dumps(data)}")
 
 
+def _resolve_action_graph(ctx: SuiteContext) -> str:
+    candidates = (ctx.action_graph_path, "/usr/local/bin/cloudroom-action-graph")
+    for candidate in candidates:
+        res = ctx.server_exec(["test", "-x", candidate], timeout=15.0)
+        if res.returncode == 0:
+            return candidate
+    raise AssertionError(
+        f"action-graph script not executable on server; checked {', '.join(candidates)}"
+    )
+
+
 def s03_n07(ctx: SuiteContext) -> None:
-    base = [ctx.action_graph_path, "--bridge-url", "http://127.0.0.1:9860", "--token", ctx.bootstrap_handoff()["desktop_token"]]
+    script = _resolve_action_graph(ctx)
+    base = ["bash", script, "--bridge-url", "http://127.0.0.1:9860", "--token", ctx.bootstrap_handoff()["desktop_token"]]
 
     def cli(*args: str, timeout: float = 120.0):
         res = ctx.server_exec([*base, *args], timeout=timeout)
@@ -293,7 +305,7 @@ def s03_n10(ctx: SuiteContext) -> None:
     ctx.ensure_sandbox(tid_b, timeout=300.0)
     name_a = sandbox_name_of(ctx, tid_a)
     name_b = sandbox_name_of(ctx, tid_b)
-    marker = f"/tmp/s03-cow-{ctx.run_id}"
+    marker = f"/code/s03-cow-{ctx.run_id}"
     res = ctx.sandbox_exec(name_a, ["sh", "-c", f"echo {ctx.run_id} > {marker} && cat {marker}"], timeout=60.0)
     expect(res.returncode == 0 and ctx.run_id in (res.stdout or ""), f"write in {name_a} failed: {(res.stderr or '').strip()}")
     res = ctx.sandbox_exec(name_b, ["sh", "-c", f"test ! -e {marker}"], timeout=60.0)

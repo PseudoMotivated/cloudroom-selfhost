@@ -1,6 +1,7 @@
 use super::{WakeTarget, enforce_running_limit, wake_lock};
 use crate::AppState;
-use crate::stdb_client::{MachineLifecycle, SandboxMachineRecord, now_ms};
+use crate::stdb_client::{MachineLifecycle, SandboxMachineRecord};
+use cloudroom_host_state::now_ms;
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{AutoDeletePolicy, ReaperAction, decide_machine_reaper_action};
 use serde_json::Value;

@@ -8,39 +8,9 @@ use super::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cloudroom_host_state::now_ms;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-
-pub fn unix_ms_to_iso8601(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let millis = ms.rem_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let minute = (sod % 3600) / 60;
-    let second = sod % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
 
 pub fn parse_sats_bytes(value: &Value) -> Result<Vec<u8>, StoreError> {
     match value {
@@ -215,21 +185,24 @@ pub(super) fn row_to_env_secret(row: &HashMap<String, Value>) -> Option<(String,
     Some((key, value))
 }
 
-pub(super) fn row_to_login(row: &HashMap<String, Value>) -> Option<(String, Value)> {
-    let name = row_str(row, "name")?;
-    let raw = row_str(row, "payload_json")?;
-    let value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-    Some((name, value))
+pub(super) fn row_to_login(row: &HashMap<String, Value>) -> Result<(String, Value), StoreError> {
+    let name = row_str(row, "name").ok_or_else(|| StoreError::Decode("Missing login name".into()))?;
+    let raw = row_str(row, "payload_json")
+        .ok_or_else(|| StoreError::Decode("Missing login payload".into()))?;
+    let value: Value = serde_json::from_str(&raw)?;
+    if !value.is_object() && !value.is_array() {
+        return Err(StoreError::Decode(format!(
+            "Invalid login payload for {name}"
+        )));
+    }
+    Ok((name, value))
 }
 
-fn parse_secrets_json(raw: Option<String>) -> Option<Vec<String>> {
-    let raw = raw?;
-    if raw.trim().is_empty() || raw.trim() == "null" {
-        return None;
-    }
-    serde_json::from_str::<Option<Vec<String>>>(&raw)
-        .ok()
-        .flatten()
+fn optional_text(row: &HashMap<String, Value>, key: &str) -> Result<Option<String>, StoreError> {
+    let invalid = || StoreError::Decode(format!("Invalid sandbox {key}"));
+    parse_sats_opt(row.get(key).ok_or_else(invalid)?)
+        .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
+        .transpose()
 }
 
 pub(super) fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxRecord, StoreError> {
@@ -248,9 +221,18 @@ pub(super) fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxReco
     let core_token = row_str(row, "core_token")
         .ok_or_else(|| StoreError::Decode("sandbox row missing core_token".to_owned()))?;
     let parent_thread_id = row_str(row, "parent_thread_id").filter(|s| !s.is_empty());
-    let environment_id = row_str(row, "environment_id").filter(|s| !s.is_empty());
-    let secrets = parse_secrets_json(row_str(row, "secrets_json"));
-    let allow_mac = row_bool(row, "allow_mac").unwrap_or(true);
+    let environment_id = optional_text(row, "environment_id")?;
+    let secrets = optional_text(row, "secrets_json")?
+        .map(|s| serde_json::from_str::<Vec<String>>(&s))
+        .transpose()?;
+    let allow_mac = row_bool(row, "allow_mac")
+        .ok_or_else(|| StoreError::Decode("Invalid sandbox allow_mac".into()))?;
+    let access = cloudroom_selfhost_protocol::credentials::Access::from_parts(
+        environment_id,
+        secrets,
+        allow_mac,
+    )
+    .map_err(StoreError::Decode)?;
     let gpu_attached = row_bool(row, "gpu_attached").unwrap_or(false);
     let desired_state = row
         .get("desired_state")
@@ -278,9 +260,7 @@ pub(super) fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxReco
         core_url,
         core_token,
         parent_thread_id,
-        environment_id,
-        secrets,
-        allow_mac,
+        access,
         gpu_attached,
         desired_state,
         lifecycle,

@@ -1,29 +1,40 @@
+pub(crate) mod activation;
 pub mod auth;
 pub mod config;
 pub mod core_api;
+pub mod credentials;
 pub mod desktop;
+pub mod history_codec;
+pub mod http_util;
 pub mod machine_gate;
 pub mod outbox;
 pub mod reaper;
-pub mod self_update;
 pub mod spare;
-pub mod state_cli;
 pub mod stdb_client;
 pub mod stdb_sync;
 
 use crate::config::BridgeConfig;
-use crate::desktop::AgyLoginRun;
+use crate::credentials::AgyLoginRun;
 use crate::stdb_client::SpacetimeStore;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use cloudroom_host_state::now_ms;
 use cloudroom_lxc_driver::LxcSandboxDriver;
 use http::StatusCode;
 use serde_json::{Map, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub struct RuntimeTimings {
+    pub relay_timeout: Duration,
+    pub core_ready_timeout: Duration,
+    pub wake_retry_count: usize,
+    pub wake_retry_delay: Duration,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,11 +48,9 @@ pub struct AppState {
     pub(crate) machine_activity: Arc<tokio::sync::Mutex<HashMap<String, i64>>>,
     pub(crate) spare: Arc<tokio::sync::Mutex<Option<spare::Spare>>>,
     pub(crate) refill_spare: Arc<tokio::sync::Notify>,
-    pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
-    pub relay_timeout: Duration,
-    pub core_ready_timeout: Duration,
-    pub wake_retry_count: usize,
-    pub wake_retry_delay: Duration,
+    pub(crate) agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
+    pub(crate) authority: Arc<tokio::sync::Mutex<()>>,
+    pub timings: RuntimeTimings,
 }
 
 impl AppState {
@@ -72,20 +81,27 @@ impl AppState {
             spare: Arc::new(tokio::sync::Mutex::new(None)),
             refill_spare: Arc::new(tokio::sync::Notify::new()),
             agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            relay_timeout: Duration::from_secs(30),
-            core_ready_timeout,
-            wake_retry_count: 20,
-            wake_retry_delay: Duration::from_millis(300),
+            authority: Arc::new(tokio::sync::Mutex::new(())),
+            timings: RuntimeTimings {
+                relay_timeout: Duration::from_secs(30),
+                core_ready_timeout,
+                wake_retry_count: 20,
+                wake_retry_delay: Duration::from_millis(300),
+            },
         }
     }
 
     pub(crate) async fn touch_machine_activity(&self, key_or_host: &str) {
-        let now = stdb_client::now_ms();
+        let now = now_ms();
         let mut map = self.machine_activity.lock().await;
         map.insert(key_or_host.to_owned(), now);
     }
 
-    pub(crate) async fn last_machine_activity(&self, launch_key: &str, host_id: Option<&str>) -> Option<i64> {
+    pub(crate) async fn last_machine_activity(
+        &self,
+        launch_key: &str,
+        host_id: Option<&str>,
+    ) -> Option<i64> {
         let map = self.machine_activity.lock().await;
         let by_key = map.get(launch_key).copied();
         let by_host = host_id.and_then(|id| map.get(id).copied());
@@ -201,13 +217,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/stdb/sync/project", post(stdb_sync::handle_sync_project))
         .route("/api/stdb/sync/thread", post(stdb_sync::handle_sync_thread))
         .route("/api/stdb/sync/event", post(stdb_sync::handle_sync_event))
-        .route("/api/stdb/sync/environment", post(stdb_sync::handle_sync_environment))
-        .route("/api/stdb/sync/queued-message", post(stdb_sync::handle_sync_queued_message))
-        .route("/api/stdb/sync/interaction", post(stdb_sync::handle_sync_interaction))
+        .route(
+            "/api/stdb/sync/environment",
+            post(stdb_sync::handle_sync_environment),
+        )
+        .route(
+            "/api/stdb/sync/queued-message",
+            post(stdb_sync::handle_sync_queued_message),
+        )
+        .route(
+            "/api/stdb/sync/interaction",
+            post(stdb_sync::handle_sync_interaction),
+        )
         .route("/api/stdb/sync/command", post(stdb_sync::handle_sync_command))
-        .route("/api/stdb/consolidate/batch", post(stdb_sync::handle_consolidate_batch))
+        .route(
+            "/api/stdb/consolidate/batch",
+            post(stdb_sync::handle_consolidate_batch),
+        )
         .route("/api/stdb/snapshot", get(stdb_sync::handle_snapshot))
-        .route("/api/stdb/threads/{id}/events", get(stdb_sync::handle_thread_events))
+        .route(
+            "/api/stdb/threads/{id}/events",
+            get(stdb_sync::handle_thread_events),
+        )
         .merge(file_upload_route)
         .merge(core_route)
         .route("/api/desktop/{*route}", any(desktop::handle_desktop_route))

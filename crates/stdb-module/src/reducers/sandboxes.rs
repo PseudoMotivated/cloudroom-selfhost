@@ -122,6 +122,7 @@ pub fn delete_sandbox(ctx: &ReducerContext, thread_id: String) -> Result<(), Str
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[spacetimedb::reducer]
 pub fn put_history_chunk(
     ctx: &ReducerContext,
@@ -131,6 +132,7 @@ pub fn put_history_chunk(
     first_seq: u64,
     last_seq: u64,
     gzip_bytes: Vec<u8>,
+    if_none_match_star: bool,
 ) -> Result<(), String> {
     validate_non_empty("chunk_key", &chunk_key).map_err(map_err)?;
     validate_non_empty("store_id", &store_id).map_err(map_err)?;
@@ -138,18 +140,27 @@ pub fn put_history_chunk(
     if last_seq < first_seq {
         return Err(format!("invalid chunk sequence range: {first_seq}..={last_seq}"));
     }
-    if ctx.db.history_chunk().chunk_key().find(&chunk_key).is_some() {
-        return Err("chunk_exists".into());
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.history_chunk().chunk_key().find(&chunk_key) {
+        if if_none_match_star {
+            return Err("chunk_exists".into());
+        }
+        ctx.db.history_chunk().chunk_key().update(HistoryChunk {
+            gzip_bytes,
+            created_at_ms: now_ms,
+            ..existing
+        });
+    } else {
+        ctx.db.history_chunk().insert(HistoryChunk {
+            chunk_key,
+            store_id,
+            session_id,
+            first_seq,
+            last_seq,
+            gzip_bytes,
+            created_at_ms: now_ms,
+        });
     }
-    ctx.db.history_chunk().insert(HistoryChunk {
-        chunk_key,
-        store_id,
-        session_id,
-        first_seq,
-        last_seq,
-        gzip_bytes,
-        created_at_ms: timestamp_to_ms(ctx.timestamp),
-    });
     Ok(())
 }
 

@@ -392,7 +392,7 @@ def s04_n03_desktop_records_replay_and_post_delete(ctx: SuiteContext) -> None:
 def s04_n04_desktop_threads_enriched(ctx: SuiteContext) -> None:
     project_id = "proj_" + ctx.unique_id("s04 enrich").replace(" ", "_")
     sender = _tid(ctx, "tenr")
-    view = _wake(ctx, sender)
+    view = _wake(ctx, sender, session=_sess(ctx, "tenr"))
     token = view["token"]
     store = _store_id(sender)
     _sync_project(ctx, project_id, "S04 Threads Project", "PseudoMotivated/cloudroom-selfhost")
@@ -403,7 +403,7 @@ def s04_n04_desktop_threads_enriched(ctx: SuiteContext) -> None:
         "launch",
         token,
         store,
-        body={"request_id": "s04n04", "project": project_id, "title": title, "prompt": "hello"},
+        body={"request_id": "s04n04", "project": project_id, "title": title, "prompt": "hello", "harness": "opencode"},
         timeout=240.0,
     )
     expect(
@@ -586,7 +586,7 @@ def s04_n08_core_usage_unlimited(ctx: SuiteContext) -> None:
 
 def s04_n09_launch_idempotent_propagate(ctx: SuiteContext) -> None:
     sender = _tid(ctx, "launch")
-    view = _wake(ctx, sender)
+    view = _wake(ctx, sender, session=_sess(ctx, "launch"))
     token = view["token"]
     store = _store_id(sender)
     first_body = {
@@ -617,8 +617,14 @@ def s04_n09_launch_idempotent_propagate(ctx: SuiteContext) -> None:
         code == 200 and repeat.get("id") == one and repeat.get("started") is True,
         "launch request_id must be idempotent (" + str(code) + "): " + raw,
     )
+    def_proj = "proj_" + ctx.unique_id("s04def").replace(" ", "_")
+    ctx.desktop_post(
+        "projects",
+        {"action": "sync", "projects": [{"id": def_proj, "name": "S04 Default Harness", "default_harness": "opencode"}]},
+        use_basic=True,
+    )
     code, second, raw = _core(
-        ctx, "POST", "launch", token, store, body={"request_id": "s04n09b"}, timeout=240.0
+        ctx, "POST", "launch", token, store, body={"request_id": "s04n09b", "project": def_proj}, timeout=240.0
     )
     expect(
         code == 200 and _is_launch_id(second.get("id")) and second.get("id") != one,
@@ -640,7 +646,7 @@ def s04_n09_launch_idempotent_propagate(ctx: SuiteContext) -> None:
 def s04_n10_child_linkage_project_inheritance(ctx: SuiteContext) -> None:
     project_id = "proj_" + ctx.unique_id("s04 inherit").replace(" ", "_")
     sender = _tid(ctx, "ancestor")
-    view = _wake(ctx, sender)
+    view = _wake(ctx, sender, session=_sess(ctx, "ancestor"))
     token = view["token"]
     store = _store_id(sender)
     _sync_project(ctx, project_id, "S04 Inherit Project", "PseudoMotivated/cloudroom-selfhost")
@@ -650,7 +656,7 @@ def s04_n10_child_linkage_project_inheritance(ctx: SuiteContext) -> None:
         "launch",
         token,
         store,
-        body={"request_id": "s04n10p", "project": project_id, "title": "S04 heir parent"},
+        body={"request_id": "s04n10p", "project": project_id, "title": "S04 heir parent", "harness": "opencode"},
         timeout=240.0,
     )
     expect(
@@ -669,7 +675,7 @@ def s04_n10_child_linkage_project_inheritance(ctx: SuiteContext) -> None:
         "child",
         heir_token,
         heir_store,
-        body={"request_id": "s04n10c", "title": "S04 heir child", "prompt": "help"},
+        body={"request_id": "s04n10c", "title": "S04 heir child", "prompt": "help", "harness": "opencode"},
         timeout=240.0,
     )
     expect(
@@ -1169,11 +1175,20 @@ def s04_a06_unauthenticated_history_put_rejected(ctx: SuiteContext) -> None:
     view = _wake(ctx, thread, session=session)
     token = view["token"]
     store = _store_id(thread)
-    url = _chunk_url(ctx, token, store, session, 1, 1)
+    signed_url = _chunk_url(ctx, token, store, session, 1, 1)
+    unsigned_url = signed_url.split("?", 1)[0]
+    tampered_url = unsigned_url + "?sig=" + ("0" * 64)
     blob = ctx.gzip_jsonl([{"sequence": 1, "kind": "user_message", "text": "s04a06"}])
     naked = {"If-None-Match": "*", "Content-Type": "application/gzip"}
-    code, _, raw = ctx.req("PUT", url, headers=naked, raw_bytes=blob)
-    expect(code in (401, 403), "unauthenticated history PUT must be 401 or 403, got " + str(code) + ": " + raw)
+    code, _, raw = ctx.req("PUT", unsigned_url, headers=naked, raw_bytes=blob)
+    expect(code in (401, 403), "unsigned history PUT must be 401 or 403, got " + str(code) + ": " + raw)
+    code, _, raw = ctx.req("PUT", tampered_url, headers=naked, raw_bytes=blob)
+    expect(code in (401, 403), "tampered sig history PUT must be 401 or 403, got " + str(code) + ": " + raw)
+    bad_bearer = {**naked, "Authorization": "Bearer wrong-core-token"}
+    code, _, raw = ctx.req("PUT", unsigned_url, headers=bad_bearer, raw_bytes=blob)
+    expect(code in (401, 403), "wrong bearer history PUT must be 401 or 403, got " + str(code) + ": " + raw)
+    code, _, raw = ctx.req("PUT", signed_url, headers=naked, raw_bytes=blob)
+    expect(code == 200, "valid presigned history PUT must succeed, got " + str(code) + ": " + raw)
 
 
 def s04_a07_launch_child_relay_bad_shapes(ctx: SuiteContext) -> None:

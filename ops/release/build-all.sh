@@ -77,10 +77,13 @@ pick_cargo() {
 read -r -a CARGO_CMD <<< "$(pick_cargo)"
 echo "Using Cargo command: ${CARGO_CMD[*]}"
 
-echo "=== 1/2 Building cloudroom-stdb-bridge (release) ==="
+echo "=== 1/3 Building cloudroom-stdb-bridge (release) ==="
 (cd "$REPO_ROOT" && run_build "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge)
 
-echo "=== 2/2 Building cloudroom-stdb-module (wasm32-unknown-unknown release) ==="
+echo "=== 2/3 Building cloudroom-self-update-apply (release) ==="
+(cd "$REPO_ROOT" && run_build "${CARGO_CMD[@]}" build --locked --release -p cloudroom-self-update --bin cloudroom-self-update-apply)
+
+echo "=== 3/3 Building cloudroom-stdb-module (wasm32-unknown-unknown release) ==="
 (cd "$REPO_ROOT" && run_build "${CARGO_CMD[@]}" build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown)
 
 if [ "$WITH_CORE" = 1 ]; then
@@ -110,4 +113,5 @@ echo ""
 echo "Build artifacts ready:"
 ls -lh \
   "$REPO_ROOT/target/release/cloudroom-stdb-bridge" \
+  "$REPO_ROOT/target/release/cloudroom-self-update-apply" \
   "$REPO_ROOT/target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm"

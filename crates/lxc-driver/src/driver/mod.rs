@@ -1,3 +1,4 @@
+mod constants;
 mod env;
 mod exec;
 mod health;
@@ -16,18 +17,13 @@ use crate::types::{
     SandboxBootstrap, SandboxState, SandboxSummary,
 };
 
+pub use self::constants::{CORE_ENV_PATH, CORE_PORT_INTERNAL, PORT_MAX, PORT_MIN};
+use self::constants::{
+    CORE_ENV_MODE, DEFAULT_PIDS_LIMIT, LABEL_CANARY, LABEL_MACHINE, LABEL_PORT, LABEL_PREFIX,
+    LABEL_SANDBOX, START_TIMEOUT_SECONDS, STOP_TIMEOUT_SECONDS,
+};
 use self::env::{LxcInstance, extract_core_port, has_gpu_device, is_cloudroom_sandbox, map_state};
 pub use self::env::{serialize_env_file, validate_sandbox_name};
-
-pub const PORT_MIN: u16 = 20_000;
-pub const PORT_MAX: u16 = 29_999;
-pub const CORE_PORT_INTERNAL: u16 = 9840;
-pub const CORE_ENV_PATH: &str = "/etc/cloudroom/core.env";
-
-const CORE_ENV_MODE: &str = "0640";
-const DEFAULT_PIDS_LIMIT: &str = "8192";
-const START_TIMEOUT_SECONDS: u64 = 30;
-const STOP_TIMEOUT_SECONDS: u64 = 30;
 
 async fn can_bind_loopback_port(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).await.is_ok()
@@ -67,10 +63,10 @@ fn sandbox_config(
 ) -> Map<String, Value> {
     let mut config = Map::new();
     for (raw_key, value) in labels {
-        let key = if raw_key.starts_with("user.cloudroom.") {
+        let key = if raw_key.starts_with(LABEL_PREFIX) {
             raw_key
         } else {
-            format!("user.cloudroom.{raw_key}")
+            format!("{LABEL_PREFIX}{raw_key}")
         };
         config.insert(key, Value::String(value));
     }
@@ -95,7 +91,7 @@ fn sandbox_config(
         .unwrap_or_else(|| DEFAULT_PIDS_LIMIT.to_owned());
     config.insert("limits.processes".to_owned(), Value::String(pids_limit));
     config.insert(
-        "user.cloudroom.sandbox".to_owned(),
+        LABEL_SANDBOX.to_owned(),
         Value::String("true".to_owned()),
     );
     config
@@ -300,7 +296,7 @@ impl LxcSandboxDriver {
             options.pids_limit,
         );
         config.insert(
-            "user.cloudroom.port".to_owned(),
+            LABEL_PORT.to_owned(),
             Value::String(options.core_port.to_string()),
         );
 
@@ -379,7 +375,7 @@ impl LxcSandboxDriver {
             options.cpu_limit,
             options.pids_limit,
         );
-        config.insert("user.cloudroom.machine".to_owned(), json!("true"));
+        config.insert(LABEL_MACHINE.to_owned(), json!("true"));
 
         let mut devices = sandbox_devices(options.attach_gpu, options.storage_pool);
         devices.insert(
@@ -427,7 +423,7 @@ impl LxcSandboxDriver {
         let config = Map::from_iter([
             ("security.privileged".to_owned(), json!("false")),
             ("security.nesting".to_owned(), json!("true")),
-            ("user.cloudroom.canary".to_owned(), json!("true")),
+            (LABEL_CANARY.to_owned(), json!("true")),
         ]);
         let devices = Map::from_iter([(
             "core-callback".to_owned(),

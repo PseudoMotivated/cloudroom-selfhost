@@ -2,14 +2,15 @@
 
 import http from "node:http";
 import net from "node:net";
-import { unlink, writeFile } from "node:fs/promises";
-import { basename, isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { acquireCallerToken as requestCallerToken } from "./gui-caller-proof.mjs";
 
 const LISTEN_HOST = (process.env.TAILNET_PROXY_LISTEN_HOST || "127.0.0.1").trim();
 const LISTEN_PORT = Number.parseInt(process.env.TAILNET_PROXY_LISTEN_PORT || "39887", 10);
 const UPSTREAM_RAW = (process.env.TAILNET_PROXY_UPSTREAM || "http://127.0.0.1:39886").trim().replace(/\/+$/u, "");
 const UPSTREAM_URL = new URL(UPSTREAM_RAW);
+const PROOF_DIRECTORY = join(process.env.CLOUDROOM_GUI_DATA_DIR || "/var/lib/cloudroom-gui", "caller-proofs");
 const REQUIRE_TS_USER = process.env.TAILNET_PROXY_REQUIRE_TS_USER === "1";
 const ALLOWED_USERS = new Set(
   (process.env.TAILNET_PROXY_ALLOWED_USERS || "")
@@ -17,7 +18,6 @@ const ALLOWED_USERS = new Set(
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean),
 );
-const PROOF_ID_RE = /^[0-9a-f]{12}-[0-9a-f]{32}$/u;
 const MAX_RETRY_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
@@ -48,61 +48,20 @@ async function acquireCallerToken(forceRefresh = false) {
   if (inFlightProof) {
     return inFlightProof;
   }
-  inFlightProof = (async () => {
-    const startRes = await fetch(`${UPSTREAM_RAW}/api/v1/caller-proofs`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        host: UPSTREAM_URL.host,
-      },
-      body: "{}",
-      signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
-    });
-    if (!startRes.ok) {
-      throw new Error(`caller-proof start failed: HTTP ${startRes.status}`);
-    }
-    const started = await startRes.json();
-    const { id, directory, claim } = started || {};
-    if (
-      typeof id !== "string" ||
-      !PROOF_ID_RE.test(id) ||
-      typeof directory !== "string" ||
-      !isAbsolute(directory) ||
-      basename(directory) !== "caller-proofs" ||
-      typeof claim !== "string" ||
-      claim.length === 0
-    ) {
-      throw new Error("caller-proof start returned invalid payload");
-    }
-
-    const proofFile = join(directory, id);
-    await writeFile(proofFile, id, { flag: "wx", mode: 0o600 });
-    try {
-      const finishRes = await fetch(`${UPSTREAM_RAW}/api/v1/caller-proofs/${id}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          host: UPSTREAM_URL.host,
-        },
-        body: JSON.stringify({ claim }),
-        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
-      });
-      if (!finishRes.ok) {
-        throw new Error(`caller-proof finish failed: HTTP ${finishRes.status}`);
-      }
-      const finished = await finishRes.json();
-      if (!finished || typeof finished.token !== "string" || finished.token.length === 0) {
-        throw new Error("caller-proof finish returned no token");
-      }
-      cachedToken = finished.token;
+  inFlightProof = requestCallerToken({
+    baseUrl: UPSTREAM_RAW,
+    proofDirectory: PROOF_DIRECTORY,
+    timeoutMs: 5_000,
+    signal: shutdown.signal,
+  })
+    .then((token) => {
+      cachedToken = token;
       cachedAt = Date.now();
-      return cachedToken;
-    } finally {
-      await unlink(proofFile).catch(() => {});
-    }
-  })().finally(() => {
-    inFlightProof = null;
-  });
+      return token;
+    })
+    .finally(() => {
+      inFlightProof = null;
+    });
   return inFlightProof;
 }
 

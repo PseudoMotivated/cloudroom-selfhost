@@ -1,10 +1,8 @@
 use crate::AppState;
-use crate::core_api::percent_encode_segment;
-use crate::stdb_client::LoopOutboxItem;
-use cloudroom_lxc_driver::SandboxState;
+use crate::activation::{Request, WakeSource, activate};
+use crate::stdb_client::{LoopOutboxItem, LoopRecord, SandboxRecord};
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, DispatchedLoopRun, LoopKind, LoopMode, LoopRunState, SandboxLifecycle,
-    is_one_shot_loop,
+    DispatchedLoopRun, LoopKind, LoopMode, LoopRunState, is_one_shot_loop, percent_encode_segment,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -57,6 +55,105 @@ pub async fn process_outbox_once(state: &AppState) -> usize {
     processed
 }
 
+struct OutboxDispatch<'a> {
+    item: &'a LoopOutboxItem,
+    loop_rec: &'a LoopRecord,
+    sandbox: &'a SandboxRecord,
+    session_id: &'a str,
+    prompt_text: &'a str,
+    is_wake: bool,
+    woke: bool,
+}
+
+async fn post_outbox_relay(state: &AppState, dispatch: OutboxDispatch<'_>) {
+    let OutboxDispatch {
+        item,
+        loop_rec,
+        sandbox,
+        session_id,
+        prompt_text,
+        is_wake,
+        woke,
+    } = dispatch;
+    let request_id = format!("loop_{}", item.id);
+    let url = format!(
+        "{}/v1/sessions/{}/relay",
+        sandbox.core_url.trim_end_matches('/'),
+        percent_encode_segment(session_id)
+    );
+    let trimmed = prompt_text.trim();
+    let text = if is_wake {
+        format!("[Wake: {}]\n{trimmed}", loop_rec.name)
+    } else {
+        trimmed.to_owned()
+    };
+    let body = json!({
+        "request_id": request_id,
+        "action": "tell",
+        "text": text
+    });
+
+    let max_attempts = if woke {
+        state.timings.wake_retry_count.max(1)
+    } else {
+        1
+    };
+
+    for attempt in 0..max_attempts {
+        match state
+            .http
+            .post(&url)
+            .timeout(state.timings.relay_timeout)
+            .bearer_auth(&sandbox.core_token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let _ = state
+                    .store
+                    .ack_loop_run(
+                        item.id,
+                        LoopRunState::Dispatched(DispatchedLoopRun {
+                            request_id: request_id.clone(),
+                            woke_sandbox: woke,
+                        }),
+                    )
+                    .await;
+                return;
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                if woke && attempt + 1 < max_attempts && matches!(code, 502..=504) {
+                    tokio::time::sleep(state.timings.wake_retry_delay).await;
+                    continue;
+                }
+                let reason = if text.trim().is_empty() {
+                    format!("http_{code}")
+                } else {
+                    format!("http_{code}: {text}")
+                };
+                let _ = state
+                    .store
+                    .ack_loop_run(item.id, LoopRunState::Failed(reason))
+                    .await;
+                return;
+            }
+            Err(_) if attempt + 1 < max_attempts => {
+                tokio::time::sleep(state.timings.wake_retry_delay).await;
+            }
+            Err(err) => {
+                let _ = state
+                    .store
+                    .ack_loop_run(item.id, LoopRunState::Failed(err.to_string()))
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
 async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
     let loop_rec = match state.store.get_loop(&item.loop_id).await {
         Ok(Some(rec)) => rec,
@@ -97,12 +194,12 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
     let is_wake = LoopKind::from_opt_str(loop_rec.payload.get("kind").and_then(Value::as_str))
         == LoopKind::Wake
         || is_one_shot_loop(&schedule_json, &payload_json);
-    let new_thread = loop_rec
+    if loop_rec
         .payload
         .get("new_thread")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if new_thread {
+        .unwrap_or(false)
+    {
         debug!(outbox_id = item.id, loop_id = %item.loop_id, "new_thread loop relayed to target thread session");
     }
 
@@ -114,67 +211,7 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         return;
     };
 
-    let sandbox = match state.store.get_sandbox(thread_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            let _ = state
-                .store
-                .ack_loop_run(
-                    item.id,
-                    LoopRunState::Skipped(format!("no_target_sandbox:{thread_id}")),
-                )
-                .await;
-            return;
-        }
-        Err(err) => {
-            warn!(outbox_id = item.id, error = %err, "failed to load target sandbox");
-            return;
-        }
-    };
-
-    let status = state
-        .driver
-        .status(&sandbox.sandbox_name)
-        .await
-        .unwrap_or(SandboxState::Missing);
-    if status == SandboxState::Missing {
-        let _ = state
-            .store
-            .ack_loop_run(
-                item.id,
-                LoopRunState::Failed(format!("sandbox_missing:{}", sandbox.sandbox_name)),
-            )
-            .await;
-        return;
-    }
-
-    let mut woke = false;
-    if status == SandboxState::Stopped {
-        if let Err(err) = state.driver.start(&sandbox.sandbox_name).await {
-            let _ = state
-                .store
-                .ack_loop_run(
-                    item.id,
-                    LoopRunState::Failed(format!("failed to wake sandbox: {err}")),
-                )
-                .await;
-            return;
-        }
-        woke = true;
-        let _ = state
-            .store
-            .update_sandbox_state(
-                &sandbox.thread_id,
-                DesiredSandboxState::Running,
-                SandboxLifecycle::Running(sandbox.session_id().map(ToOwned::to_owned)),
-            )
-            .await;
-    }
-
-    let (Some(session_id), Some(prompt_text)) = (
-        sandbox.session_id().filter(|s| !s.is_empty()),
-        prompt,
-    ) else {
+    let Some(prompt_text) = prompt else {
         let _ = state
             .store
             .ack_loop_run(
@@ -185,84 +222,41 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         return;
     };
 
-    let request_id = format!("loop_{}", item.id);
-    let url = format!(
-        "{}/v1/sessions/{}/relay",
-        sandbox.core_url.trim_end_matches('/'),
-        percent_encode_segment(session_id)
-    );
-    let trimmed = prompt_text.trim();
-    let text = if is_wake {
-        format!("[Wake: {}]\n{trimmed}", loop_rec.name)
-    } else {
-        trimmed.to_owned()
-    };
-    let body = json!({
-        "request_id": request_id,
-        "action": "tell",
-        "text": text
-    });
-
-    let max_attempts = if woke {
-        state.wake_retry_count.max(1)
-    } else {
-        1
-    };
-
-    for attempt in 0..max_attempts {
-        match state
-            .http
-            .post(&url)
-            .timeout(state.relay_timeout)
-            .bearer_auth(&sandbox.core_token)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let _ = state
-                    .store
-                    .ack_loop_run(
-                        item.id,
-                        LoopRunState::Dispatched(DispatchedLoopRun {
-                            request_id: request_id.clone(),
-                            woke_sandbox: woke,
-                        }),
-                    )
-                    .await;
-                return;
-            }
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                if woke
-                    && attempt + 1 < max_attempts
-                    && matches!(code, 502..=504)
-                {
-                    tokio::time::sleep(state.wake_retry_delay).await;
-                    continue;
-                }
-                let reason = if text.trim().is_empty() {
-                    format!("http_{code}")
-                } else {
-                    format!("http_{code}: {text}")
-                };
-                let _ = state
-                    .store
-                    .ack_loop_run(item.id, LoopRunState::Failed(reason))
-                    .await;
-                return;
-            }
-            Err(_) if attempt + 1 < max_attempts => {
-                tokio::time::sleep(state.wake_retry_delay).await;
-            }
-            Err(err) => {
-                let _ = state
-                    .store
-                    .ack_loop_run(item.id, LoopRunState::Failed(err.to_string()))
-                    .await;
-                return;
-            }
+    let ready = match activate(state, thread_id, Request::Deliver).await {
+        Ok(r) => r,
+        Err(error) => {
+            let _ = state
+                .store
+                .ack_loop_run(item.id, LoopRunState::Failed(error))
+                .await;
+            return;
         }
-    }
+    };
+    let woke = !matches!(ready.source, WakeSource::Reuse);
+    let sandbox = ready.record;
+
+    let Some(session_id) = sandbox.session_id().filter(|s| !s.is_empty()) else {
+        let _ = state
+            .store
+            .ack_loop_run(
+                item.id,
+                LoopRunState::Skipped("missing_session_or_prompt".to_owned()),
+            )
+            .await;
+        return;
+    };
+
+    post_outbox_relay(
+        state,
+        OutboxDispatch {
+            item,
+            loop_rec: &loop_rec,
+            sandbox: &sandbox,
+            session_id,
+            prompt_text,
+            is_wake,
+            woke,
+        },
+    )
+    .await;
 }

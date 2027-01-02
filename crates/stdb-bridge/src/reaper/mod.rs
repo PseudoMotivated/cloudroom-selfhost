@@ -3,7 +3,8 @@ mod machines;
 pub use self::machines::{enforce_max_running_machines, reap_machines_once};
 
 use crate::AppState;
-use crate::stdb_client::{SandboxMachineRecord, SandboxRecord, now_ms};
+use crate::stdb_client::{SandboxMachineRecord, SandboxRecord};
+use cloudroom_host_state::now_ms;
 use cloudroom_lxc_driver::SandboxState;
 use cloudroom_selfhost_protocol::{
     AutoDeletePolicy, DrainOutcome, ReaperAction, SandboxLifecycle, decide_reaper_action,
@@ -128,6 +129,10 @@ async fn try_sleep_sandbox(state: &AppState, rec: &SandboxRecord) -> bool {
 }
 
 async fn try_delete_sandbox(state: &AppState, rec: &SandboxRecord, status: SandboxState) -> bool {
+    if let Err(error) = state.store.remember(rec).await {
+        tracing::error!(%error, "cannot retain thread policy");
+        return false;
+    }
     if status == SandboxState::Running {
         if !drain_before_stop(state, rec).await.is_stoppable() {
             let mut refreshed = rec.clone();

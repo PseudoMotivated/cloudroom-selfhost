@@ -248,15 +248,12 @@ def deterministic_name(key: str) -> str:
 
 
 def shared_gate(ctx: SuiteContext) -> dict[str, Any]:
-    info = ctx.shared.get("s07gate")
-    if isinstance(info, dict):
-        return info
-    key = ctx.unique_id("s07m-shared")
-    host = ctx.unique_id("host_s07_shared")
+    key = ctx.unique_id("s07m-gate")
+    host = ctx.unique_id("host_s07_gate")
     alloc = allocate_machine(ctx, key)
     grant = mint_grant(ctx, key, host)
     token = grant_token(grant)
-    info = {
+    return {
         "key": key,
         "host": host,
         "authority": authority_of(grant["serverUrl"]),
@@ -264,8 +261,6 @@ def shared_gate(ctx: SuiteContext) -> dict[str, Any]:
         "token": token,
         "sandbox": alloc["sandboxName"],
     }
-    ctx.shared["s07gate"] = info
-    return info
 
 
 def s07_n_01(ctx: SuiteContext) -> None:
@@ -767,16 +762,18 @@ def s07_a_09(ctx: SuiteContext) -> None:
 
 def s07_a_10(ctx: SuiteContext) -> None:
     key = ctx.unique_id("s07m")
+    probe_key = ctx.unique_id("s07m-probe")
     host = ctx.unique_id("host_s07")
     allocate_machine(ctx, key)
+    allocate_machine(ctx, probe_key)
     grant = mint_grant(ctx, key, host)
     base = authority_of(grant["serverUrl"])
     tok = machine_token(grant["headers"]["x-room-connect-machine"])
-    before = raw_gate(ctx, key, base, [head_request("GET", "/api/v1/system/config", tok)])
+    before = raw_gate(ctx, probe_key, base, [head_request("GET", "/api/v1/system/config", tok)])
     expect(before and before[0] != "403", f"valid token denied before suspend: {before}")
     code, _, raw = machines_call(ctx, {"action": "suspend", "key": key}, timeout=120.0)
     expect(code == 200, f"suspend failed ({code}): {raw}")
-    after = raw_gate(ctx, key, base, [head_request("GET", "/api/v1/system/config", tok)])
+    after = raw_gate(ctx, probe_key, base, [head_request("GET", "/api/v1/system/config", tok)])
     expect(after and after[0] == "403", f"suspended machine token still accepted: {after}")
 
 

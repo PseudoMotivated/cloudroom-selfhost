@@ -9,7 +9,6 @@ import time
 from e2e.suite.client import SuiteContext
 from e2e.suite.icd import PlannedGap, PreconditionSkip, ScenarioSpec, SliceManifest, expect
 
-BRIDGE_BIN = "/opt/cloudroom/cloudroom-stdb-bridge"
 SU_BIN_SERVER = "/opt/cloudroom/cloudroom-self-update-apply"
 SELF_UPDATE = "cloudroom-self-update"
 REQ_DIR = "/var/lib/cloudroom-selfupdate"
@@ -52,13 +51,36 @@ def _is_symlink(ctx: SuiteContext, path: str) -> bool:
     return _run(ctx, ["test", "-L", path], timeout=30.0).returncode == 0
 
 
-def _require_bridge(ctx: SuiteContext) -> None:
-    res = _run(ctx, ["test", "-x", BRIDGE_BIN], timeout=30.0)
+def _require_updater(ctx: SuiteContext) -> None:
+    res = _run(ctx, ["test", "-x", SU_BIN_SERVER], timeout=30.0)
     if res.returncode != 0:
-        raise PreconditionSkip(f"bridge binary missing at {BRIDGE_BIN}")
+        raise PreconditionSkip(f"self-update-apply binary missing at {SU_BIN_SERVER}")
+
+
+def _spec_id(ctx: SuiteContext) -> str | None:
+    if _is_symlink(ctx, INBOX_SPEC) or not _path_exists(ctx, INBOX_SPEC):
+        return None
+    res = _run(ctx, ["cat", INBOX_SPEC], timeout=30.0)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    rid = data.get("id")
+    return rid if isinstance(rid, str) else None
 
 
 def _self_update(ctx: SuiteContext, args: list[str], timeout: float):
+    if "--status" not in args:
+        had_spec = _path_exists(ctx, INBOX_SPEC) or _is_symlink(ctx, INBOX_SPEC)
+        prev_id = _spec_id(ctx) if had_spec else None
+
+        def _cleanup_spec() -> None:
+            if not had_spec or _spec_id(ctx) != prev_id:
+                _remove_spec(ctx)
+
+        ctx.register_cleanup(_cleanup_spec)
     return _run(
         ctx,
         ["runuser", "-u", "cloudroom-ctrl", "--", SELF_UPDATE, *args],
@@ -67,13 +89,13 @@ def _self_update(ctx: SuiteContext, args: list[str], timeout: float):
 
 
 def _apply_privileged(ctx: SuiteContext, timeout: float = 120.0):
-    return _run(ctx, [BRIDGE_BIN, "self-update-apply"], timeout=timeout)
+    return _run(ctx, [SU_BIN_SERVER, "self-update-apply"], timeout=timeout)
 
 
 def _show_status(ctx: SuiteContext) -> dict:
     res = _run(
         ctx,
-        [BRIDGE_BIN, "state", "show-status", "--state", TEMPLATE_STATE, "--result", RESULT_JSON],
+        [SU_BIN_SERVER, "state", "show-status", "--state", TEMPLATE_STATE, "--result", RESULT_JSON],
         timeout=60.0,
     )
     expect(res.returncode == 0, f"show-status failed: {res.stderr.strip()}")
@@ -86,7 +108,7 @@ def _show_status(ctx: SuiteContext) -> dict:
 def _active_template(ctx: SuiteContext) -> str:
     res = _run(
         ctx,
-        [BRIDGE_BIN, "state", "active-template", "--state", TEMPLATE_STATE],
+        [SU_BIN_SERVER, "state", "active-template", "--state", TEMPLATE_STATE],
         timeout=60.0,
     )
     expect(res.returncode == 0, f"active-template failed: {res.stderr.strip()}")
@@ -275,7 +297,7 @@ def _seed_json(active: str, previous: str | None = None) -> str:
 
 
 def s08_n01_infra_plan(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     res = _self_update(ctx, ["--plan", "main"], timeout=420.0)
     tail = (res.stdout + res.stderr)[-2000:]
     expect(res.returncode == 0, f"--plan main exited {res.returncode}: {tail}")
@@ -285,7 +307,7 @@ def s08_n01_infra_plan(ctx: SuiteContext) -> None:
 
 
 def s08_n02_status_schema(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     who = _run(ctx, ["runuser", "-u", "cloudroom-ctrl", "--", "id", "-u"], timeout=30.0)
     expect(who.returncode == 0 and who.stdout.strip() != "0", "cloudroom-ctrl must be unprivileged")
     res = _self_update(ctx, ["--status"], timeout=60.0)
@@ -305,7 +327,7 @@ def s08_n02_status_schema(ctx: SuiteContext) -> None:
 
 
 def s08_n03_template_promotion(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     _fixture_repo(ctx)
     _, sandbox, marker = _wake_with_marker(ctx, "thr_s08_promo")
     before = _active_template(ctx)
@@ -376,7 +398,7 @@ def s08_n04_fresh_clone(ctx: SuiteContext) -> None:
 
 
 def s08_n05_rollback_rollforward(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     state = _show_status(ctx)["templateState"]
     first = state["pointer"]["active"]["name"]
     prev = (state["pointer"].get("previous") or {}).get("name")
@@ -395,7 +417,7 @@ def s08_n05_rollback_rollforward(ctx: SuiteContext) -> None:
 
 
 def s08_n06_duplicate_request_id(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     _require_no_pending_spec(ctx)
     if not _path_exists(ctx, RESULT_JSON):
         raise PreconditionSkip("no result.json yet; run an update first")
@@ -416,7 +438,7 @@ def s08_n06_duplicate_request_id(ctx: SuiteContext) -> None:
 
 
 def s08_n07_restart_durability(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     for unit in ("spacetimedb.service", "cloudroom-bridge.service"):
         res = _run(ctx, ["systemctl", "show", "-p", "LoadState", "--value", unit], timeout=30.0)
         if res.returncode != 0 or res.stdout.strip() != "loaded":
@@ -444,7 +466,7 @@ def s08_n07_restart_durability(ctx: SuiteContext) -> None:
 
 
 def _failed_candidate(ctx: SuiteContext, branch: str, stages: tuple[str, ...]) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     _require_fixture_branch(ctx, branch)
     _, sandbox, marker = _wake_with_marker(ctx, "thr_s08_fail")
     before = _active_template(ctx)
@@ -481,7 +503,7 @@ def s08_a02_missing_harness_rejected(ctx: SuiteContext) -> None:
 
 
 def _guard_inbox_boundary(ctx: SuiteContext) -> tuple[str | None, str]:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     _require_no_pending_spec(ctx)
     before_result = _backup_result(ctx)
     before_active = _active_template(ctx)
@@ -502,7 +524,10 @@ def s08_a03_symlink_spec_rejected(ctx: SuiteContext) -> None:
     res = _apply_privileged(ctx)
     combined = res.stdout + res.stderr
     expect(res.returncode != 0, "applier accepted a symlinked spec")
-    expect("opening update spec" in combined, f"unexpected rejection: {combined[-1000:]}")
+    expect(
+        "Too many levels of symbolic links" in combined or "opening " in combined,
+        f"unexpected rejection: {combined[-1000:]}",
+    )
     expect(_is_symlink(ctx, INBOX_SPEC), "applier consumed the malicious symlink")
     expect(_backup_result(ctx) == before_result, "result.json changed for rejected symlink spec")
     expect(_active_template(ctx) == before_active, "active pointer moved for rejected symlink spec")
@@ -558,7 +583,7 @@ def s08_a06_hostile_spec_values(ctx: SuiteContext) -> None:
 
 
 def s08_a07_conf_injection_rejected(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     _require_no_pending_spec(ctx)
     existed = _path_exists(ctx, SELFUPDATE_CONF)
     original = _read_text(ctx, SELFUPDATE_CONF) if existed else ""
@@ -891,7 +916,7 @@ def s08_a17_double_rollback_toggles(ctx: SuiteContext) -> None:
 
 
 def s08_n14_profile_delta_build(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     profile_path = TEMPLATE_PROFILES_DIR + "/e2e-delta.json"
     if not _path_exists(ctx, profile_path):
         raise PlannedGap("no profile definition under templates dir (issue-21 M4.1)")
@@ -908,7 +933,7 @@ def s08_n14_profile_delta_build(ctx: SuiteContext) -> None:
 
 
 def s08_n15_profile_rollback(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     state = _show_status(ctx).get("templateState") or {}
     profiles = state.get("profiles")
     if not isinstance(profiles, dict) or not profiles:
@@ -1059,7 +1084,7 @@ def s08_a18_unknown_profile_failfast(ctx: SuiteContext) -> None:
 
 
 def s08_a19_delta_canary_rejection(ctx: SuiteContext) -> None:
-    _require_bridge(ctx)
+    _require_updater(ctx)
     state = _show_status(ctx).get("templateState") or {}
     profiles = state.get("profiles")
     if not isinstance(profiles, dict) or not profiles:

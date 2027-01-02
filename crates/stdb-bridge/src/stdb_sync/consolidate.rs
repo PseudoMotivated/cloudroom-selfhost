@@ -1,18 +1,21 @@
 use super::payloads::{
     SyncCommandPayload, SyncEnvironmentPayload, SyncEventItem, SyncInteractionPayload,
     SyncProjectPayload, SyncQueuedMessagePayload, SyncThreadPayload, build_command_record,
-    build_env_record, build_interaction_record, build_queued_record,
+    build_env_record, build_event_record, build_interaction_record, build_project_record,
+    build_queued_record, build_thread_record,
 };
-use super::unauthorized;
+use super::{parse_json_body, unauthorized};
 use crate::AppState;
 use crate::auth::authenticate_desktop;
-use crate::stdb_client::{ProjectRecord, ThreadRowRecord, now_ms};
+use crate::stdb_client::StoreError;
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::response::{IntoResponse, Response};
-use cloudroom_selfhost_protocol::ThreadLifecycleState;
+use cloudroom_host_state::now_ms;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -20,28 +23,90 @@ use std::sync::Arc;
 #[serde(rename_all = "camelCase")]
 pub struct ConsolidateBatchPayload {
     #[serde(default)]
-    pub projects: Vec<SyncProjectPayload>,
+    pub projects: Vec<Value>,
     #[serde(default)]
-    pub environments: Vec<SyncEnvironmentPayload>,
+    pub environments: Vec<Value>,
     #[serde(default)]
-    pub threads: Vec<SyncThreadPayload>,
+    pub threads: Vec<Value>,
     #[serde(default)]
-    pub events: Vec<SyncEventItem>,
+    pub events: Vec<Value>,
     #[serde(default)]
-    pub queued_messages: Vec<SyncQueuedMessagePayload>,
+    pub queued_messages: Vec<Value>,
     #[serde(default)]
-    pub interactions: Vec<SyncInteractionPayload>,
+    pub interactions: Vec<Value>,
     #[serde(default)]
-    pub commands: Vec<SyncCommandPayload>,
+    pub commands: Vec<Value>,
+}
+
+fn item_label(kind: &str, index: usize, raw: &Value) -> String {
+    if let Some(id) = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format!("{kind} {id}");
+    }
+    if let (Some(tid), Some(seq)) = (
+        raw.get("threadId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()),
+        raw.get("sequence").and_then(Value::as_u64),
+    ) {
+        return format!("{kind} {tid}#{seq}");
+    }
+    format!("{kind}[{index}]")
+}
+
+fn decode_item<T, R>(
+    kind: &str,
+    index: usize,
+    raw: Value,
+    build: impl FnOnce(&T) -> Result<R, String>,
+    warnings: &mut Vec<String>,
+) -> Option<(String, R)>
+where
+    T: DeserializeOwned,
+{
+    let label = item_label(kind, index, &raw);
+    let payload: T = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("{label} skipped (invalid payload): {err}"));
+            return None;
+        }
+    };
+    match build(&payload) {
+        Ok(rec) => Some((label, rec)),
+        Err(err) => {
+            warnings.push(format!("{label}: {err}"));
+            None
+        }
+    }
+}
+
+fn record_write(
+    result: Result<(), StoreError>,
+    label: &str,
+    synced: &mut usize,
+    warnings: &mut Vec<String>,
+) {
+    match result {
+        Ok(()) => *synced += 1,
+        Err(err) => warnings.push(format!("{label}: {err}")),
+    }
 }
 
 pub async fn handle_consolidate_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(batch): Json<ConsolidateBatchPayload>,
+    body: Result<Json<ConsolidateBatchPayload>, JsonRejection>,
 ) -> Response {
     let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
+    };
+    let batch = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(resp) => return resp,
     };
     let now = now_ms();
     let mut synced_projects = 0usize;
@@ -53,119 +118,126 @@ pub async fn handle_consolidate_batch(
     let mut synced_commands = 0usize;
     let mut warnings: Vec<String> = Vec::new();
 
-    for p in &batch.projects {
-        if p.id.trim().is_empty() || p.name.trim().is_empty() {
-            warnings.push(format!("project skipped (missing id/name): {:?}", p.id));
-            continue;
-        }
-        let rec = ProjectRecord {
-            id: p.id.trim().to_owned(),
-            name: p.name.trim().to_owned(),
-            repo_url: p.repo_url.clone().filter(|s| !s.trim().is_empty()),
-            default_branch: p.default_branch.clone().filter(|s| !s.trim().is_empty()),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
-        match state.store.upsert_project(rec).await {
-            Ok(()) => synced_projects += 1,
-            Err(err) => warnings.push(format!("project {}: {err}", p.id)),
+    for (idx, raw) in batch.projects.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncProjectPayload, _>(
+            "project",
+            idx,
+            raw,
+            |p| build_project_record(p, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_project(rec).await,
+                &label,
+                &mut synced_projects,
+                &mut warnings,
+            );
         }
     }
 
-    for env in &batch.environments {
-        match build_env_record(env, now) {
-            Ok(rec) => match state.store.upsert_environment(rec).await {
-                Ok(()) => synced_environments += 1,
-                Err(err) => warnings.push(format!("environment {}: {err}", env.id)),
-            },
-            Err(err) => warnings.push(format!("environment {}: {err}", env.id)),
+    for (idx, raw) in batch.environments.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncEnvironmentPayload, _>(
+            "environment",
+            idx,
+            raw,
+            |env| build_env_record(env, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_environment(rec).await,
+                &label,
+                &mut synced_environments,
+                &mut warnings,
+            );
         }
     }
 
-    for t in &batch.threads {
-        if t.id.trim().is_empty() || t.project_id.trim().is_empty() {
-            warnings.push(format!("thread skipped (missing id/projectId): {:?}", t.id));
-            continue;
-        }
-        match ThreadLifecycleState::parse(&t.status) {
-            Ok(status) => {
-                let rec = ThreadRowRecord {
-                    id: t.id.trim().to_owned(),
-                    project_id: t.project_id.trim().to_owned(),
-                    title: t.title.clone().filter(|s| !s.trim().is_empty()),
-                    status,
-                    parent_thread_id: t.parent_thread_id.clone().filter(|s| !s.trim().is_empty()),
-                    sandbox_thread_id: t.sandbox_thread_id.clone().filter(|s| !s.trim().is_empty()),
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                };
-                match state.store.upsert_thread_row(rec).await {
-                    Ok(()) => synced_threads += 1,
-                    Err(err) => warnings.push(format!("thread {}: {err}", t.id)),
-                }
-            }
-            Err(err) => warnings.push(format!("thread {}: {err}", t.id)),
+    for (idx, raw) in batch.threads.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncThreadPayload, _>(
+            "thread",
+            idx,
+            raw,
+            |t| build_thread_record(t, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_thread_row(rec).await,
+                &label,
+                &mut synced_threads,
+                &mut warnings,
+            );
         }
     }
 
-    for ev in &batch.events {
-        if ev.thread_id.trim().is_empty() || ev.kind.trim().is_empty() {
-            warnings.push(format!(
-                "event skipped (missing threadId/kind) seq={}",
-                ev.sequence
-            ));
-            continue;
-        }
-        let payload_json = match &ev.payload_json {
-            Some(raw) => raw.clone(),
-            None => ev
-                .payload
-                .as_ref()
-                .map(Value::to_string)
-                .unwrap_or_else(|| "{}".to_owned()),
-        };
-        match state
-            .store
-            .append_thread_event(
-                ev.thread_id.trim(),
-                ev.sequence,
-                ev.kind.trim(),
-                &payload_json,
-            )
-            .await
+    for (idx, raw) in batch.events.into_iter().enumerate() {
+        if let Some((label, event)) =
+            decode_item::<SyncEventItem, _>("event", idx, raw, build_event_record, &mut warnings)
         {
-            Ok(()) => synced_events += 1,
-            Err(err) => warnings.push(format!("event {}#{}: {err}", ev.thread_id, ev.sequence)),
+            record_write(
+                state
+                    .store
+                    .append_thread_event(
+                        &event.thread_id,
+                        event.sequence,
+                        &event.kind,
+                        &event.payload_json,
+                    )
+                    .await,
+                &label,
+                &mut synced_events,
+                &mut warnings,
+            );
         }
     }
 
-    for msg in &batch.queued_messages {
-        match build_queued_record(msg, now) {
-            Ok(rec) => match state.store.upsert_queued_message(rec).await {
-                Ok(()) => synced_queued += 1,
-                Err(err) => warnings.push(format!("queued_message {}: {err}", msg.id)),
-            },
-            Err(err) => warnings.push(format!("queued_message {}: {err}", msg.id)),
+    for (idx, raw) in batch.queued_messages.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncQueuedMessagePayload, _>(
+            "queued_message",
+            idx,
+            raw,
+            |msg| build_queued_record(msg, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_queued_message(rec).await,
+                &label,
+                &mut synced_queued,
+                &mut warnings,
+            );
         }
     }
 
-    for intr in &batch.interactions {
-        match build_interaction_record(intr, now) {
-            Ok(rec) => match state.store.upsert_interaction(rec).await {
-                Ok(()) => synced_interactions += 1,
-                Err(err) => warnings.push(format!("interaction {}: {err}", intr.id)),
-            },
-            Err(err) => warnings.push(format!("interaction {}: {err}", intr.id)),
+    for (idx, raw) in batch.interactions.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncInteractionPayload, _>(
+            "interaction",
+            idx,
+            raw,
+            |intr| build_interaction_record(intr, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_interaction(rec).await,
+                &label,
+                &mut synced_interactions,
+                &mut warnings,
+            );
         }
     }
 
-    for cmd in &batch.commands {
-        match build_command_record(cmd, now) {
-            Ok(rec) => match state.store.upsert_cloud_command(rec).await {
-                Ok(()) => synced_commands += 1,
-                Err(err) => warnings.push(format!("command {}: {err}", cmd.id)),
-            },
-            Err(err) => warnings.push(format!("command {}: {err}", cmd.id)),
+    for (idx, raw) in batch.commands.into_iter().enumerate() {
+        if let Some((label, rec)) = decode_item::<SyncCommandPayload, _>(
+            "command",
+            idx,
+            raw,
+            |cmd| build_command_record(cmd, now),
+            &mut warnings,
+        ) {
+            record_write(
+                state.store.upsert_cloud_command(rec).await,
+                &label,
+                &mut synced_commands,
+                &mut warnings,
+            );
         }
     }
 

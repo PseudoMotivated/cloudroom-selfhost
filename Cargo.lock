@@ -210,6 +210,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudroom-host-state"
+version = "0.1.0"
+dependencies = [
+ "cloudroom-selfhost-protocol",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "cloudroom-lxc-driver"
 version = "0.1.0"
 dependencies = [
@@ -222,6 +234,21 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cloudroom-self-update"
+version = "0.1.0"
+dependencies = [
+ "cloudroom-host-state",
+ "cloudroom-lxc-driver",
+ "cloudroom-selfhost-protocol",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -240,6 +267,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "cloudroom-host-state",
  "cloudroom-lxc-driver",
  "cloudroom-selfhost-protocol",
  "flate2",

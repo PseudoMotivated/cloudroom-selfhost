@@ -19,7 +19,12 @@ impl SpacetimeStore {
             sql_quote(key)
         );
         let rows = self.sql(&query).await?;
-        Ok(rows.first().and_then(|r| row_str(r, "value_json")))
+        rows.first()
+            .map(|r| {
+                row_str(r, "value_json")
+                    .ok_or_else(|| StoreError::Decode("Missing configuration value".into()))
+            })
+            .transpose()
     }
 
     pub async fn list_env_secrets(&self) -> Result<BTreeMap<String, String>, StoreError> {
@@ -31,7 +36,7 @@ impl SpacetimeStore {
         let rows = self
             .sql("SELECT name, payload_json FROM login_entry")
             .await?;
-        Ok(rows.iter().filter_map(row_to_login).collect())
+        rows.iter().map(row_to_login).collect()
     }
 
     pub async fn list_sandboxes(&self) -> Result<Vec<SandboxRecord>, StoreError> {

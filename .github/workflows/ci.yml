@@ -36,6 +36,9 @@ jobs:
       - name: Build cloudroom-stdb-bridge (release)
         run: cargo build --locked --release -p cloudroom-stdb-bridge --bin cloudroom-stdb-bridge
 
+      - name: Build cloudroom-self-update-apply (release)
+        run: cargo build --locked --release -p cloudroom-self-update --bin cloudroom-self-update-apply
+
       - name: Build cloudroom-stdb-module (wasm32-unknown-unknown release)
         run: cargo build --locked --release -p cloudroom-stdb-module --target wasm32-unknown-unknown
 
@@ -46,6 +49,7 @@ jobs:
           retention-days: 7
           path: |
             target/release/cloudroom-stdb-bridge
+            target/release/cloudroom-self-update-apply
             target/wasm32-unknown-unknown/release/cloudroom_stdb_module.wasm
 
   scripts-and-upstream:
@@ -69,7 +73,8 @@ jobs:
             echo "bash -n $f"
             bash -n "$f"
           done
-          python3 -m py_compile e2e/blackbox-e2e.py ops/migrate/migrate-merge-sqlite.py ops/release/comment-lint.py
+          python3 -m py_compile e2e/blackbox-e2e.py e2e/e2e_client.py e2e/scenarios/*.py e2e/suite/*.py e2e/suite/slices/*.py ops/migrate/migrate-merge-sqlite.py ops/release/comment-lint.py
+          python3 e2e/suite/runner.py --verify-icd >/dev/null
           for f in ops/*/*.mjs; do
             echo "node --check $f"
             node --check "$f"
