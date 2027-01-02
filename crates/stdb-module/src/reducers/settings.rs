@@ -40,7 +40,7 @@ pub fn set_config(
 
 #[spacetimedb::reducer]
 pub fn delete_config(ctx: &ReducerContext, key: String) -> Result<(), String> {
-    ConfigKey::parse(&key)?;
+    validate_non_empty("key", &key).map_err(map_err)?;
     ctx.db.config_entry().key().delete(&key);
     Ok(())
 }
@@ -104,7 +104,7 @@ pub fn set_login(
 
 #[spacetimedb::reducer]
 pub fn delete_login(ctx: &ReducerContext, name: String) -> Result<(), String> {
-    Provider::parse(&name)?;
+    validate_non_empty("name", &name).map_err(map_err)?;
     ctx.db.login_entry().name().delete(&name);
     Ok(())
 }
