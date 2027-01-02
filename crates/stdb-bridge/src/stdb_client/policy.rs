@@ -1,17 +1,6 @@
 use super::{SandboxRecord, SpacetimeStore};
-use cloudroom_selfhost_protocol::credentials::Access;
-use serde::{Deserialize, Serialize};
+use cloudroom_selfhost_protocol::credentials::{Access, ThreadPolicy};
 use serde_json::json;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ThreadPolicy {
-    pub access: Access,
-    pub parent: Option<String>,
-    pub store: String,
-    pub session: Option<String>,
-    pub generation: u64,
-}
 
 impl SpacetimeStore {
     pub(crate) async fn remember(&self, rec: &SandboxRecord) -> Result<(), String> {
@@ -30,16 +19,21 @@ impl SpacetimeStore {
         .map_err(|e| e.to_string())
     }
 
+    pub(crate) async fn clear_policy(&self, thread: &str) -> Result<(), String> {
+        self.delete_config(&format!("thread-policy.v1.{thread}"))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) async fn policy(&self, thread: &str) -> Result<Option<ThreadPolicy>, String> {
         self.get_config(&format!("thread-policy.v1.{thread}"))
             .await
             .map_err(|e| e.to_string())?
             .map(|s| {
-                serde_json::from_str::<Option<ThreadPolicy>>(&s)
+                serde_json::from_str::<ThreadPolicy>(&s)
                     .map_err(|_| "Invalid thread policy".to_owned())
             })
             .transpose()
-            .map(Option::flatten)
     }
 
     pub(crate) async fn machine_access(&self, key: &str) -> Result<Access, String> {

@@ -356,11 +356,7 @@ async fn handle_delete(state: &AppState, thread: &str) -> Result<(StatusCode, Va
             .await
             .map_err(|e| e.to_string())?;
     }
-    state
-        .store
-        .set_config(&format!("thread-policy.v1.{thread}"), "null")
-        .await
-        .map_err(|e| e.to_string())?;
+    state.store.clear_policy(thread).await?;
     Ok((
         StatusCode::OK,
         build_view(thread, SandboxViewState::Deleted),

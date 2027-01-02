@@ -1,7 +1,8 @@
 use super::github::{format_gh_hosts_yaml, format_git_config, parse_github_login};
 use cloudroom_host_state::sha256_hex;
 use cloudroom_selfhost_protocol::credentials::{
-    Antigravity as Agy, Claude as ClaudeLogin, Codex as CodexLogin, Cursor as CursorLogin, Provider,
+    Antigravity as Agy, Claude as ClaudeLogin, Codex as CodexLogin, Cursor as CursorLogin,
+    Provider, validate_login_payload,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -24,11 +25,8 @@ impl Files {
         use Provider::*;
         let value = login.unwrap_or(&Value::Null);
         let invalid = || format!("Invalid {} credentials", provider.name());
-        if login.is_some()
-            && value.as_object().is_none_or(|o| o.is_empty())
-            && !(provider == Opencode && value.is_array())
-        {
-            return Err(invalid());
+        if let Some(payload) = login {
+            validate_login_payload(provider, payload)?;
         }
         match provider {
             Codex => {

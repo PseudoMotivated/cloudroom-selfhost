@@ -1,8 +1,8 @@
-use cloudroom_selfhost_protocol::MachineLifecycle;
+use cloudroom_selfhost_protocol::{MachineLifecycle, is_valid_launch_key};
 use spacetimedb::{ReducerContext, Table};
 
 use super::{map_err, timestamp_to_ms, validate_non_empty};
-use crate::tables::{SandboxMachine, sandbox_machine};
+use crate::tables::{SandboxMachine, config_entry, sandbox_machine};
 
 #[spacetimedb::reducer]
 pub fn upsert_sandbox_machine(
@@ -14,9 +14,17 @@ pub fn upsert_sandbox_machine(
     template_name: String,
     lifecycle: MachineLifecycle,
 ) -> Result<(), String> {
-    validate_non_empty("launch_key", &launch_key).map_err(map_err)?;
+    if !is_valid_launch_key(&launch_key) {
+        return Err(format!("invalid launch_key: {launch_key:?}"));
+    }
     validate_non_empty("sandbox_name", &sandbox_name).map_err(map_err)?;
     validate_non_empty("template_name", &template_name).map_err(map_err)?;
+    if let Some(host_id) = &host_id {
+        validate_non_empty("host_id", host_id).map_err(map_err)?;
+    }
+    if let Some(gate_token_hash) = &gate_token_hash {
+        validate_non_empty("gate_token_hash", gate_token_hash).map_err(map_err)?;
+    }
 
     let machines = ctx.db.sandbox_machine();
     if let Some(other) = machines.sandbox_name().find(&sandbox_name)
@@ -55,6 +63,9 @@ pub fn update_sandbox_machine_state(
     launch_key: String,
     lifecycle: MachineLifecycle,
 ) -> Result<(), String> {
+    if !is_valid_launch_key(&launch_key) {
+        return Err(format!("invalid launch_key: {launch_key:?}"));
+    }
     let machines = ctx.db.sandbox_machine();
     let mut row = machines
         .launch_key()
@@ -73,6 +84,9 @@ pub fn set_sandbox_machine_grant(
     host_id: Option<String>,
     gate_token_hash: Option<String>,
 ) -> Result<(), String> {
+    if !is_valid_launch_key(&launch_key) {
+        return Err(format!("invalid launch_key: {launch_key:?}"));
+    }
     let machines = ctx.db.sandbox_machine();
     let mut row = machines
         .launch_key()
@@ -93,7 +107,19 @@ pub fn set_sandbox_machine_grant(
 
 #[spacetimedb::reducer]
 pub fn delete_sandbox_machine(ctx: &ReducerContext, launch_key: String) -> Result<(), String> {
-    validate_non_empty("launch_key", &launch_key).map_err(map_err)?;
+    if !is_valid_launch_key(&launch_key) {
+        return Err(format!("invalid launch_key: {launch_key:?}"));
+    }
+    if let Some(existing) = ctx.db.sandbox_machine().launch_key().find(&launch_key) {
+        ctx.db
+            .config_entry()
+            .key()
+            .delete(format!("credentials.v1.{}", existing.sandbox_name));
+    }
+    ctx.db
+        .config_entry()
+        .key()
+        .delete(format!("machine-policy.v1.{launch_key}"));
     ctx.db.sandbox_machine().launch_key().delete(&launch_key);
     Ok(())
 }

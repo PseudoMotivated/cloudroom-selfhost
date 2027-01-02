@@ -1,38 +1,9 @@
+use cloudroom_selfhost_protocol::credentials::GithubLogin;
 use serde_json::Value;
 use std::time::Duration;
 
-pub(crate) struct ParsedGithubLogin {
-    pub(crate) token: String,
-    pub(crate) name: Option<String>,
-    pub(crate) email: Option<String>,
-    pub(crate) login: Option<String>,
-    pub(crate) avatar_url: Option<String>,
-    pub(crate) missing_workflow_scope: Option<bool>,
-}
-
-pub(crate) fn parse_github_login(val: &Value) -> Option<ParsedGithubLogin> {
-    let obj = val.as_object()?;
-    let token = obj
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let str_opt = |k: &str| {
-        obj.get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-    Some(ParsedGithubLogin {
-        token,
-        name: str_opt("name"),
-        email: str_opt("email"),
-        login: str_opt("login"),
-        avatar_url: str_opt("avatarUrl"),
-        missing_workflow_scope: obj.get("missingWorkflowScope").and_then(Value::as_bool),
-    })
+pub(crate) fn parse_github_login(val: &Value) -> Option<GithubLogin> {
+    GithubLogin::parse(val)
 }
 
 pub(super) async fn fetch_github_profile(

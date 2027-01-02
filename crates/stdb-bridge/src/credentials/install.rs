@@ -5,22 +5,11 @@ use crate::stdb_client::SandboxRecord;
 use cloudroom_host_state::sha256_hex;
 use cloudroom_lxc_driver::ExecOptions;
 use cloudroom_selfhost_protocol::credentials::{
-    Access, Change, Materialization, Provider, Stamp, Workload,
+    Access, Change, CredentialManifest, Materialization, Provider, Stamp, Workload,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-#[derive(Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    providers: BTreeMap<Provider, Stamp>,
-    environment: Option<String>,
-    servers: Option<String>,
-    names: Vec<String>,
-    email: Option<String>,
-}
 
 pub(super) enum Target<'a> {
     Thread(&'a SandboxRecord),
@@ -50,13 +39,13 @@ impl Snapshot {
             .get_config(&key)
             .await
             .map_err(|e| e.to_string())?;
-        let previous: Manifest = match raw {
+        let previous: CredentialManifest = match raw {
             Some(raw) if !fresh => {
                 serde_json::from_str(&raw).map_err(|_| "Invalid credential manifest")?
             }
-            _ => Manifest::default(),
+            _ => CredentialManifest::default(),
         };
-        let mut next = Manifest::default();
+        let mut next = CredentialManifest::default();
         let mut files = Files::default();
         let mut notifications = Vec::new();
         let mut reset_omp = false;

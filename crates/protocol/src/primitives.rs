@@ -96,6 +96,28 @@ pub fn validate_env_value(value: &str) -> Result<(), StateError> {
     Ok(())
 }
 
+pub fn validate_json_value(field: &'static str, raw: &str) -> Result<(), StateError> {
+    serde_json::from_str::<Value>(raw).map_err(|e| StateError::InvalidValue {
+        field,
+        reason: format!("invalid JSON: {e}"),
+    })?;
+    Ok(())
+}
+
+pub fn validate_json_object(field: &'static str, raw: &str) -> Result<(), StateError> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|e| StateError::InvalidValue {
+        field,
+        reason: format!("invalid JSON: {e}"),
+    })?;
+    if !parsed.is_object() {
+        return Err(StateError::InvalidValue {
+            field,
+            reason: "must be a JSON object".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub fn sats_opt<T: Serialize>(value: Option<T>) -> Value {
     match value {
         Some(v) => json!({ "some": v }),

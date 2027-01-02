@@ -14,6 +14,11 @@ impl SpacetimeStore {
         Ok(())
     }
 
+    pub async fn delete_config(&self, key: &str) -> Result<(), StoreError> {
+        self.call_reducer("delete_config", json!([key])).await?;
+        Ok(())
+    }
+
     pub async fn set_env_secret(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.call_reducer("set_env_secret", json!([key, value]))
             .await?;

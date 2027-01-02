@@ -13,7 +13,9 @@ pub(crate) use logins::handle_logins;
 use crate::AppState;
 use crate::stdb_client::{MachineLifecycle, SandboxLifecycle, SandboxRecord};
 use cloudroom_lxc_driver::SandboxState;
-use cloudroom_selfhost_protocol::credentials::{Access, Antigravity, Provider};
+use cloudroom_selfhost_protocol::credentials::{
+    Access, Antigravity, Provider, validate_login_payload,
+};
 use install::Target;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -28,7 +30,7 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
 }
 
 fn validate_payload(provider: Provider, value: &Value) -> Result<(), String> {
-    files::Files::default().provider(provider, Some(value))
+    validate_login_payload(provider, value)
 }
 
 async fn save(

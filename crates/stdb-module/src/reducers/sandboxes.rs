@@ -1,12 +1,14 @@
+use cloudroom_selfhost_protocol::credentials::Access;
 use cloudroom_selfhost_protocol::{
     DesiredSandboxState, RelayAction, RelayDeliveryState, SandboxLifecycle, SandboxPort,
+    is_valid_thread_id, validate_json_value,
 };
 use spacetimedb::{ReducerContext, Table};
 
 use super::{map_err, timestamp_to_ms, validate_non_empty};
 use crate::tables::{
-    DiagnosticLog, HistoryChunk, RelayMessage, Sandbox, diagnostic_log, history_chunk,
-    relay_message, sandbox,
+    DiagnosticLog, HistoryChunk, RelayMessage, Sandbox, config_entry, diagnostic_log,
+    history_chunk, relay_message, sandbox,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -28,11 +30,19 @@ pub fn upsert_sandbox(
     lifecycle: SandboxLifecycle,
     generation: u64,
 ) -> Result<(), String> {
-    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    if !is_valid_thread_id(&thread_id) {
+        return Err(format!("invalid thread_id: {thread_id:?}"));
+    }
+    if let Some(parent) = &parent_thread_id
+        && !is_valid_thread_id(parent)
+    {
+        return Err(format!("invalid parent_thread_id: {parent:?}"));
+    }
     validate_non_empty("sandbox_name", &sandbox_name).map_err(map_err)?;
     validate_non_empty("store_id", &store_id).map_err(map_err)?;
     validate_non_empty("core_url", &core_url).map_err(map_err)?;
     validate_non_empty("core_token", &core_token).map_err(map_err)?;
+    Access::validate_stored(environment_id.as_deref(), secrets_json.as_deref(), allow_mac)?;
     let valid_port = SandboxPort::new(core_port).map_err(map_err)?.get();
 
     if let Some(other) = ctx.db.sandbox().sandbox_name().find(&sandbox_name)
@@ -97,7 +107,9 @@ pub fn update_sandbox_state(
     desired_state: DesiredSandboxState,
     lifecycle: SandboxLifecycle,
 ) -> Result<(), String> {
-    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    if !is_valid_thread_id(&thread_id) {
+        return Err(format!("invalid thread_id: {thread_id:?}"));
+    }
     let existing = ctx
         .db
         .sandbox()
@@ -117,7 +129,15 @@ pub fn update_sandbox_state(
 
 #[spacetimedb::reducer]
 pub fn delete_sandbox(ctx: &ReducerContext, thread_id: String) -> Result<(), String> {
-    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    if !is_valid_thread_id(&thread_id) {
+        return Err(format!("invalid thread_id: {thread_id:?}"));
+    }
+    if let Some(existing) = ctx.db.sandbox().thread_id().find(&thread_id) {
+        ctx.db
+            .config_entry()
+            .key()
+            .delete(format!("credentials.v1.{}", existing.sandbox_name));
+    }
     ctx.db.sandbox().thread_id().delete(&thread_id);
     Ok(())
 }
@@ -176,6 +196,7 @@ pub fn enqueue_relay(
     validate_non_empty("from_thread_id", &from_thread_id).map_err(map_err)?;
     validate_non_empty("to_thread_id", &to_thread_id).map_err(map_err)?;
     validate_non_empty("request_id", &request_id).map_err(map_err)?;
+    validate_json_value("payload_json", &payload_json).map_err(map_err)?;
 
     ctx.db.relay_message().insert(RelayMessage {
         id: 0,
@@ -219,6 +240,7 @@ pub fn append_diagnostic(
 ) -> Result<(), String> {
     validate_non_empty("store_id", &store_id).map_err(map_err)?;
     validate_non_empty("kind", &kind).map_err(map_err)?;
+    validate_json_value("payload_json", &payload_json).map_err(map_err)?;
 
     ctx.db.diagnostic_log().insert(DiagnosticLog {
         id: 0,

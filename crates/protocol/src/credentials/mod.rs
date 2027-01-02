@@ -1,12 +1,16 @@
 mod access;
 mod codex;
+mod login;
+mod policy;
 
 pub use access::*;
 pub use codex::*;
+pub use login::*;
+pub use policy::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     Claude,
@@ -191,7 +195,7 @@ impl<T> Ticket<T> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Stamp {
     Absent,

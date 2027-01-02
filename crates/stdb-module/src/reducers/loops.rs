@@ -1,5 +1,5 @@
 use cloudroom_selfhost_protocol::{
-    LoopMode, LoopRunState, compute_next_fire_secs, is_one_shot_loop,
+    LoopMode, LoopRunState, compute_next_fire_secs, is_one_shot_loop, validate_json_object,
 };
 use spacetimedb::{ReducerContext, ScheduleAt, Table, TimeDuration, Timestamp};
 
@@ -68,6 +68,9 @@ pub fn upsert_loop(
     validate_non_empty("loop_id", &loop_id).map_err(map_err)?;
     validate_non_empty("project_id", &project_id).map_err(map_err)?;
     validate_non_empty("name", &name).map_err(map_err)?;
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    compute_next_fire_secs(&schedule_json, now_ms.div_euclid(1_000)).map_err(map_err)?;
+    validate_json_object("payload_json", &payload_json).map_err(map_err)?;
     let mode = mode.validate().map_err(map_err)?;
 
     let next_schedule = match mode.active_interval_secs() {
@@ -75,7 +78,6 @@ pub fn upsert_loop(
         None => None,
     };
 
-    let now_ms = timestamp_to_ms(ctx.timestamp);
     if let Some(existing) = ctx.db.automation_loop().loop_id().find(&loop_id) {
         ctx.db.automation_loop().loop_id().update(AutomationLoop {
             loop_id: loop_id.clone(),

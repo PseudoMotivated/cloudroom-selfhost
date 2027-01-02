@@ -221,7 +221,7 @@ impl Accounts {
         let object = value
             .as_object()
             .ok_or_else(|| "Invalid settings JSON".to_string())?;
-        let Some(accounts) = object.get("codexAccounts") else {
+        let Some(accounts) = object.get("codexAccounts").filter(|v| !v.is_null()) else {
             return Ok(Self::default());
         };
         serde_json::from_value(accounts.clone())

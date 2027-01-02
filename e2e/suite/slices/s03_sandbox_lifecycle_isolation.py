@@ -780,14 +780,20 @@ def s03_a14(ctx: SuiteContext) -> None:
 
 def s03_a15(ctx: SuiteContext) -> None:
     tid = ctx.unique_id("thr_s03a15")
-    ctx.stdb_call("upsert_sandbox", [tid, f"room-malformed-{ctx.run_id}", f"st_malformed_{ctx.run_id}", 29991, "http://127.0.0.1:29991", "a" * 64, {"none": []}, {"some": ""}, {"some": "null"}, True, False, {"stopped": []}, {"stopped": {"none": []}}, 1])
+    rejected = False
     try:
-        code, health, raw = ctx.req("GET", "/health")
-        expect(code == 200 and health.get("stdbOk") is False and health.get("degraded") is True, f"non-canonical sandbox row was not rejected by health ({code}): {raw}")
-        code, _, raw = post_sandboxes(ctx, {"action": "secrets", "thread": tid})
-        expect(code == 500, f"expected 500 for non-canonical sandbox row, got ({code}): {raw}")
-    finally:
-        ctx.stdb_call("delete_sandbox", [tid])
+        ctx.stdb_call("upsert_sandbox", [tid, f"room-malformed-{ctx.run_id}", f"st_malformed_{ctx.run_id}", 29991, "http://127.0.0.1:29991", "a" * 64, {"none": []}, {"some": ""}, {"some": "null"}, True, False, {"stopped": []}, {"stopped": {"none": []}}, 1])
+    except Exception:
+        rejected = True
+    expect(rejected, "non-canonical sandbox row must be rejected by upsert_sandbox reducer")
+    bad_loop = False
+    try:
+        ctx.stdb_call("upsert_loop", [f"lp_bad_{ctx.run_id}", "proj_s03", "bad-cron", json.dumps({"cron": "not a cron"}), json.dumps({"prompt": "hi"}), {"manualOnly": []}])
+    except Exception:
+        bad_loop = True
+    expect(bad_loop, "invalid loop schedule_json must be rejected by upsert_loop reducer")
+    code, health, raw = ctx.req("GET", "/health")
+    expect(code == 200 and health.get("stdbOk") is True and health.get("degraded") is None, f"rejected writes must not degrade health ({code}): {raw}")
 
 
 def s03_a16(ctx: SuiteContext) -> None:
@@ -944,7 +950,7 @@ def get_manifest() -> SliceManifest:
             ScenarioSpec(id="S03-A-12", slice_id="S03", title="Environment id locks down secrets", kind="adversarial", feature_status="implemented", targets=("bridge_http",), inventory_refs=("S03/environment",), oracle="wake with environment_id pins reach, forces allow_mac false, and hides secrets", fn=s03_a12, timeout_s=300.0),
             ScenarioSpec(id="S03-A-13", slice_id="S03", title="Sudo needs no timestamp and su fails", kind="adversarial", feature_status="implemented", targets=("bridge_http", "lxd_server"), inventory_refs=("S03/privilege", "ADR-0003"), oracle="sudo -k -n true passes as cloudroom-agent and su to root fails without a password", fn=s03_a13, requires_server_exec=True, timeout_s=120.0),
             ScenarioSpec(id="S03-A-14", slice_id="S03", title="SpacetimeDB loopback-only and control-plane health", kind="adversarial", feature_status="implemented", targets=("bridge_http",), inventory_refs=("S03/network-acl/loopback",), oracle="TCP and HTTP to server port 3000 fail from the runner while GET health returns 200", fn=s03_a14, timeout_s=120.0),
-            ScenarioSpec(id="S03-A-15", slice_id="S03", title="Non-canonical sandbox row fails closed", kind="adversarial", feature_status="implemented", targets=("bridge_http", "lxd_server"), inventory_refs=("S03/activation/fail-closed",), oracle="a malformed sandbox row marks health degraded with stdbOk false and secrets returns 500", fn=s03_a15, requires_server_exec=True, timeout_s=120.0),
+            ScenarioSpec(id="S03-A-15", slice_id="S03", title="Non-canonical sandbox and loop rows rejected at write boundary", kind="adversarial", feature_status="implemented", targets=("bridge_http", "lxd_server"), inventory_refs=("S03/activation/write-boundary",), oracle="malformed sandbox rows and invalid loop schedules are rejected by SpacetimeDB reducers and health stays stdbOk true", fn=s03_a15, requires_server_exec=True, timeout_s=120.0),
             ScenarioSpec(id="S03-A-16", slice_id="S03", title="Retained policy survives re-wake, dies on delete", kind="adversarial", feature_status="implemented", targets=("bridge_http", "lxd_server"), inventory_refs=("S03/activation/retained-policy",), oracle="a retained restricted policy and store_id survive container loss and re-wake but an explicit delete clears them", fn=s03_a16, requires_server_exec=True, timeout_s=600.0),
             ScenarioSpec(id="S03-A-17", slice_id="S03", title="Concurrent wakes converge", kind="adversarial", feature_status="implemented", targets=("bridge_http",), inventory_refs=("S03/lifecycle/locks",), oracle="two racing wakes both end awake on one token with a single awake row", fn=s03_a17, timeout_s=420.0),
             ScenarioSpec(id="S03-A-18", slice_id="S03", title="Resize rejects invalid bounds", kind="adversarial", feature_status="planned", targets=("bridge_http", "lxd_server"), inventory_refs=("S03/sizing",), oracle="negative, zero, bad-unit, missing, and ghost resizes are 400, 404, or 422 and LXD limits stay unchanged", fn=s03_a18, requires_server_exec=True, timeout_s=300.0),

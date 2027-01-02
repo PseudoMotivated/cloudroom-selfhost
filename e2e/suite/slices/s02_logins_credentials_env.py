@@ -930,22 +930,30 @@ def s02_a16_authority_rejects_invalid(ctx):
 
 
 def s02_a17_fail_closed_rows(ctx):
-    ctx.stdb_call("set_login", ["pi", json.dumps(json.dumps({"provider": "double-encoded"}))])
-    try:
-        code, _, raw = _post(ctx, "logins", {"action": "status"})
-        expect(code == 500, "double-encoded login row must be 500, got (" + str(code) + "): " + raw)
-    finally:
-        ctx.stdb_call("delete_login", ["pi"])
+    def expect_reducer_rejected(reducer, args, label):
+        rejected = False
+        try:
+            ctx.stdb_call(reducer, args)
+        except Exception:
+            rejected = True
+        expect(rejected, label + " must be rejected by " + reducer + " reducer")
+
+    expect_reducer_rejected("set_login", ["pi", json.dumps(json.dumps({"provider": "double-encoded"}))], "double-encoded login payload")
+    expect_reducer_rejected("set_login", ["bogus-provider", json.dumps({"token": "x"})], "unknown login provider")
+    expect_reducer_rejected("set_login", ["claude", json.dumps({"token": "t1", "apiKey": "k1"})], "ambiguous claude login")
+    expect_reducer_rejected("set_login", ["antigravity", json.dumps({"apiKey": "k1", "oauth": {"token": {"access_token": "a", "refresh_token": "r"}}})], "ambiguous antigravity login")
+    expect_reducer_rejected("set_config", ["unknown-config-key", json.dumps({"x": 1})], "unknown config_entry key")
+    expect_reducer_rejected("set_config", ["thread-policy.v1.thr_s02a17", "null"], "null thread-policy tombstone")
     saved_rows = ctx.stdb_sql_rows("SELECT value_json FROM config_entry WHERE key = 'settings'")
     saved_settings = saved_rows[0][0] if saved_rows else "{}"
     legacy = json.loads(saved_settings)
     legacy["codexAccounts"] = {"selected": "cdx_legacy", "accounts": [{"id": "cdx_legacy", "accessToken": "tok", "refreshToken": "rt", "idToken": "id", "error": "old error"}]}
-    rejected = False
-    try:
-        ctx.stdb_call("set_config", ["settings", json.dumps(legacy)])
-    except Exception:
-        rejected = True
-    expect(rejected, "legacy codexAccounts schema must be rejected by set_config reducer")
+    expect_reducer_rejected("set_config", ["settings", json.dumps(legacy)], "legacy codexAccounts schema")
+    bogus_settings = json.loads(saved_settings)
+    bogus_settings["unknownField"] = 123
+    expect_reducer_rejected("set_config", ["settings", json.dumps(bogus_settings)], "unknown settings field")
+    code, _, raw = _post(ctx, "logins", {"action": "status"})
+    expect(code == 200, "logins status must stay healthy after rejected reducer writes (" + str(code) + "): " + raw)
 
 
 def s02_a18_codex_managed_native_separation(ctx):
@@ -1301,7 +1309,7 @@ def get_manifest():
             _spec("S02-A-14", "JSON string versus object encoding preserved", "adversarial", "implemented", ("bridge_http",), LOGIN_REFS, "string values stay byte-identical and objects decode back equal", s02_a14_string_object_encoding),
             _spec("S02-A-15", "hostile github login stays inert in sandbox files", "adversarial", "implemented", ("bridge_http", "lxd_server"), INJECT_REFS, "hosts.yml and gitconfig keep template line counts with newlines stripped", s02_a15_hostile_github_inert, exec_sandbox=True, timeout=420.0),
             _spec("S02-A-16", "credential authority rejects unknown providers, ambiguous payloads, bad env keys", "adversarial", "implemented", ("bridge_http",), LOGIN_REFS, "unknown providers, ambiguous claude and cursor, blank antigravity key, invalid env keys, and multiline env values all yield 400", s02_a16_authority_rejects_invalid),
-            _spec("S02-A-17", "fail-closed rows: double-encoded logins and legacy codexAccounts yield 500", "adversarial", "implemented", ("bridge_http",), LOGIN_REFS, "double-encoded login row breaks status with 500 and legacy codexAccounts breaks list with 500", s02_a17_fail_closed_rows, exec_sandbox=True, timeout=180.0),
+            _spec("S02-A-17", "durable write boundary rejects invalid logins, unknown keys, and legacy settings", "adversarial", "implemented", ("bridge_http",), LOGIN_REFS, "SpacetimeDB reducers reject double-encoded/ambiguous/unknown logins, unknown config keys, null policy tombstones, unknown settings fields, and legacy codexAccounts while status stays 200", s02_a17_fail_closed_rows, exec_sandbox=True, timeout=180.0),
             _spec("S02-A-18", "codex managed and native accounts stay separated across fan-out", "adversarial", "implemented", ("bridge_http", "lxd_server"), CODEX_REFS, "add without use never steals native selection, use strips refresh_token in sandbox and machine projections, native slot preserved, managed-as-native rejected, use null returns to native, remove scrubs auth.json", s02_a18_codex_managed_native_separation, exec_sandbox=True, timeout=420.0),
             _spec("S02-A-19", "claude method switching scrubs stale files", "adversarial", "implemented", ("bridge_http", "lxd_server"), LOGIN_REFS, "setup-token to apiKey to claudeAiOauth switches delete the prior material and remove scrubs credentials", s02_a19_claude_method_switching, exec_sandbox=True, timeout=420.0),
             _spec("S02-A-20", "antigravity key to oauth to disconnect scrubs stale files", "adversarial", "implemented", ("bridge_http", "lxd_server"), AGY_REFS, "oauth switch deletes the api-key file and disconnect scrubs oauth while keeping the managed marker", s02_a20_antigravity_lifecycle_files, exec_sandbox=True, timeout=420.0),

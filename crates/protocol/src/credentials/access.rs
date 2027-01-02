@@ -42,6 +42,23 @@ impl Access {
         }
     }
 
+    pub fn validate_stored(
+        environment: Option<&str>,
+        secrets_json: Option<&str>,
+        mac: bool,
+    ) -> Result<Self, String> {
+        let keys = secrets_json
+            .map(|raw| {
+                serde_json::from_str::<Vec<String>>(raw)
+                    .map_err(|_| "Invalid sandbox secrets_json".to_string())
+            })
+            .transpose()?;
+        if environment.is_some() && (mac || keys.as_ref().is_some_and(|k| !k.is_empty())) {
+            return Err("Named sandbox environment cannot carry secrets or mac access".into());
+        }
+        Self::from_parts(environment.map(str::to_owned), keys, mac)
+    }
+
     pub fn delegate(&self, requested: Self) -> Result<Self, String> {
         let mac = self.mac() && requested.mac();
         match (self, requested) {

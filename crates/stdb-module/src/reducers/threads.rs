@@ -1,6 +1,6 @@
 use cloudroom_selfhost_protocol::{
     CloudCommandKind, CloudCommandState, EnvironmentLifecycle, InteractionState, QueuedMessageState,
-    ThreadLifecycleState,
+    ThreadLifecycleState, validate_json_value,
 };
 use spacetimedb::{ReducerContext, Table};
 
@@ -96,6 +96,7 @@ pub fn append_thread_event(
 ) -> Result<(), String> {
     validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
     validate_non_empty("kind", &kind).map_err(map_err)?;
+    validate_json_value("payload_json", &payload_json).map_err(map_err)?;
 
     let already_exists = ctx
         .db
@@ -234,6 +235,7 @@ pub fn upsert_interaction(
     validate_non_empty("id", &id).map_err(map_err)?;
     validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
     validate_non_empty("origin_kind", &origin_kind).map_err(map_err)?;
+    validate_json_value("payload_json", &payload_json).map_err(map_err)?;
     state.validate().map_err(map_err)?;
 
     let now_ms = timestamp_to_ms(ctx.timestamp);
@@ -279,6 +281,7 @@ pub fn upsert_cloud_command(
 ) -> Result<(), String> {
     validate_non_empty("id", &id).map_err(map_err)?;
     validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    validate_json_value("input_json", &input_json).map_err(map_err)?;
     state.validate().map_err(map_err)?;
 
     let now_ms = timestamp_to_ms(ctx.timestamp);
