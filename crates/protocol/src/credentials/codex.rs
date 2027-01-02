@@ -215,6 +215,32 @@ impl Accounts {
         }
     }
 
+    pub fn from_settings(raw: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|_| "Invalid settings JSON".to_string())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "Invalid settings JSON".to_string())?;
+        let Some(accounts) = object.get("codexAccounts") else {
+            return Ok(Self::default());
+        };
+        serde_json::from_value(accounts.clone())
+            .map_err(|_| "Invalid Codex account registry".to_string())
+    }
+
+    pub fn reject_duplicate_native(&self, native: &Value) -> Result<(), String> {
+        if self.contains_managed(native) {
+            return Err("Native Codex login duplicates a managed Codex account".into());
+        }
+        Ok(())
+    }
+
+    pub fn reject_duplicate_native_json(&self, native_json: &str) -> Result<(), String> {
+        let native: Value = serde_json::from_str(native_json)
+            .map_err(|_| "Invalid native Codex login JSON".to_string())?;
+        self.reject_duplicate_native(&native)
+    }
+
     pub fn contains_managed(&self, native: &Value) -> bool {
         self.accounts.iter().any(|a| {
             native["tokens"]["access_token"] == a.access_token

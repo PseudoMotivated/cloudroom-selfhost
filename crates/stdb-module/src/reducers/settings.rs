@@ -1,8 +1,27 @@
+use cloudroom_selfhost_protocol::credentials::Accounts;
 use cloudroom_selfhost_protocol::{validate_env_key, validate_env_value};
 use spacetimedb::{ReducerContext, Table};
 
 use super::{map_err, timestamp_to_ms, validate_non_empty};
 use crate::tables::{ConfigEntry, EnvSecret, LoginEntry, config_entry, env_secret, login_entry};
+
+fn validate_settings_write(ctx: &ReducerContext, value_json: &str) -> Result<(), String> {
+    let accounts = Accounts::from_settings(value_json)?;
+    if let Some(native_row) = ctx.db.login_entry().name().find("codex".to_string()) {
+        accounts.reject_duplicate_native_json(&native_row.payload_json)?;
+    }
+    Ok(())
+}
+
+fn validate_codex_login_write(ctx: &ReducerContext, payload_json: &str) -> Result<(), String> {
+    if let Some(settings_row) = ctx.db.config_entry().key().find("settings".to_string()) {
+        let accounts = Accounts::from_settings(&settings_row.value_json)?;
+        accounts.reject_duplicate_native_json(payload_json)?;
+    } else {
+        Accounts::default().reject_duplicate_native_json(payload_json)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn seed_config_if_missing(
     ctx: &ReducerContext,
@@ -26,6 +45,9 @@ pub fn set_config(
     value_json: String,
 ) -> Result<(), String> {
     validate_non_empty("key", &key).map_err(map_err)?;
+    if key == "settings" {
+        validate_settings_write(ctx, &value_json)?;
+    }
     let now_ms = timestamp_to_ms(ctx.timestamp);
     let row = ConfigEntry {
         key: key.clone(),
@@ -76,6 +98,9 @@ pub fn set_login(
     payload_json: String,
 ) -> Result<(), String> {
     validate_non_empty("name", &name).map_err(map_err)?;
+    if name == "codex" {
+        validate_codex_login_write(ctx, &payload_json)?;
+    }
     let now_ms = timestamp_to_ms(ctx.timestamp);
     let row = LoginEntry {
         name: name.clone(),

@@ -940,12 +940,12 @@ def s02_a17_fail_closed_rows(ctx):
     saved_settings = saved_rows[0][0] if saved_rows else "{}"
     legacy = json.loads(saved_settings)
     legacy["codexAccounts"] = {"selected": "cdx_legacy", "accounts": [{"id": "cdx_legacy", "accessToken": "tok", "refreshToken": "rt", "idToken": "id", "error": "old error"}]}
-    ctx.stdb_call("set_config", ["settings", json.dumps(legacy)])
+    rejected = False
     try:
-        code, _, raw = _codex(ctx, {"action": "list"})
-        expect(code == 500, "legacy codexAccounts schema must be 500, got (" + str(code) + "): " + raw)
-    finally:
-        ctx.stdb_call("set_config", ["settings", saved_settings])
+        ctx.stdb_call("set_config", ["settings", json.dumps(legacy)])
+    except Exception:
+        rejected = True
+    expect(rejected, "legacy codexAccounts schema must be rejected by set_config reducer")
 
 
 def s02_a18_codex_managed_native_separation(ctx):
@@ -982,6 +982,12 @@ def s02_a18_codex_managed_native_separation(ctx):
     expect("rt-native-1" in (native_slot.get("value") or ""), "managed codex overwrote native login slot: " + repr(native_slot))
     code, _, raw = _login(ctx, {"action": "save", "name": "codex", "value": {"tokens": {"access_token": _jwt("a@example.com", "acct_a", "pro", {"exp": far_exp}), "refresh_token": ""}}})
     expect(code == 400, "uploading managed-format codex as native must be 400, got (" + str(code) + "): " + raw)
+    dup_rejected = False
+    try:
+        ctx.stdb_call("set_login", ["codex", json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"id_token": _jwt("a@example.com", "acct_a", "pro"), "access_token": _jwt("a@example.com", "acct_a", "pro", {"exp": far_exp}), "refresh_token": "rt-managed-a", "account_id": "acct_a"}})])
+    except Exception:
+        dup_rejected = True
+    expect(dup_rejected, "set_login reducer must reject duplicate native/managed codex login")
     code, back_native, raw = _codex(ctx, {"action": "use", "id": None})
     expect(code == 200 and back_native["selected"] is None, "use null failed (" + str(code) + "): " + raw)
     guest = json.loads(ctx.sandbox_read_file(sandbox, "/home/cloudroom-agent/.codex/auth.json") or "{}")

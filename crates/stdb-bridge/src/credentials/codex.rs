@@ -174,14 +174,20 @@ pub(crate) async fn handle_codex_accounts(
 ) -> Result<(StatusCode, Value), String> {
     let writer = state.authority.lock().await;
     let mut accounts = load(state).await?;
-    let has_native = state
+    let logins = state
         .store
         .list_logins()
         .await
-        .map_err(|e| e.to_string())?
-        .contains_key("codex");
-    let edited = match edit(body, has_native).and_then(|edit| match edit {
-        Some(edit) => accounts.edit(edit).map(|()| true),
+        .map_err(|e| e.to_string())?;
+    let native = logins.get("codex");
+    let edited = match edit(body, native.is_some()).and_then(|edit| match edit {
+        Some(edit) => {
+            accounts.edit(edit)?;
+            if let Some(native) = native {
+                accounts.reject_duplicate_native(native)?;
+            }
+            Ok(true)
+        }
         None => Ok(false),
     }) {
         Err(error) => return Ok((StatusCode::BAD_REQUEST, json!({ "error": error }))),

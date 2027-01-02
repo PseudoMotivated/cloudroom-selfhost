@@ -87,10 +87,8 @@ impl Snapshot {
             logins.insert(Provider::parse(&name)?, raw);
         }
         let native = logins.remove(&Provider::Codex);
-        if let Some(native) = native.as_ref()
-            && accounts.contains_managed(native)
-        {
-            return Err("Native Codex login duplicates a managed Codex account".into());
+        if let Some(native) = native.as_ref() {
+            accounts.reject_duplicate_native(native)?;
         }
         if let Some(selected) = codex::projection(accounts.source(native.as_ref()))? {
             logins.insert(Provider::Codex, selected);
